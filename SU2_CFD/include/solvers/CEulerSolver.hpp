@@ -38,6 +38,9 @@
  * \author F. Palacios
  */
 class CEulerSolver : public CFVMFlowSolverBase<CEulerVariable, ENUM_REGIME::COMPRESSIBLE> {
+#ifdef SU2_CUDA_FLOW
+  friend class CEulerGPU;
+#endif
 protected:
   using BaseClass = CFVMFlowSolverBase<CEulerVariable, ENUM_REGIME::COMPRESSIBLE>;
 

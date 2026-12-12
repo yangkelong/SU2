@@ -160,7 +160,9 @@ CEulerSolver::CEulerSolver(CGeometry *geometry, CConfig *config,
 
   /*--- Jacobians and vector structures for implicit computations ---*/
 
-  if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) {
+  if (config->GetCudaFlow()) {
+    /*--- CEulerGPU owns the Jacobian directly on the device. ---*/
+  } else if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) {
 
     if (rank == MASTER_NODE)
       cout << "Initialize Jacobian structure (" << description << "). MG level: " << iMesh <<"." << endl;

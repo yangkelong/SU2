@@ -1,0 +1,82 @@
+/*!
+ * \file CEulerGPU.hpp
+ * \brief Interface between SU2 and the device-resident finite-volume Euler iteration.
+ * Copyright 2012-2026, SU2 Contributors (cf. AUTHORS.md)
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+#pragma once
+
+#include <memory>
+#include <vector>
+
+class CConfig;
+class CGeometry;
+class CEulerSolver;
+class CSolver;
+
+namespace su2gpu {
+
+struct Edge {
+  unsigned left, right;
+  double normal[3];
+};
+
+struct Face {
+  unsigned node;
+  int monitor;
+  bool wall;
+  double normal[3], unit[3], coord[3], arm[3];
+};
+
+/*--- Signed edge indices are one-based, positive at the left node. Boundary
+ * faces are grouped by node, preserving SU2's marker order at corners. ---*/
+struct Mesh {
+  std::vector<Edge> edges;
+  std::vector<Face> faces;
+  std::vector<unsigned> row, boundary;
+  std::vector<int> incident;
+  std::vector<double> volume;
+};
+
+struct Options {
+  unsigned points, edges, faces, monitors, steps;
+  double gamma, kappa, entropy, cfl, dtMax, maxUpdate, tolerance, epsilon;
+  double rhoInf, pInf, velInf[3], forceRef, lengthRef;
+  double cosAlpha, sinAlpha, cosBeta, sinBeta;
+};
+
+struct Report {
+  double rms[5], maximum[5], dtMin, dtMax, linearResidual;
+  unsigned location[5], linearSteps;
+  int failed;
+};
+
+struct Loads {
+  double force[3], moment[3], center[3], lift, drag, side, efficiency, thrust, torque, merit;
+};
+
+class DeviceEuler {
+ public:
+  virtual ~DeviceEuler() = default;
+  virtual void Step(Report& report, Loads* loads) = 0;
+  virtual void Download(double* solution, double* residual, double* dt) const = 0;
+};
+
+std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Options& options, const double* solution);
+
+}  // namespace su2gpu
+
+class CEulerGPU {
+  CEulerSolver& flow;
+  CGeometry* geometry;
+  CConfig* config;
+  std::unique_ptr<su2gpu::DeviceEuler> device;
+  std::vector<su2gpu::Loads> loads;
+  std::vector<int> monitoring;
+  std::vector<double> dt;
+
+ public:
+  CEulerGPU(CSolver* solver, CGeometry* geometry, CConfig* config);
+  void Step();
+  void PrepareOutput(CSolver** solvers, bool final);
+};

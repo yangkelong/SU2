@@ -1,0 +1,364 @@
+/*!
+ * \file CEulerGPU.cu
+ * \brief Device-resident steady Euler iteration on an unstructured mesh.
+ * Copyright 2012-2026, SU2 Contributors (cf. AUTHORS.md)
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ */
+
+#include "../../include/solvers/CEulerGPU.hpp"
+#include "../../../Common/include/linear_algebra/GPUComms.cuh"
+
+namespace su2gpu {
+template <int D>
+struct State {
+  double rho, vel[D], p, h, a;
+};
+}  // namespace su2gpu
+
+#include "su2_roe.cuh"
+#include "su2_bc.cuh"
+#include "su2_krylov.cuh"
+#include "su2_loads.cuh"
+#include "su2_report.cuh"
+
+namespace su2gpu {
+namespace {
+
+constexpr unsigned threads = 128;
+constexpr unsigned blocks(unsigned n) { return (n + threads - 1ul) / threads; }
+
+template <int D>
+struct View {
+  const Edge* edges;
+  const Face* faces;
+  const unsigned *row, *boundary;
+  const int* incident;
+  const double* volume;
+  State<D>* state;
+  double *solution, *residual, *rawDt, *dt, *radius, *flux;
+  double *left, *right, *diagonal, *inverse, *increment;
+  KrylovData* krylov;
+  Report* report;
+};
+
+template <int D>
+__device__ void primitive(const double* u, double gamma, State<D>& s, Report* report) {
+  s.rho = u[0];
+  double speed2 = 0.0;
+  for (int d = 0; d < D; ++d) {
+    s.vel[d] = u[d + 1] / s.rho;
+    speed2 += s.vel[d] * s.vel[d];
+  }
+  s.p = (gamma - 1.0) * (u[D + 1] - 0.5 * s.rho * speed2);
+  s.h = (u[D + 1] + s.p) / s.rho;
+  s.a = sqrt(gamma * s.p / s.rho);
+  if (!(s.rho > 0 && s.p > 0 && isfinite(s.a) && isfinite(s.h))) atomicExch(&report->failed, 1);
+}
+
+template <int D>
+__global__ void initialize(Options o, View<D> v) {
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < o.points) primitive(v.solution + i * (D + 2), o.gamma, v.state[i], v.report);
+}
+
+template <int D, bool Implicit>
+__global__ void evaluateEdges(Options o, View<D> v) {
+  constexpr int N = D + 2;
+  const size_t e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= o.edges) return;
+  const auto& edge = v.edges[e];
+  const auto& l = v.state[edge.left];
+  const auto& r = v.state[edge.right];
+  v.radius[e] = spectralRadius(l, r, edge.normal);
+  roe(l, r, edge.normal, o.gamma, o.kappa, o.entropy, v.flux + e * N);
+  if constexpr (Implicit)
+    roeJacobian(l, r, edge.normal, o.gamma, o.kappa, o.entropy, v.left + e * N * N, v.right + e * N * N);
+}
+
+/*--- Small dense block Jacobi factors. Each thread owns one diagonal block. ---*/
+template <int N>
+__device__ void invert(double* a, double* inv, Report* report) {
+  for (int j = 0; j < N * N; ++j) inv[j] = j % (N + 1) == 0 ? 1.0 : 0.0;
+  for (int k = 0; k < N; ++k) {
+    int p = k;
+    for (int i = k + 1; i < N; ++i)
+      if (fabs(a[i * N + k]) > fabs(a[p * N + k])) p = i;
+    const double pivot = a[p * N + k];
+    if (pivot == 0.0 || !isfinite(pivot)) {
+      atomicExch(&report->failed, 1);
+      return;
+    }
+    for (int j = 0; j < N; ++j) {
+      const double x = a[p * N + j], y = inv[p * N + j];
+      a[p * N + j] = a[k * N + j];
+      inv[p * N + j] = inv[k * N + j];
+      a[k * N + j] = x / pivot;
+      inv[k * N + j] = y / pivot;
+    }
+    for (int i = 0; i < N; ++i) {
+      if (i == k) continue;
+      const double x = a[i * N + k];
+      for (int j = 0; j < N; ++j) {
+        a[i * N + j] -= x * a[k * N + j];
+        inv[i * N + j] -= x * inv[k * N + j];
+      }
+    }
+  }
+}
+
+/*--- Gather one row in mesh order without edge atomics. Each edge stores the
+ * derivatives with respect to its two states. The other row has opposite sign. ---*/
+template <int D, bool Implicit>
+__global__ void assemble(Options o, View<D> v) {
+  constexpr int N = D + 2, B = N * N;
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= o.points) return;
+  double sum[N]{}, diagonal[B]{}, radius = 0.0;
+  for (unsigned j = v.row[i]; j < v.row[i + 1]; ++j) {
+    const int idx = v.incident[j];
+    const size_t e = abs(idx) - 1;
+    const double sign = idx > 0 ? 1.0 : -1.0;
+    radius += v.radius[e];
+    for (int k = 0; k < N; ++k) sum[k] += sign * v.flux[e * N + k];
+    if constexpr (Implicit) {
+      const double* block = (idx > 0 ? v.left : v.right) + e * B;
+      for (int k = 0; k < B; ++k) diagonal[k] += sign * block[k];
+    }
+  }
+  const auto start = v.boundary[i], end = v.boundary[i + 1];
+  for (unsigned j = start; j < end; ++j) {
+    const auto& face = v.faces[j];
+    if (face.wall) continue;
+    State<D> exterior{};
+    exterior.rho = o.rhoInf;
+    exterior.p = o.pInf;
+    for (int d = 0; d < D; ++d) exterior.vel[d] = o.velInf[d];
+    double flux[N], jac[B];
+    radius += spectralRadius(v.state[i], v.state[i], face.normal);
+    boundaryFlux(v.state[i], exterior, face.normal, o.gamma, o.kappa, o.entropy, flux, Implicit ? jac : nullptr);
+    for (int k = 0; k < N; ++k) sum[k] += flux[k];
+    if constexpr (Implicit)
+      for (int k = 0; k < B; ++k) diagonal[k] += jac[k];
+  }
+  for (unsigned j = start; j < end; ++j) {
+    const auto& face = v.faces[j];
+    if (!face.wall) continue;
+    projectWall<D>(face.unit, sum);
+    if constexpr (Implicit) {
+      for (int k = 0; k < N; ++k) {
+        double normal = 0.0;
+        for (int d = 0; d < D; ++d) normal += face.unit[d] * diagonal[(d + 1) * N + k];
+        for (int d = 0; d < D; ++d) diagonal[(d + 1) * N + k] -= normal * face.unit[d];
+      }
+    }
+  }
+  for (int k = 0; k < N; ++k) v.residual[i * N + k] = Implicit ? -sum[k] : sum[k];
+  const double raw = o.cfl * v.volume[i] / radius;
+  v.rawDt[i] = raw;
+  v.dt[i] = fmin(raw, o.dtMax);
+  if constexpr (Implicit) {
+    for (int k = 0; k < N; ++k) diagonal[k * N + k] += v.volume[i] / v.dt[i];
+    for (int k = 0; k < B; ++k) v.diagonal[i * B + k] = diagonal[k];
+    invert<N>(diagonal, v.inverse + i * B, v.report);
+  }
+}
+
+template <int N>
+__device__ void multiplyAdd(const double* block, const double* x, double sign, double* y) {
+  for (int r = 0; r < N; ++r) {
+    double sum = 0;
+    for (int c = 0; c < N; ++c) sum += block[r * N + c] * x[c];
+    y[r] += sign * sum;
+  }
+}
+
+template <int D>
+__global__ void precondition(unsigned points, View<D> v, const double* x, double* z) {
+  constexpr int N = D + 2;
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= points || v.krylov->done) return;
+  double result[N]{};
+  multiplyAdd<N>(v.inverse + i * N * N, x + i * N, 1.0, result);
+  for (int k = 0; k < N; ++k) z[i * N + k] = result[k];
+}
+
+template <int D>
+__global__ void applyMatrix(unsigned points, View<D> v, const double* x, double* y) {
+  constexpr int N = D + 2;
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= points || v.krylov->done) return;
+  double result[N]{};
+  for (unsigned j = v.row[i]; j < v.row[i + 1]; ++j) {
+    const int idx = v.incident[j];
+    const size_t e = abs(idx) - 1;
+    const size_t neighbor = idx > 0 ? v.edges[e].right : v.edges[e].left;
+    const double* block = (idx > 0 ? v.right : v.left) + e * N * N;
+    multiplyAdd<N>(block, x + neighbor * N, idx > 0 ? 1.0 : -1.0, result);
+  }
+  /*--- Project the sum of off-diagonal products. Modifying the edge blocks
+   * themselves would also change the neighboring row. ---*/
+  for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
+    if (v.faces[j].wall) projectWall<D>(v.faces[j].unit, result);
+  }
+  multiplyAdd<N>(v.diagonal + i * N * N, x + i * N, 1.0, result);
+  for (int k = 0; k < N; ++k) y[i * N + k] = result[k];
+}
+
+template <int D, bool Implicit>
+__global__ void advance(Options o, View<D> v) {
+  constexpr int N = D + 2;
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= o.points) return;
+  double* u = v.solution + i * N;
+  const double* du = (Implicit ? v.increment : v.residual) + i * N;
+  double factor;
+  if constexpr (Implicit) {
+    const double rho = fmax(u[0], o.epsilon), nextRho = fmax(rho + du[0], o.epsilon);
+    double e = u[N - 1], nextE = e + du[N - 1];
+    for (int k = 1; k <= D; ++k) {
+      e -= 0.5 * u[k] * u[k] / rho;
+      nextE -= 0.5 * (u[k] + du[k]) * (u[k] + du[k]) / nextRho;
+    }
+    const double ratio = fmax(fabs(du[0]) / rho, fabs(nextE - e) / fmax(e, o.epsilon));
+    factor = fmin(1.0, o.maxUpdate / fmax(ratio, o.epsilon));
+    if (factor < 1e-10) factor = 0.0;
+  } else {
+    factor = -v.dt[i] / v.volume[i];
+  }
+  for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
+    if (v.faces[j].wall) projectWall<D>(v.faces[j].unit, u);
+  }
+  for (int k = 0; k < N; ++k) u[k] += factor * du[k];
+  primitive(u, o.gamma, v.state[i], v.report);
+}
+
+template <int D>
+class ResidentEuler final : public DeviceEuler {
+  static constexpr int N = D + 2;
+  Options o;
+  View<D> v{};
+  std::vector<void*> allocations;
+  double *basis = nullptr, *directions = nullptr;
+  Partial* partial;
+  Loads* loads;
+  cudaStream_t stream{};
+  cudaGraphExec_t stepGraph{};
+
+  template <class T>
+  T* allocate(size_t n, const T* source = nullptr) {
+    if (!n) return nullptr;
+    T* ptr;
+    gpuErrChk(cudaMalloc(&ptr, n * sizeof(T)));
+    allocations.push_back(ptr);
+    if (source) {
+      gpuErrChk(cudaMemcpy(ptr, source, n * sizeof(T), cudaMemcpyHostToDevice));
+    }
+    return ptr;
+  }
+
+  template <class T>
+  T* upload(const std::vector<T>& data) {
+    return allocate(data.size(), data.data());
+  }
+
+  template <bool Implicit>
+  void iterate() {
+    const unsigned grid = blocks(o.points);
+    evaluateEdges<D, Implicit><<<blocks(o.edges), threads, 0, stream>>>(o, v);
+    assemble<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
+    if constexpr (Implicit) {
+      auto apply = [&](const double* x, double* z, double* w) {
+        precondition<<<grid, threads, 0, stream>>>(o.points, v, x, z);
+        applyMatrix<<<grid, threads, 0, stream>>>(o.points, v, z, w);
+      };
+      solveFGMRES(size_t(o.points) * N, o.steps, o.tolerance, v.residual, v.increment, basis, directions, v.krylov, stream, apply);
+    }
+    advance<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
+    reducePoints<D><<<grid, threads, 0, stream>>>(o, v.residual, v.rawDt, partial);
+    finishReport<D><<<1, threads, 0, stream>>>(o, partial, grid, v.krylov, v.report);
+    if (o.faces) sumLoads<D><<<blocks(o.faces), threads, 0, stream>>>(o, v.faces, v.state, loads);
+    finishLoads<D><<<blocks(o.monitors + 1), threads, 0, stream>>>(o, loads);
+    gpuErrChk(cudaPeekAtLastError());
+  }
+
+ public:
+  ResidentEuler(const Mesh& mesh, Options options, const double* solution) : o(options) {
+    const size_t size = size_t(o.points) * N, fluxSize = size_t(o.edges) * N;
+    v.edges = upload(mesh.edges);
+    v.faces = upload(mesh.faces);
+    v.row = upload(mesh.row);
+    v.boundary = upload(mesh.boundary);
+    v.incident = upload(mesh.incident);
+    v.volume = upload(mesh.volume);
+    v.solution = allocate(size, solution);
+    v.state = allocate<State<D>>(o.points);
+    v.residual = allocate<double>(size);
+    v.rawDt = allocate<double>(o.points);
+    v.dt = allocate<double>(o.points);
+    v.radius = allocate<double>(o.edges);
+    v.flux = allocate<double>(fluxSize);
+    v.report = allocate<Report>(1);
+    loads = allocate<Loads>(o.monitors + 1);
+    partial = allocate<Partial>(blocks(o.points));
+    if (o.steps) {
+      v.left = allocate<double>(fluxSize * N);
+      v.right = allocate<double>(fluxSize * N);
+      v.diagonal = allocate<double>(size * N);
+      v.inverse = allocate<double>(size * N);
+      v.increment = allocate<double>(size);
+      basis = allocate<double>(size * (o.steps + 1));
+      directions = allocate<double>(size * o.steps);
+      v.krylov = allocate<KrylovData>(1);
+    }
+
+    /*--- Capture the fixed sequence once. Krylov convergence and all scalar
+     * dependencies are on the device, so no host reads interrupt the graph. ---*/
+    gpuErrChk(cudaStreamCreate(&stream));
+    gpuErrChk(cudaMemsetAsync(v.report, 0, sizeof(Report), stream));
+    initialize<<<blocks(o.points), threads, 0, stream>>>(o, v);
+    gpuErrChk(cudaPeekAtLastError());
+    gpuErrChk(cudaStreamSynchronize(stream));
+    cudaGraph_t graph;
+    gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    gpuErrChk(cudaMemsetAsync(loads, 0, (o.monitors + 1) * sizeof(Loads), stream));
+    if (o.steps)
+      iterate<true>();
+    else
+      iterate<false>();
+    gpuErrChk(cudaStreamEndCapture(stream, &graph));
+    gpuErrChk(cudaGraphInstantiate(&stepGraph, graph, nullptr, nullptr, 0));
+    gpuErrChk(cudaGraphDestroy(graph));
+  }
+
+  ~ResidentEuler() override {
+    gpuErrChk(cudaGraphExecDestroy(stepGraph));
+    gpuErrChk(cudaStreamDestroy(stream));
+    for (auto* ptr : allocations) {
+      gpuErrChk(cudaFree(ptr));
+    }
+  }
+
+  void Step(Report& report, Loads* output) override {
+    /*--- A failure is terminal. Keep its flag across kernels, including initialization. ---*/
+    gpuErrChk(cudaGraphLaunch(stepGraph, stream));
+    gpuErrChk(cudaMemcpyAsync(&report, v.report, sizeof(Report), cudaMemcpyDeviceToHost, stream));
+    gpuErrChk(cudaMemcpyAsync(output, loads, (o.monitors + 1) * sizeof(Loads), cudaMemcpyDeviceToHost, stream));
+    gpuErrChk(cudaStreamSynchronize(stream));
+  }
+
+  void Download(double* solution, double* residual, double* dt) const override {
+    const size_t bytes = size_t(o.points) * N * sizeof(double);
+    gpuErrChk(cudaMemcpy(solution, v.solution, bytes, cudaMemcpyDeviceToHost));
+    gpuErrChk(cudaMemcpy(residual, v.residual, bytes, cudaMemcpyDeviceToHost));
+    gpuErrChk(cudaMemcpy(dt, v.dt, size_t(o.points) * sizeof(double), cudaMemcpyDeviceToHost));
+  }
+};
+
+}  // namespace
+
+std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Options& o, const double* solution) {
+  if (dim == 2) return std::make_unique<ResidentEuler<2>>(mesh, o, solution);
+  return std::make_unique<ResidentEuler<3>>(mesh, o, solution);
+}
+
+}  // namespace su2gpu

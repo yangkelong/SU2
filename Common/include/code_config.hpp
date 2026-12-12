@@ -110,6 +110,9 @@ FORCEINLINE Out su2staticcast_p(In ptr) {
  * compiled with the CoDiPack defines like everything else, see codi_host_only.hpp. ---*/
 #if defined(HAVE_CUDA) && !defined(CODI_FORWARD_TYPE)
 #define SU2_ENABLE_CUDA_KERNELS
+#if !defined(CODI_REVERSE_TYPE) && !defined(USE_SINGLE_PRECISION) && !defined(USE_MIXED_PRECISION)
+#define SU2_CUDA_FLOW
+#endif
 #endif
 
 /*--- No full single precision for AD builds. ---*/

@@ -1242,6 +1242,7 @@ void CConfig::SetConfig_Options() {
   addBoolOption("AXISYMMETRIC", Axisymmetric, false);
   /*\brief ENABLE_CUDA \n DESCRIPTION: GPU Acceleration \n DEFAULT: false \ingroup Config */
   addBoolOption("ENABLE_CUDA", Enable_Cuda, false);
+  addBoolOption("CUDA_FLOW", CudaFlow, false);
   /* DESCRIPTION: Add the gravity force */
   addBoolOption("GRAVITY_FORCE", GravityForce, false);
   /* DESCRIPTION: Add the Vorticity Confinement term*/
@@ -3709,6 +3710,18 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
 
   if (nZone > 1){
     Multizone_Problem = YES;
+  }
+
+  /*--- Reject unsupported drivers here, before they could silently take a host path. ---*/
+  if (CudaFlow) {
+#ifndef SU2_CUDA_FLOW
+    SU2_MPI::Error("CUDA_FLOW requires a double-precision CUDA build without automatic differentiation.", CURRENT_FUNCTION);
+#endif
+    if (!Enable_Cuda) SU2_MPI::Error("CUDA_FLOW requires ENABLE_CUDA= YES.", CURRENT_FUNCTION);
+    if (val_software != SU2_COMPONENT::SU2_CFD || Kind_Solver != MAIN_SOLVER::EULER || Multizone_Problem ||
+        Time_Domain || GetTime_Marching() != TIME_MARCHING::STEADY || ContinuousAdjoint || DiscreteAdjoint) {
+      SU2_MPI::Error("CUDA_FLOW requires a single-zone, steady, direct EULER case in SU2_CFD.", CURRENT_FUNCTION);
+    }
   }
 
   /*--- The solver vectors stay on the device but the halo exchange is host-side, so more than

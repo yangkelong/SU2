@@ -135,6 +135,7 @@ private:
   Sens_Remove_Sharp,        /*!< \brief Flag for removing or not the sharp edges from the sensitivity computation. */
   Hold_GridFixed,           /*!< \brief Flag hold fixed some part of the mesh during the deformation. */
   Axisymmetric,             /*!< \brief Flag for axisymmetric calculations */
+  CudaFlow,                 /*!< \brief Keep the Euler iteration resident on the GPU. */
   Enable_Cuda,              /*!< \brief Flag for switching GPU computing*/
   Integrated_HeatFlux,      /*!< \brief Flag for heat flux BC whether it deals with integrated values.*/
   Pressure_Based;           /*!< \brief Flag to check if we are using a pressure-based system.*/
@@ -6782,6 +6783,9 @@ public:
    * \return <code>TRUE</code> if cuda is enabled; otherwise <code>FALSE</code>.
    */
   bool GetCUDA(void) const { return Enable_Cuda; }
+
+  /*! \brief Whether the whole Euler iteration runs on the device. */
+  bool GetCudaFlow() const { return CudaFlow; }
 
   /*!
    * \brief Subtract one to the index of the finest grid (full multigrid strategy).

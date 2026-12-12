@@ -1,8 +1,14 @@
-# SU2 单卡 GPU 技术方案
+# SU2 全流程 GPU 求解方案
 
-本分支基于 SU2 8.6.0（`6c0e5c5c72`），目标是用一张 NVIDIA GPU 加速隐式有限体积求解中的稀疏线性系统。优先使用双精度、单进程和 OpenMP。建议先用 `FGMRES + JACOBI` 做 CPU/GPU 数值对照，再根据实际网格比较 ILU 的收敛时间。
+本分支以 SU2 8.6.0（`6c0e5c5c72`）为基线。当前已实现单卡、双精度、单区定常可压缩 Euler 有限体积迭代。每步从原始变量、通量、边界条件到更新流场、归约残差和计算气动力均在 GPU 上完成。初始网格处理和文件读写使用 SU2 的主机代码。外层收敛与输出调度继续使用原有监控器，根据 GPU 返回的统计量判断。
 
-## 使用方法
+| 配置组合 | 计算位置 | 适用场景 |
+| --- | --- | --- |
+| `ENABLE_CUDA= NO` 且 `CUDA_FLOW= NO` | 常规 CPU | 默认配置及数值基准 |
+| `ENABLE_CUDA= YES` 且 `CUDA_FLOW= NO` | CPU 组装和更新，GPU 加速线性求解 | 需要保留已有离散、模型或多重网格时，见文末的混合路径 |
+| **两项均为 `YES`** | **求解迭代在 GPU 上，流场与矩阵常驻显存** | 下文的二维翼型和三维箱体。超出支持范围时直接报错 |
+
+## 构建与运行
 
 在仓库根目录执行以下命令。标准构建使用 SU2 的 Meson 包装器，首次使用需准备或下载子模块。使用本机 RTX 6000D 时指定 `sm_120`。其他设备可以使用 `-Dcuda-arch=auto`，无卡编译节点需要显式指定目标架构。确保 `nvcc` 在 PATH 中，多版本 Toolkit 环境需让 `CUDA_PATH` 与 `nvcc` 一致。
 
@@ -17,6 +23,89 @@ build-gpu/UnitTests/test_driver '[CUDA]'
 python3 TestCases/cuda_regression.py build-gpu/SU2_CFD/src/SU2_CFD --threads 4
 ```
 
+### 运行完整 GPU 迭代
+
+从仓库根目录执行。两个算例分开运行，防止覆盖已有结果。
+
+```bash
+python3 TestCases/cuda_flow_regression.py build-gpu/SU2_CFD/src/SU2_CFD
+out=$(mktemp -d)
+mkdir "$out/airfoil" "$out/box"
+cp QuickStart/inv_NACA0012_cuda.cfg QuickStart/mesh_NACA0012_inv.su2 "$out/airfoil/"
+cp QuickStart/euler_box_cuda.cfg "$out/box/"
+(cd "$out/airfoil" && SU2_CFD -t 4 inv_NACA0012_cuda.cfg)
+(cd "$out/box" && SU2_CFD -t 8 euler_box_cuda.cfg)
+```
+
+启动时检查日志中的 `CUDA resident Euler`、维数、点数、边数和推进方式。要对照 CPU，将两个开关一起改为 `NO`，其余参数保持不变。[二维示例](../QuickStart/inv_NACA0012_cuda.cfg)使用一阶 Roe、固定 CFL 和单层网格，和仓库原来的 JST 多重网格示例采用不同离散。两份算例的气动力不能直接互比。[三维示例](../QuickStart/euler_box_cuda.cfg)使用内置网格，无需下载数据。
+
+| 项目 | 目前支持 |
+| --- | --- |
+| 网格与方程 | 静止二维或三维网格，单进程，单区定常直接求解，`SOLVER= EULER`，标准空气或理想气体 |
+| 离散 | `CONV_NUM_METHOD_FLOW= ROE`，`MUSCL_FLOW= NO`，`MGLEVEL= 0`，`CFL_ADAPT= NO`，固定攻角 |
+| 边界 | `MARKER_EULER`、`MARKER_SYM`、`MARKER_FAR`。监控壁面可以有独立力矩参考点 |
+| 显式推进 | `TIME_DISCRE_FLOW= EULER_EXPLICIT`，不分配 Jacobian 和 Krylov 空间。请选稳定的小 CFL，回归算例用 0.4 |
+| 隐式推进 | `TIME_DISCRE_FLOW= EULER_IMPLICIT`，`LINEAR_SOLVER= FGMRES`，`LINEAR_SOLVER_PREC= JACOBI`，无嵌套求解，`LINEAR_SOLVER_ITER` 为 1 到 32 |
+| 输出 | 残差、步长、线性求解、分表面和总气动力统计，按需写重启和流场文件。依赖每步主机流场的自定义输出、分析面、反设计暂不支持 |
+
+### 迭代和数据流
+
+1. [CFluidIteration::Solve](../SU2_CFD/src/iteration/CFluidIteration.cpp) 在预处理后创建 [CEulerGPU](../SU2_CFD/src/solvers/CEulerGPU.cpp)。主机将网格打包为边表、按节点排列的有符号邻边索引、控制体积和边界顶点表。保留角点处的标记顺序、修正后的对称面法向和力矩参考点。网格和初始守恒量仅上传一次。
+2. [CEulerGPU.cu](../SU2_CFD/src/solvers/CEulerGPU.cu) 为二维及三维分别实例化显式和隐式内核，录制单步 CUDA Graph。每条内边只算一次 [Roe 通量与谱半径](../SU2_CFD/src/solvers/su2_roe.cuh)，隐式时还计算两侧的分块导数。节点线程按边方向累加，避免全场残差原子加。
+3. [边界算子](../SU2_CFD/src/solvers/su2_bc.cuh) 先加入远场特征通量，再对滑移壁和对称面的法向动量、残差与矩阵行作投影。每个节点计算本地伪时间步。隐式路径给对角块加上体积除以时间步，构建块 Jacobi 逆。矩阵向量乘法直接读取边导数，投影非对角乘积，不必再复制一份稀疏矩阵。
+4. [FGMRES](../SU2_CFD/src/solvers/su2_krylov.cuh) 从零初值开始，预条件、矩阵向量乘法、点积归约、正交化、Givens 旋转、停止判断和回代均在 GPU 上。图按最大迭代数录制，达到阈值后的剩余内核读取设备标志并跳过运算。显式模式直接推进。隐式模式按密度和内能变化限制更新量，再恢复原始变量。遇到非物理状态或求解失败时终止，建议先降低 CFL。
+5. [两阶段归约](../SU2_CFD/src/solvers/su2_report.cuh) 计算更新前的残差 RMS、最大值及位置和时间步极值。[壁面载荷](../SU2_CFD/src/solvers/su2_loads.cuh) 使用更新后的压力计算各监控面和总气动力、力矩。CPU 每步接收一份报告和每个监控面及总计的系数，由原有 SU2 监控器处理历史记录及外层停机条件。
+6. 仅在命中输出频率或退出求解时下载守恒量、残差和本地时间步。主机端刷新写文件需要的原始变量和压力系数缓存。下一步仍读取显存中的流场，无需重新上传。频繁写全场文件会增加主机同步和 I/O 时间。
+
+**显存预算**　令点数为 P，边数为 E，每点未知量数为 N（二维 4，三维 5），FGMRES 步数上限为 m。双精度隐式路径相比显式路径主要增加 `16N²(E + P) + 16N(m + 1)P` 字节，包含边导数、对角块及逆、基向量、预条件方向和解增量。另需网格、状态、残差、归约、CUDA 上下文与图的空间。先按网格估算，再实测峰值。m 增大同时增加显存、正交化和图中内核数量。当前按 32 位索引打包，边数不能超过 2³¹−1。
+
+### 全流程验证
+
+测试环境为 Xeon Gold 6530、单张 NVIDIA RTX 6000D、CUDA 13.4 和 Release 双精度构建。计时比较使用同一可执行文件、同一网格、同一离散和相同线程数。用 `OMP_PROC_BIND=close`、`OMP_PLACES=cores` 固定线程位置，以 `/usr/bin/time -f '%e'` 测量进程总耗时，含初始化与文件输出。
+
+| 算例 | CPU | 单卡 GPU | 核对结果 |
+| --- | ---: | ---: | --- |
+| NACA0012，5,233 点，4 线程，三轮总耗时中位数 | 3.19 s | 0.83 s | 两端均用 643 步达到 log₁₀(RMS 密度残差) < −8，约 3.84 倍加速 |
+| 三维箱体，105,105 点，8 线程，单轮总耗时 | 7.24 s | 4.02 s | 40 步含中途输出，逐点守恒量最大绝对差 2.22×10⁻¹⁵，未测收敛时间 |
+
+- 翼型三轮进程耗时依次为 CPU 3.19、3.21、3.19 秒，GPU 0.83、0.85、0.80 秒。末步 CL 为 0.253512858，CD 为 0.03888252867。最后一轮无量纲重启场最大绝对差约 4×10⁻¹⁵。以上为该机及这些配置的结果，不能外推到其他离散、模型或硬件。
+- [回归脚本](../TestCases/cuda_flow_regression.py) 对二维翼型和 819 点三维斜入流箱体各运行 20 步显式和隐式推进，比较每步残差、气动力和最终所有点的守恒量。RMS 从对数恢复后比较，相对容差 1e−8，绝对容差 1e−14，其他字段绝对容差 1e−9。另检查再正交、线性迭代提前停止，以及不支持的 MUSCL 配置应失败。
+- 翼型示例只将 `ITER` 改为 30，使用单线程。Nsight Systems 记录 2,431 次内核执行。首次内核前上传 7 个数组，迭代中主机向设备传输为零。一个监控面时，每步回传 136 字节状态和 256 字节载荷，共 392 字节。最后一次输出另回传两份 167,456 字节的场和 41,864 字节步长。Compute Sanitizer 的 memcheck 报告 0 错误。
+
+在上述翼型运行目录中可复查。先将迭代上限改为 30，并保持输出频率大于 30。
+
+```bash
+nsys profile --sample=none --cpuctxsw=none --cuda-graph-trace=node -t cuda \
+  -o flowtrace SU2_CFD -t 1 inv_NACA0012_cuda.cfg
+nsys export --type sqlite -o flowtrace.sqlite flowtrace.nsys-rep
+compute-sanitizer --tool memcheck --error-exitcode=1 SU2_CFD -t 1 inv_NACA0012_cuda.cfg
+```
+
+用以下查询检查第一至最后一个内核之间的拷贝。最后一步的统计量在最后一个内核之后返回，因此这个区间只记录前 29 步的报告。去掉时间条件可看到初始化、全部 30 步报告及输出。
+
+```sql
+SELECT copyKind, bytes, COUNT(*)
+FROM CUPTI_ACTIVITY_KIND_MEMCPY
+WHERE start >= (SELECT MIN(start) FROM CUPTI_ACTIVITY_KIND_KERNEL)
+  AND end <= (SELECT MAX(end) FROM CUPTI_ACTIVITY_KIND_KERNEL)
+GROUP BY copyKind, bytes
+```
+
+## 下一阶段开发与验收
+
+每个阶段保留 CPU 基准和独立开关。先做单算子对照，再对照单步场、整段收敛历史、最终物理量和端到端耗时。每次扩展都要复查数据传输，避免在迭代中引入整场主机副本。
+
+| 顺序 | 实施内容 | 主要验收条件 |
+| --- | --- | --- |
+| 1 | 将加权最小二乘或 Green–Gauss 梯度、限制器、MUSCL 面值重构迁到设备，加入自适应 CFL、常用进出口和二阶稳定性保护 | 二维光滑解网格加密阶次、跨声速翼型激波位置、非物理点数、CL 和 CD 与同配置 CPU 一致 |
+| 2 | 可压缩 Navier–Stokes 的黏性通量、温度梯度、无滑移和热边界。随后逐一加入 SA、SST 的输运、源项、耦合与壁面处理 | 平板摩阻、热流、壁面距离、湍流变量及翼型压力分布。每个子方程独立检查残差和耦合顺序 |
+| 3 | 设备端多重网格限制、延拓和平滑，扩展预条件器。双时间步进保留多层时间状态，动网格在设备上更新体积和法向 | 层间守恒、非定常时间精度、网格运动下均匀来流保持、同收敛阈值下的总耗时和显存峰值 |
+| 4 | 多区与重叠网格分离供体搜索、插值权重更新、设备插值和守恒校核。多卡按进程绑定设备，GPU 打包 halo，通信和内部行计算重叠 | 单区与分区界面守恒，单卡与多卡解及载荷对照，1、2、4 卡端到端扩展效率。验证前保留多进程保护 |
+
+## 兼容路径，仅加速线性求解
+
+下文各项均使用 `CUDA_FLOW= NO`。可用于当前完整 GPU 迭代尚未覆盖的配置，实际支持范围取决于线性求解器。
+
 运行已有可压缩流算例时，在配置文件中设置以下选项。已有同名键应直接修改。进入算例目录后运行 `SU2_CFD -t 4 case.cfg`，保留网格和重启文件的相对路径。
 
 ```ini
@@ -28,7 +117,7 @@ ENABLE_CUDA= YES
 
 首次成功执行 GPU 稀疏矩阵向量乘法（SpMV）后，日志出现 `CUDA linear solver on device ...`，其中编号是进程可见的逻辑设备号。用 `CUDA_VISIBLE_DEVICES` 选择物理卡。如果开启 CUDA 后没有可见设备，程序会在配置阶段报错。切回 CPU 只需设 `ENABLE_CUDA= NO`，默认关闭。纯 CPU 构建可省略两个 CUDA 构建选项。
 
-## 计算分工与代码位置
+### 计算分工与代码位置
 
 基线已具备 CUDA 内核。本分支保留已有的数值离散和 CPU 路径。以隐式 Euler 为例，执行过程如下。
 
@@ -39,25 +128,25 @@ ENABLE_CUDA= YES
 | Krylov 迭代 | GPU 处理分块 LDU 矩阵乘法、Jacobi 或 ILU、向量表达式和归约。基向量保留在显存，CPU 处理小型稠密问题和停止判据 | `Common/src/linear_algebra/CSysMatrixGPU.cu`、`CSysVectorGPU.cu`、`CSysSolve.cpp` |
 | 返回求解器 | 拷回解增量，在 CPU 上更新流场、通信和输出 | `DownloadSolution` 和 `CompleteImplicitIteration` |
 
-### 本分支的改动
+#### 本分支的改动
 
 - Meson 从 CUDA Toolkit 同时获取头文件和运行库。修正不启用 MPI 时暴露的接口与测试头文件路径。
 - `CSysVector` 在首次上传或作为内核输出时分配显存。同尺寸复用，尺寸改变或析构时释放。只有发起设备操作的主线程能分配，其他线程构造只读表达式时不触发分配。
 - 将 `multiDot` 的输出矩阵分块，单次最多处理 64 个点积，直接写入完整矩阵，再一次性拷回。移除原先 256/64 个输入向量及 1024 个输出的单次求解限制。保留上层求解器的子空间限制。按现有 256 线程块计算，双精度动态共享内存最多为 4 KiB。
 - 新增设备可用性检查、首次成功执行 SpMV 的日志、[单元测试](../UnitTests/Common/linear_algebra/cuda_vector_tests.cpp) 和 [CPU/GPU 对照脚本](../TestCases/cuda_regression.py)。
 
-### 使用边界
+#### 使用边界
 
 - 当前只支持单个 MPI 进程使用 GPU。多进程的 halo 交换仍操作主机副本，已有保护会拒绝多进程 CUDA 运行。多卡不能通过增加 `mpirun -np` 直接启用。
 - GPU 矩阵乘法要求方形块，设备预条件要求 `nVar² ≤ 1024`。不求解隐式线性系统的显式流动算例不会从这条路径获益。
 - 基线还实现了 LU-SGS 和部分量化路径。此次验收范围是双精度 FGMRES、Jacobi 和 ILU。前向自动微分不支持，反向自动微分、混合精度、直接解法、其他物理模型和多区耦合未验收。
 - GPU ILU 使用多色迭代分解和分层三角求解，`LINEAR_SOLVER_ILU_GPU_SWEEPS` 默认 2。CPU 与 GPU 的 ILU 中间残差可不同，应按相同收敛阈值判断最终物理量与总耗时。
 
-## 验证和性能
+### 验证和性能
 
 本次使用 Linux、Xeon Gold 6530、单张 RTX 6000D、CUDA 13.4、GCC 11.4、Meson 1.8.2。使用 Release 构建和双精度。两个后端使用同一个 CUDA 版 `SU2_CFD`，只切换 `ENABLE_CUDA`。本次构建复用了本地的 Eigen 3.4 和 MEL。另编译了关闭 CUDA 的版本，核对了短算例的 CPU 结果和误开 CUDA 的报错。
 
-### 正确性
+#### 正确性
 
 1. `[CUDA]` 的 3 项测试共 1710 个断言通过。覆盖无卡 CPU、显存复用、变长重新分配、带偏移及 ghost 点的点积，矩阵大小为 1×257、257×1、35×33 和 5×7。
 2. 回归脚本基于 [NACA0012](../QuickStart/inv_NACA0012.cfg)，设 `MGLEVEL=0`、`CFL_NUMBER=1`，执行 8 步。1 和 4 个 OpenMP 线程均通过。Jacobi 逐步比较残差、升阻系数和线性迭代，容差为相对 1e−8 或绝对 1e−9。ILU 检查结果有限且线性迭代数为正。单线程 Jacobi 的 Nsight Systems 记录中，SpMV、Jacobi 应用和批量点积内核各执行了 32 次。
@@ -70,7 +159,7 @@ ENABLE_CUDA= YES
 
 4. CUDA 构建在隐藏 GPU 时通过 48 个常规测试和 NEMO 收敛字段迁移检查。未启用可选 MLPCpp，默认测试中的 `Test case for data-driven fluid model` 因此不能运行，已在这 48 项中排除。
 
-### 三维平板的计时方法
+#### 三维平板的计时方法
 
 基于 [lam_flatplate.cfg](../TestCases/user_defined_functions/lam_flatplate.cfg)，使用内置 BOX 网格。将以下设置替换或加到原文件，关闭结果文件输出，保留 CSV。设置 `OMP_PROC_BIND=close`、`OMP_PLACES=cores`，以 `-t 8` 运行。切换 CUDA 时保持线程数不变。
 
@@ -96,13 +185,3 @@ OUTPUT_FILES= NONE
 12 步测试将 `INNER_ITER` 改为 12，做三轮配对。单步数据先丢弃每轮前两步，取余下十步的中位数，再对三轮取中位数。进程总耗时用 `/usr/bin/time -f '%e'` 测量，包含网格生成、预处理、初始化和退出。100 步只做了一轮配对，两个后端均执行 710 次线性迭代，所有非计时列在 CSV 精度下逐步一致。该固定步数测试不代表收敛。
 
 **性能判断**　短算例的初始化成本会抵消单步收益。三维平板跑到 100 步时总耗时缩短约 8.1%，小网格多重网格算例仍建议优先使用 CPU。数据反映这台共享主机的具体工况，其他网格、线程数和预条件组合要重新测量。
-
-## 后续开发顺序
-
-| 优先级 | 工程任务 | 验收方法 |
-| --- | --- | --- |
-| 1 | 在目标生产网格上分开记录 Jacobian 组装、传输、预条件构建、SpMV、点积同步和场更新。用 Nsight Systems 检查时间线，优先消除重复传输和仅为计时设置的同步。 | 固定线程、精度、收敛阈值和输出频率。至少三轮配对，报告总耗时中位数、达到阈值的步数、显存峰值及 CL、CD 偏差。 |
-| 2 | 若 CPU 组装或矩阵上传占主导，先做静态网格的一阶 Euler。将边端点、法向量、控制体积和流场常驻设备，按边计算通量及 Jacobian，按节点归并残差。随后加入重构、黏性项及 SA/SST。 | 按单边通量、整场残差、Jacobian 乘向量、单步更新和收敛解逐层对照。先通过二维翼型和三维平板，再验收生产网格。 |
-| 3 | 单卡显存或吞吐成为瓶颈后，按每个本地 MPI 进程绑定一张卡。设备上打包和解包 halo，优先使用 CUDA-aware MPI，同时保留锁页主机中转。内部行与通信重叠，边界行等待接收完成。 | 先完成双卡分区与单卡的残差、守恒量和最终载荷对照，再解除当前多进程保护。对 1、2、4 卡分别报告端到端强扩展效率。 |
-
-保留 `ENABLE_CUDA= NO` 作为回退和数值基准。新的 GPU 路径在通过精度与端到端计时验收前保持可选。

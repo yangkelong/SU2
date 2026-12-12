@@ -27,6 +27,9 @@
 
 #include "../../include/iteration/CFluidIteration.hpp"
 #include "../../include/output/COutput.hpp"
+#ifdef SU2_CUDA_FLOW
+#include "../../include/solvers/CEulerGPU.hpp"
+#endif
 
 void CFluidIteration::Preprocess(COutput* output, CIntegration**** integration, CGeometry**** geometry,
                                  CSolver***** solver, CNumerics****** numerics, CConfig** config,
@@ -430,6 +433,14 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
   Preprocess(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox,
              val_iZone, INST_0);
 
+#ifdef SU2_CUDA_FLOW
+  std::unique_ptr<CEulerGPU> gpu;
+  if (config[val_iZone]->GetCudaFlow()) {
+    gpu = std::make_unique<CEulerGPU>(solver[val_iZone][val_iInst][MESH_0][FLOW_SOL],
+                                      geometry[val_iZone][val_iInst][MESH_0], config[val_iZone]);
+  }
+#endif
+
   /*--- For steady-state flow simulations, we need to loop over ExtIter for the number of time steps ---*/
   /*--- However, ExtIter is the number of FSI iterations, so nIntIter is used in this case ---*/
 
@@ -437,11 +448,17 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
     config[val_iZone]->SetInnerIter(Inner_Iter);
 
     /*--- Run a single iteration of the solver ---*/
-    Iterate(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox, val_iZone,
-            INST_0);
-
-    /*--- Postprocessing Step ---*/
-    Postprocess(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox, val_iZone, val_iInst);
+#ifdef SU2_CUDA_FLOW
+    if (gpu) {
+      gpu->Step();
+    } else
+#endif
+    {
+      Iterate(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox,
+              val_iZone, INST_0);
+      Postprocess(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox,
+                  val_iZone, val_iInst);
+    }
 
     /*--- Monitor the pseudo-time ---*/
     StopCalc = Monitor(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox,
@@ -450,6 +467,9 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
     /*--- Output files at intermediate iterations if the problem is single zone ---*/
 
     if (singlezone && steady) {
+#ifdef SU2_CUDA_FLOW
+      if (gpu) gpu->PrepareOutput(solver[val_iZone][val_iInst][MESH_0], StopCalc || Inner_Iter + 1 == nInner_Iter);
+#endif
       Output(output, geometry, solver, config, Inner_Iter, StopCalc, val_iZone, val_iInst);
     }
 

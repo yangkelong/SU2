@@ -206,8 +206,12 @@ if get_option('enable-normal')
   if get_option('enable-cantera')
     dependencies_default += cantera_dep
   endif
+  cuda_flow_src = []
+  if get_option('enable-cuda') and not get_option('enable-singleprec') and not get_option('enable-mixedprec')
+    cuda_flow_src = files('solvers/CEulerGPU.cpp', 'solvers/CEulerGPU.cu')
+  endif
   su2_cfd_lib = static_library('SU2core',
-                               su2_cfd_src,
+                               su2_cfd_src, cuda_flow_src,
                                install : false,
 		               dependencies : dependencies_default,
 		               cpp_args:  [default_warning_flags, su2_cpp_args])
