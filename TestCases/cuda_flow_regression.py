@@ -27,13 +27,15 @@ def read_csv(path, index, count):
     return rows
 
 
-def run(solver, scheme, cuda, box=False, muscl=False, limit=5, tolerance=1e-12):
+def run(solver, scheme, cuda, box=False, muscl=False, reject=False, limit=5, tolerance=1e-12):
     mode = "YES" if cuda else "NO"
     options = {
         "SOLVER": "EULER",
         "TIME_DISCRE_FLOW": scheme,
         "CONV_NUM_METHOD_FLOW": "ROE",
         "MUSCL_FLOW": "YES" if muscl else "NO",
+        "NUM_METHOD_GRAD": "GREEN_GAUSS",
+        "SLOPE_LIMITER_FLOW": "VENKATAKRISHNAN_WANG" if reject else ("NONE" if box else "VAN_ALBADA_EDGE"),
         "MGLEVEL": 0,
         "CFL_NUMBER": 0.4,
         "CFL_ADAPT": "NO",
@@ -78,10 +80,10 @@ def run(solver, scheme, cuda, box=False, muscl=False, limit=5, tolerance=1e-12):
         (work / "run.cfg").write_text("\n".join(lines) + "\n")
         result = subprocess.run([str(solver), "-t", "1", "run.cfg"], cwd=work, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
-        if muscl:
-            if result.returncode == 0 or "CUDA_FLOW" not in result.stdout:
-                raise RuntimeError(f"Expected CUDA_FLOW to reject MUSCL_FLOW= YES\n{result.stdout}")
-            print("PASS  CUDA_FLOW rejects MUSCL_FLOW= YES")
+        if reject:
+            if result.returncode == 0 or "CUDA_FLOW MUSCL requires" not in result.stdout:
+                raise RuntimeError(f"Expected CUDA_FLOW to reject unsupported limiter\n{result.stdout}")
+            print("PASS  CUDA_FLOW rejects unsupported MUSCL limiter")
             return
         if result.returncode or ("CUDA resident Euler" in result.stdout) != cuda:
             raise RuntimeError(f"{scheme} CUDA_FLOW={mode} failed or used the wrong backend\n{result.stdout}")
@@ -116,7 +118,7 @@ def compare(cpu, gpu, fields):
     print("  Max absolute differences  " + "  ".join(errors))
 
 
-def transport_case(solver, name, backend, box, cuda):
+def transport_case(solver, name, backend, box, cuda, overrides):
     """Use a common 3D smoke test or map the same options to the 2D airfoil."""
     config = (QUICKSTART / f"{name}_box_cuda.cfg").read_text()
     options = {}
@@ -124,6 +126,7 @@ def transport_case(solver, name, backend, box, cuda):
         key, _, value = line.partition("%")[0].partition("=")
         if key.strip():
             options[key.strip()] = value.strip()
+    options.update(overrides)
     options["ENABLE_CUDA"] = options["CUDA_FLOW"] = "YES" if cuda else "NO"
     if not box:
         for key in list(options):
@@ -151,8 +154,15 @@ def transport_case(solver, name, backend, box, cuda):
         if not all(row["FlowIterTime(s)"] > 0 for row in history):
             raise RuntimeError("Invalid flow iteration time")
         restart = read_csv(work / "restart_flow.csv", "PointID", math.prod(BOX_SIZE) if box else 5233)
-        if name in ("species", "rans_sa"):
-            fields = ("Species_0", "Species_1") if name == "species" else ("Nu_Tilde",)
+        if options["TIME_DISCRE_FLOW"] == "EULER_IMPLICIT":
+            counts = ["Linear_Solver_Iterations"]
+            if name.startswith("rans_"):
+                counts.append("LinSolIterTurb")
+            if any(row[k] < 1 for row in history for k in counts):
+                raise RuntimeError(f"Missing implicit solve for {name}")
+        if name in ("species", "rans_sa", "rans_sst"):
+            fields = {"species": ("Species_0", "Species_1"), "rans_sa": ("Nu_Tilde",),
+                      "rans_sst": ("Turb_Kin_Energy", "Omega")}[name]
             for key in fields:
                 values = [row[key] for row in restart]
                 if min(values) < 0 or max(values) - min(values) < 1e-10:
@@ -161,16 +171,28 @@ def transport_case(solver, name, backend, box, cuda):
 
 
 def check_transport(solver):
-    models = {"inc_euler": "INC_EULER", "navier_stokes": "NAVIER_STOKES",
-              "rans_sa": "RANS-SA", "species": "NAVIER_STOKES+SPECIES"}
-    for name, backend in models.items():
+    implicit = dict(TIME_DISCRE_FLOW="EULER_IMPLICIT", LINEAR_SOLVER="FGMRES", LINEAR_SOLVER_PREC="JACOBI",
+                    LINEAR_SOLVER_ITER=6, LINEAR_SOLVER_ERROR="1E-6", MUSCL_FLOW="YES",
+                    SLOPE_LIMITER_FLOW="NONE", HISTORY_OUTPUT="(ITER, FLOW_ITER_TIME, RMS_RES, LINSOL, AERO_COEFF)")
+    sa = dict(implicit, TIME_DISCRE_TURB="EULER_IMPLICIT", MUSCL_TURB="YES", SLOPE_LIMITER_TURB="NONE",
+              MUSCL_KAPPA_FLOW=0.25, MUSCL_KAPPA_TURB=0.25, USE_ACCURATE_TURB_JACOBIANS="YES")
+    early_sst = dict(SST_OPTIONS="V1994m", TIME_DISCRE_FLOW="EULER_EXPLICIT", TIME_DISCRE_TURB="EULER_EXPLICIT",
+                     MUSCL_FLOW="NO", MUSCL_TURB="NO", HISTORY_OUTPUT="(ITER, FLOW_ITER_TIME, RMS_RES, AERO_COEFF)")
+    cases = [
+        ("inc_euler", "INC_EULER", {}), ("species", "NAVIER_STOKES+SPECIES", {}),
+        ("navier_stokes", "NAVIER_STOKES", {}), ("navier_stokes", "NAVIER_STOKES", implicit),
+        ("rans_sa", "RANS-SA", {}), ("rans_sa", "RANS-SA", sa),
+        ("rans_sst", "RANS-SST", early_sst), ("rans_sst", "RANS-SST", {}),
+    ]
+    for name, backend, overrides in cases:
         for box in (False, True):
-            cpu, ref = transport_case(solver, name, backend, box, False)
-            gpu, actual = transport_case(solver, name, backend, box, True)
+            cpu, ref = transport_case(solver, name, backend, box, False, overrides)
+            gpu, actual = transport_case(solver, name, backend, box, True, overrides)
             fields = [k for k in cpu[0] if k != "FlowIterTime(s)"]
             compare(cpu, gpu, fields)
             compare(ref, actual, list(ref[0]))
-            print(f"PASS  {backend} {3 if box else 2}D matched {STEPS} steps and {len(ref)} points")
+            mode = "implicit" if "Linear_Solver_Iterations" in cpu[0] else "explicit"
+            print(f"PASS  {backend} {mode} {3 if box else 2}D matched {STEPS} steps and {len(ref)} points")
 
 
 def main():
@@ -196,7 +218,13 @@ def main():
     if not any(5 < row["Linear_Solver_Iterations"] < 12 for row in gpu):
         raise RuntimeError("Expected FGMRES to converge after reorthogonalization before its limit")
     print("PASS  FGMRES reorthogonalization and early convergence")
-    run(solver, "EULER_EXPLICIT", cuda=True, muscl=True)
+    for box, scheme in ((False, "EULER_EXPLICIT"), (True, "EULER_IMPLICIT")):
+        cpu, ref = run(solver, scheme, cuda=False, box=box, muscl=True)
+        gpu, actual = run(solver, scheme, cuda=True, box=box, muscl=True)
+        compare(cpu, gpu, HISTORY + (("rms[RhoW]", "LinSolRes") if box else ()))
+        compare(ref, actual, list(ref[0]))
+        print(f"PASS  {scheme} MUSCL {3 if box else 2}D")
+    run(solver, "EULER_EXPLICIT", cuda=True, muscl=True, reject=True)
     check_transport(solver)
 
 

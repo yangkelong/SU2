@@ -43,6 +43,9 @@ protected:
   vector<su2activematrix> Inlet_TurbVars;  /*!< \brief Turbulence variables at inlet profiles */
 
 public:
+  /*! \brief Whether implicit edge diagonals are recovered by column summation. */
+  bool UsesEdgeReducer() const { return ReducerStrategy; }
+
   /*!
    * \brief Destructor of the class.
    */

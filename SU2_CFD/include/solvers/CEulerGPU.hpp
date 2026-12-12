@@ -25,6 +25,7 @@ struct Face {
   unsigned node;
   int monitor;
   bool wall, noSlip;
+  double spacing;
   double normal[3], unit[3], coord[3], arm[3];
 };
 
@@ -35,13 +36,15 @@ struct Mesh {
   std::vector<Face> faces;
   std::vector<unsigned> row, boundary;
   std::vector<int> incident;
-  std::vector<double> volume, coord, distance, scalar, eddy;
+  std::vector<double> volume, coord, distance, scalar, eddy, blend;
 };
 
 struct Options {
   unsigned points, edges, faces, monitors, steps, scalars;
-  bool viscous, inc, sa;
-  double mu, gas, pr, prt, betaFactor, scalarCfl, diffusion, maxSA;
+  bool viscous, inc, sa, sst, sst2003, accurateTurb, muscl, vanAlbada;
+  bool turbReducer, musclTurb, venkat, venkatTurb;
+  double musclKappa, turbKappa, limiterEps;
+  double mu, gas, pr, prt, betaFactor, scalarCfl, diffusion, maxTurb;
   double scalarInf[8], buffetK, buffetLambda, areaRef;
   double gamma, kappa, entropy, cfl, dtMax, maxUpdate, tolerance, epsilon;
   double rhoInf, pInf, velInf[3], forceRef, lengthRef;
@@ -56,7 +59,8 @@ struct Report {
 
 struct ScalarReport {
   double rms[8], maximum[8];
-  unsigned location[8];
+  unsigned location[8], linearSteps;
+  double linearResidual;
 };
 
 struct Loads {
@@ -77,7 +81,7 @@ std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Opt
 class CEulerGPU {
   CSolver& flow;
   CSolver* aux = nullptr;
-  bool inc, viscous, sa;
+  bool inc, viscous, turb;
   CGeometry* geometry;
   CConfig* config;
   std::unique_ptr<su2gpu::DeviceEuler> device;
