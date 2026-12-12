@@ -444,18 +444,23 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
   /*--- For steady-state flow simulations, we need to loop over ExtIter for the number of time steps ---*/
   /*--- However, ExtIter is the number of FSI iterations, so nIntIter is used in this case ---*/
 
+  const bool timeFlow = output->GetHistoryFields().count("FLOW_ITER_TIME") != 0;
   for (Inner_Iter = 0; Inner_Iter < nInner_Iter; Inner_Iter++) {
     config[val_iZone]->SetInnerIter(Inner_Iter);
 
-    /*--- Run a single iteration of the solver ---*/
+    /*--- Measure each solve directly. The previous output and the current monitor
+     * must not affect this interval. The GPU step synchronizes its stream. ---*/
+    const auto stepStart = timeFlow ? SU2_MPI::Wtime() : 0.0;
 #ifdef SU2_CUDA_FLOW
     if (gpu) {
       gpu->Step();
+      if (timeFlow) output->SetFlowIterationTime(SU2_MPI::Wtime() - stepStart);
     } else
 #endif
     {
       Iterate(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox,
               val_iZone, INST_0);
+      if (timeFlow) output->SetFlowIterationTime(SU2_MPI::Wtime() - stepStart);
       Postprocess(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox,
                   val_iZone, val_iInst);
     }

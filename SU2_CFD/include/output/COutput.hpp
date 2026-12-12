@@ -485,6 +485,9 @@ public:
     curInnerIter = InnerIter;
   }
 
+  /*! \brief Wall time inside the flow solver only, before monitoring and file output. */
+  void SetFlowIterationTime(passivedouble seconds) { SetHistoryOutputValue("FLOW_ITER_TIME", seconds); }
+
   /*!
    * \brief Get the value of particular history output field
    * \param[in] field - Name of the field

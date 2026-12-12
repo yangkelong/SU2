@@ -99,6 +99,11 @@ CFlowCompOutput::CFlowCompOutput(const CConfig *config, unsigned short nDim) : C
 
 void CFlowCompOutput::SetHistoryOutputFields(CConfig *config){
 
+  if (!config->GetMultizone_Problem() && !config->GetTime_Domain()) {
+    AddHistoryOutput("FLOW_ITER_TIME", "FlowIterTime(s)", ScreenOutputFormat::SCIENTIFIC, "FLOW_ITER_TIME",
+                     "Flow iteration in seconds, excluding initialization, monitoring and file output.");
+  }
+
   /// BEGIN_GROUP: RMS_RES, DESCRIPTION: The root-mean-square residuals of the SOLUTION variables.
   /// DESCRIPTION: Root-mean square residual of the density.
   AddHistoryOutput("RMS_DENSITY",    "rms[Rho]",  ScreenOutputFormat::FIXED, "RMS_RES", "Root-mean square residual of the density.", HistoryFieldType::RESIDUAL);
