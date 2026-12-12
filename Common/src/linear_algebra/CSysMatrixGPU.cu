@@ -591,7 +591,7 @@ void CSysMatrix<ScalarType>::ComputeJacobiPreconditionerGPU(const CSysVector<Sca
   const auto rowsPerBlock = std::max<unsigned long>(1, targetThreadsPerBlock / nVar);
   const auto threadsPerBlock = static_cast<unsigned>(rowsPerBlock * nVar);
   const auto blocks = static_cast<unsigned>((nPointDomain + rowsPerBlock - 1) / rowsPerBlock);
-  ApplyJacobiPreconditionerKernel<<<blocks, threadsPerBlock>>>(d_invM, vec.GetDevicePointer(), prod.GetDevicePointer(),
+  ApplyJacobiPreconditionerKernel<<<blocks, threadsPerBlock>>>(d_invM, vec.GetDevicePointer(), prod.GetDeviceOutput(),
                                                                nPointDomain, nVar);
   /*--- Sync so the zone above actually times the kernel, not just the (async) launch call. ---*/
   gpuErrChk(cudaStreamSynchronize(nullptr));
@@ -723,7 +723,7 @@ void CSysMatrix<ScalarType>::ComputeILUPreconditionerGPU(const CSysVector<Scalar
                                 gpu_ilu.col_ind_l, gpu_ilu.row_ptr_u, gpu_ilu.col_ind_u};
 
   auto* d_vec = vec.GetDevicePointer();
-  auto* d_prod = prod.GetDevicePointer();
+  auto* d_prod = prod.GetDeviceOutput();
 
   const auto nLevels = precond_level_ptr.size() - 1;
 
@@ -898,7 +898,7 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSForwardGPU(const CSysVector<ScalarType
                                 gpu.col_ind_l, gpu.row_ptr_u, gpu.col_ind_u};
 
   auto* d_vec = vec.GetDevicePointer();
-  auto* d_prod = prod.GetDevicePointer();
+  auto* d_prod = prod.GetDeviceOutput();
 
   /*--- One thread per block entry, as done in ILU preconditioner ---*/
   const auto threads = static_cast<unsigned>(nVar * nVar);
@@ -964,7 +964,7 @@ void CSysMatrix<ScalarType>::ComputeLU_SGSBackwardGPU(CSysVector<ScalarType>& pr
   const DeviceLDU<ScalarType> M{gpu.d,         gpu.l,         gpu.u,        gpu.row_ptr_l,
                                 gpu.col_ind_l, gpu.row_ptr_u, gpu.col_ind_u};
 
-  auto* d_prod = prod.GetDevicePointer();
+  auto* d_prod = prod.GetDeviceOutput();
 
   /*--- One thread per block entry, as done in ILU preconditioner ---*/
   const auto threads = static_cast<unsigned>(nVar * nVar);
@@ -1047,7 +1047,7 @@ void CSysMatrix<ScalarType>::MatrixVectorProductGPU(const CSysVector<ScalarType>
   SU2_ZONE_SCOPED
 
   ScalarType* d_vec = vec.GetDevicePointer();
-  ScalarType* d_prod = prod.GetDevicePointer();
+  ScalarType* d_prod = prod.GetDeviceOutput();
 
   /*--- Batch several rows per block (see BlockLDU_SpMV_kernel's comment): nVar is small
    * (typically ~4-6), so one row per block would leave most of a warp idle. Aim for ~128
@@ -1071,6 +1071,18 @@ void CSysMatrix<ScalarType>::MatrixVectorProductGPU(const CSysVector<ScalarType>
   /*--- Sync so the zone above actually times the kernel, not just the (async) launch call. ---*/
   gpuErrChk(cudaStreamSynchronize(nullptr));
   gpuErrChk(cudaGetLastError());
+  /*--- Report actual execution once, after the first successful SpMV. Only the
+   * thread issuing device work reaches this code. ---*/
+  static bool reported = false;
+  if (!reported) {
+    int device;
+    cudaDeviceProp props;
+    gpuErrChk(cudaGetDevice(&device));
+    gpuErrChk(cudaGetDeviceProperties(&props, device));
+    std::cout << "CUDA linear solver on device " << device << " (" << props.name << ", compute capability "
+              << props.major << "." << props.minor << ")." << std::endl;
+    reported = true;
+  }
 }
 
 #define INSTANTIATE_MATRIX(TYPE)                                                            \

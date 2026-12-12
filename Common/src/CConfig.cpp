@@ -32,6 +32,10 @@
 #include "../include/CConfig.hpp"
 #undef ENABLE_MAPS
 
+#ifdef SU2_ENABLE_CUDA_KERNELS
+#include <cuda_runtime_api.h>
+#endif
+
 #include "../include/fem/fem_gauss_jacobi_quadrature.hpp"
 #include "../include/toolboxes/classes_multiple_integers.hpp"
 
@@ -3716,19 +3720,24 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                    CURRENT_FUNCTION);
   }
 
-  /*--- nvcc cannot compile the CoDiPack types, so the kernels are only built into the primal
-   * solver (see SU2_ENABLE_CUDA_KERNELS). Catch it here, not minutes into the run. ---*/
+  /*--- Validate the runtime only for an explicit CUDA request. A CUDA build
+   * must still run CPU cases on hosts without a GPU or a driver. ---*/
   if (Enable_Cuda) {
-#ifndef SU2_ENABLE_CUDA_KERNELS
-#ifdef HAVE_CUDA
-    SU2_MPI::Error("ENABLE_CUDA= YES is not available in the AD and direct differentiation solvers,\n"
-                   "       the CUDA kernels are only built into SU2_CFD.",
-                   CURRENT_FUNCTION);
+#ifdef SU2_ENABLE_CUDA_KERNELS
+    int count = 0;
+    const auto status = cudaGetDeviceCount(&count);
+    if (status != cudaSuccess || count == 0) {
+      const string reason = status == cudaSuccess ? "no devices found" : cudaGetErrorString(status);
+      SU2_MPI::Error("ENABLE_CUDA= YES requires a visible CUDA device (" + reason + ").\n"
+                     "       Check the NVIDIA driver and CUDA_VISIBLE_DEVICES or set ENABLE_CUDA= NO.",
+                     CURRENT_FUNCTION);
+    }
+#elif defined(HAVE_CUDA)
+    SU2_MPI::Error("ENABLE_CUDA= YES is not available with forward differentiation.", CURRENT_FUNCTION);
 #else
     SU2_MPI::Error("ENABLE_CUDA= YES but SU2 was not compiled with CUDA support,\n"
                    "       reconfigure the build with -Denable-cuda=true.",
                    CURRENT_FUNCTION);
-#endif
 #endif
   }
 

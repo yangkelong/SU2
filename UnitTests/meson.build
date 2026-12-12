@@ -28,6 +28,10 @@ su2_cfd_tests = files(['Common/CConfig_tests.cpp',
                        'Common/linear_algebra/quantization_tests.cpp',
                        'Common/linear_algebra/edge_residual_blocks_tests.cpp'])
 
+if get_option('enable-cuda')
+  su2_cfd_tests += files('Common/linear_algebra/cuda_vector_tests.cpp')
+endif
+
 # Reverse-mode (algorithmic differentiation) tests:
 su2_cfd_tests_ad = files(['Common/simple_ad_test.cpp',
                           'SU2_CFD/solvers/under_relaxation_ad_tests.cpp',

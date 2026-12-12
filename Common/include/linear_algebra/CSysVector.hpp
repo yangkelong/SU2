@@ -36,6 +36,7 @@
 #include "../parallelization/omp_structure.hpp"
 #include "../parallelization/vectorization.hpp"
 #include "vector_expressions.hpp"
+#include "../toolboxes/allocation_toolbox.hpp"
 #include "../../include/CConfig.hpp"
 
 #ifdef __CUDACC__
@@ -52,9 +53,8 @@ class CSysVector;
  *        tape/expression machinery those types pull in is not compatible with
  *        nvcc's device-code compilation, and device-resident autodiff is not
  *        supported by this GPU path.
- * \note In an AD build this is false even for su2mixedfloat, because the .cu
- *       translation units are not linked into the AD libraries (see
- *       SU2_ENABLE_CUDA_KERNELS in code_config.hpp).
+ * \note Reverse AD can use passive linear systems. Forward AD has no
+ *       kernels (see SU2_ENABLE_CUDA_KERNELS in code_config.hpp).
  */
 #ifdef SU2_ENABLE_CUDA_KERNELS
 template <class ScalarType>
@@ -203,7 +203,7 @@ class CSysVector : public VecExpr::CVecExpr<CSysVector<ScalarType>, ScalarType> 
   unsigned long nElmDomain = 0; /*!< \brief Total number of elements without Ghost cells. */
   unsigned long nVar = 1;       /*!< \brief Number of elements in a block. */
 
-  ScalarType* d_vec_val = nullptr; /*!< \brief Device Pointer to store the vector values on the GPU. */
+  mutable ScalarType* d_vec_val = nullptr; /*!< \brief Device storage, allocated on first upload or kernel write. */
 
 #ifdef HAVE_OMP
   mutable std::unique_ptr<ScalarType[]>
@@ -248,7 +248,7 @@ class CSysVector : public VecExpr::CVecExpr<CSysVector<ScalarType>, ScalarType> 
     if constexpr (su2_gpu_capable_v<ScalarType>) {
       BEGIN_SU2_DEVICE_REGION {
         VecExpr::store_t<const T> stored_expr(expr.derived());
-        VecExpr::AssignDeviceExpression<Op>(d_vec_val, nElm, stored_expr);
+        VecExpr::AssignDeviceExpression<Op>(GetDeviceOutput(), nElm, stored_expr);
       }
       END_SU2_DEVICE_REGION
     }
@@ -261,7 +261,7 @@ class CSysVector : public VecExpr::CVecExpr<CSysVector<ScalarType>, ScalarType> 
 #ifdef SU2_ENABLE_CUDA_KERNELS
     if constexpr (su2_gpu_capable_v<ScalarType>) {
       BEGIN_SU2_DEVICE_REGION
-      VecExpr::AssignDeviceExpression<Op>(d_vec_val, nElm, VecExpr::Bcast<ScalarType>(val));
+      VecExpr::AssignDeviceExpression<Op>(GetDeviceOutput(), nElm, VecExpr::Bcast<ScalarType>(val));
       END_SU2_DEVICE_REGION
     }
 #endif
@@ -407,6 +407,18 @@ class CSysVector : public VecExpr::CVecExpr<CSysVector<ScalarType>, ScalarType> 
    * \brief return device pointer that points to the CSysVector values in GPU memory
    */
   inline ScalarType* GetDevicePointer() const { return d_vec_val; }
+
+  /*!
+   * \brief Allocate the device mirror only when a GPU operation first writes to it.
+   * \note Only call from the single thread issuing device work, before any graph
+   * capture. Expression views built by all threads use the non-allocating getter.
+   */
+  ScalarType* GetDeviceOutput() const {
+    if constexpr (su2_gpu_capable_v<ScalarType>) {
+      if (!d_vec_val && nElm) d_vec_val = GPUMemoryAllocation::gpu_alloc<ScalarType, true>(nElm * sizeof(ScalarType));
+    }
+    return d_vec_val;
+  }
 
   /*!
    * \brief return host pointer that points to the CSysVector values, counterpart of

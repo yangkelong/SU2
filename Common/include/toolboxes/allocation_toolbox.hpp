@@ -125,7 +125,7 @@ inline T* gpu_alloc(size_t size) noexcept {
 template <class T>
 inline void gpu_free(T* ptr) noexcept {
 #ifdef HAVE_CUDA
-  gpuErrChk(cudaFree((void*)ptr));
+  if (ptr != nullptr) gpuErrChk(cudaFree((void*)ptr));
 #endif
 }
 /*!

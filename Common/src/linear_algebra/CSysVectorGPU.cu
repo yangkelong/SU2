@@ -78,60 +78,27 @@ __global__ void DotKernel(const ScalarType* __restrict__ x, const ScalarType* __
   }
 }
 
-/*!
- * \brief Cap on n*m (the number of dot products one MultiDotKernel launch computes), sizing the
- *        per-thread accumulator array below and the block's shared-memory reduction buffer -
- *        both compile-time sized, since CUDA has no runtime-sized register/local arrays.
- *        FGCRODR's Ritz-value path (CSysSolve.cpp) can reach n = m+1 with m =
- *        LINEAR_SOLVER_RESTART_DEFLATION (user-configurable, default 4 but not uncommon to raise
- *        into the tens), so n*m grows quadratically with that setting - e.g. m=10 already needs
- *        110. Sized generously above realistic usage; multiDotGPU raises a clear SU2_MPI::Error
- *        rather than silently truncating if a caller ever needs more.
- */
-constexpr unsigned int MULTIDOT_MAX_NM = 1024;
+/*--- Bound the scratch space per thread, not the dimensions of the Krylov basis.
+ * A tile can hold 1x64 products for Gram-Schmidt or 8x8 for deflation. ---*/
+constexpr unsigned int MULTIDOT_TILE = 64;
 
-/*!
- * \brief Caps on the individual vector counts n and m, bounding the fixed-size pointer arrays
- *        passed into MultiDotKernel by value as ordinary launch parameters.
- *        Asymmetric because the two call sites in this codebase produce genuinely asymmetric
- *        shapes. multiDotGPU always puts whichever of n, m is larger into the "large" kernel
- *        argument (transposing the result back if needed).
- */
-constexpr unsigned int MULTIDOT_MAX_VEC_LARGE = 256;
-constexpr unsigned int MULTIDOT_MAX_VEC_SMALL = 64;
-
-/*!
- * \brief Fixed-size array of device pointers, passed to MultiDotKernel by value (see
- *        MULTIDOT_MAX_VEC_LARGE/SMALL for why).
- */
-template <class ScalarType, unsigned int MaxCount>
+template <class ScalarType>
 struct MultiDotPointers {
-  const ScalarType* ptr[MaxCount];
+  const ScalarType* ptr[MULTIDOT_TILE];
 };
 
 /*!
- * \brief Compute the aCount*bCount matrix of dot products D(a,b) = <A[a], B[b]> in a single pass
- *        over the data: every thread reads each of the aCount+bCount vectors once per k and
- *        forms all aCount*bCount products from that same read, so the vectors are only ever read
- *        once total (aCount+bCount reads of length size, not aCount*bCount), and the reduction
- *        stays memory-bound.
- * \note Each thread accumulates its own private running aCount*bCount sums while striding over k
- *       (kept in thread-local storage, capped at MULTIDOT_MAX_NM - small enough that it should
- *       stay resident in registers or L1 for realistic shapes, cheap either way next to the
- *       K-length main loop's DRAM traffic). Only after that loop do threads combine: a
- *       warp-shuffle reduction, then one shared-memory combine and one atomicAdd per (a,b) per
- *       block, so total atomics are O(aCount*bCount * numBlocks), not O(aCount*bCount * size).
- * \note A is the "large" argument (up to MULTIDOT_MAX_VEC_LARGE), B the "small" one (up to
- *       MULTIDOT_MAX_VEC_SMALL) - the caller (multiDotGPU) is responsible for putting the larger
- *       of its two vector counts into A, and transposing the result back if it had to swap.
+ * \brief Accumulate a rectangular tile of V^T W directly into the full row-major result.
+ * \note The host passes the two sets of pointers by value. Only the final dot products
+ * cross back to the host, regardless of how many tiles the basis requires.
  */
 template <class ScalarType>
-__global__ void MultiDotKernel(MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_LARGE> A, unsigned int aCount,
-                               MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_SMALL> B, unsigned int bCount,
-                               unsigned long size, ScalarType* __restrict__ D) {
+__global__ void MultiDotKernel(MultiDotPointers<ScalarType> A, unsigned int aCount,
+                               MultiDotPointers<ScalarType> B, unsigned int bCount, unsigned long size,
+                               ScalarType* __restrict__ D, size_t rowStride) {
   const unsigned int nm = aCount * bCount;
 
-  ScalarType local[MULTIDOT_MAX_NM];
+  ScalarType local[MULTIDOT_TILE];
   for (unsigned int t = 0; t < nm; ++t) local[t] = ScalarType(0);
 
   const auto stride = static_cast<unsigned long>(blockDim.x) * gridDim.x;
@@ -167,7 +134,7 @@ __global__ void MultiDotKernel(MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_LAR
     for (unsigned int t = 0; t < nm; ++t) {
       ScalarType sum = 0;
       for (unsigned int w = 0; w < warpsPerBlock; ++w) sum += warpPartials[w * nm + t];
-      atomicAdd(&D[t], sum);
+      atomicAdd(&D[(t / bCount) * rowStride + t % bCount], sum);
     }
   }
 }
@@ -192,15 +159,15 @@ void SetUseDeviceExpressions(bool use) { use_device_expressions = use; }
 template <class ScalarType>
 void CSysVector<ScalarType>::HtDTransfer(bool trigger) const {
   SU2_ZONE_SCOPED
-  if (trigger)
-    gpuErrChk(cudaMemcpy((void*)(d_vec_val), (void*)&vec_val[0], (sizeof(ScalarType) * nElm), cudaMemcpyHostToDevice));
+  if (trigger && nElm)
+    gpuErrChk(cudaMemcpy(GetDeviceOutput(), vec_val, sizeof(ScalarType) * nElm, cudaMemcpyHostToDevice));
 }
 
 template <class ScalarType>
 void CSysVector<ScalarType>::DtHTransfer(bool trigger) const {
   SU2_ZONE_SCOPED
-  if (trigger)
-    gpuErrChk(cudaMemcpy((void*)(&vec_val[0]), (void*)d_vec_val, (sizeof(ScalarType) * nElm), cudaMemcpyDeviceToHost));
+  if (trigger && nElm)
+    gpuErrChk(cudaMemcpy(vec_val, d_vec_val, sizeof(ScalarType) * nElm, cudaMemcpyDeviceToHost));
 }
 
 template <class ScalarType>
@@ -232,42 +199,23 @@ ScalarType CSysVector<ScalarType>::dotGPU(const CSysVector& other) const {
 
 /*!
  * \brief Multi vector dot product, local(i,j) = <V[i0+i], W[j]>, via MultiDotKernel.
- * \note Whichever of n, m is larger is passed as MultiDotKernel's "A" (large-capacity) argument
- *       and the other as "B" (small-capacity) - see MULTIDOT_MAX_VEC_LARGE/SMALL for why - so if
- *       m > n, V and W (and their counts) are swapped for the call, and the resulting m*n matrix
- *       is transposed back into the n*m shape the caller expects (cheap: this matrix is at most
- *       MULTIDOT_MAX_NM elements, nowhere near the size of the reduction itself).
  */
 template <class ScalarType>
 su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSysVector<ScalarType>>& V, const size_t i0,
                                                           const size_t n, const std::vector<CSysVector<ScalarType>>& W,
                                                           const size_t m) {
   const size_t nm = n * m;
-  if (nm > MULTIDOT_MAX_NM) {
-    SU2_MPI::Error("CSysVector::multiDotGPU: n*m exceeds MULTIDOT_MAX_NM, raise that constant in "
-                   "CSysVectorGPU.cu.",
-                   CURRENT_FUNCTION);
-  }
-
   su2matrix<ScalarType> local;
   local.resize(n, m);
   if (nm == 0) return local;
 
-  const bool swap = m > n;
-  const size_t aCount = swap ? m : n;
-  const size_t bCount = swap ? n : m;
-  if (aCount > MULTIDOT_MAX_VEC_LARGE || bCount > MULTIDOT_MAX_VEC_SMALL) {
-    SU2_MPI::Error("CSysVector::multiDotGPU: n or m exceeds MULTIDOT_MAX_VEC_LARGE/SMALL, raise "
-                   "those constants in CSysVectorGPU.cu.",
-                   CURRENT_FUNCTION);
+  const size_t size = V[i0].nElmDomain;
+  if (size == 0) {
+    local.setConstant(0);
+    return local;
   }
 
-  const size_t size = V[0].nElmDomain;
-
-  /*--- Persistent device workspace for the output only, cached across calls and freed
-   * automatically when the program exits (static local destruction), instead of leaking. The
-   * V/W pointers themselves need no device buffer at all: they go to MultiDotKernel as ordinary
-   * by-value launch parameters (see MultiDotPointers/MULTIDOT_MAX_VEC_LARGE/SMALL). ---*/
+  /*--- Keep the result buffer across calls, growing it as the basis expands. ---*/
   struct Workspace {
     ScalarType* d_D = nullptr;
     size_t capacity = 0;
@@ -285,51 +233,33 @@ su2matrix<ScalarType> CSysVector<ScalarType>::multiDotGPU(const std::vector<CSys
   static Workspace ws;
   ws.EnsureCapacity(nm);
 
-  MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_LARGE> aPtrs{};
-  MultiDotPointers<ScalarType, MULTIDOT_MAX_VEC_SMALL> bPtrs{};
-  if (!swap) {
-    for (size_t i = 0; i < n; ++i) aPtrs.ptr[i] = V[i0 + i].GetDevicePointer();
-    for (size_t j = 0; j < m; ++j) bPtrs.ptr[j] = W[j].GetDevicePointer();
-  } else {
-    for (size_t i = 0; i < m; ++i) aPtrs.ptr[i] = W[i].GetDevicePointer();
-    for (size_t j = 0; j < n; ++j) bPtrs.ptr[j] = V[i0 + j].GetDevicePointer();
-  }
-
   gpuErrChk(cudaMemsetAsync(ws.d_D, 0, nm * sizeof(ScalarType)));
 
   constexpr unsigned int threadsPerBlock = 256;
   const auto blocks = static_cast<unsigned int>(std::min<size_t>((size + threadsPerBlock - 1) / threadsPerBlock, 1024));
-  const auto sharedBytes = static_cast<size_t>(threadsPerBlock / 32u) * nm * sizeof(ScalarType);
 
-  /*--- sharedBytes can exceed the default 48KB static shared-memory limit for large nm (the
-   * FGCRODR deflation matrix in particular, see MULTIDOT_MAX_NM); opt in to the device's larger
-   * "dynamic" limit once, the first time it is actually needed, rather than always paying for
-   * the query. ---*/
-  static size_t optedInSharedBytes = 0;
-  if (sharedBytes > optedInSharedBytes) {
-    gpuErrChk(cudaFuncSetAttribute(MultiDotKernel<ScalarType>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                   static_cast<int>(sharedBytes)));
-    optedInSharedBytes = sharedBytes;
+  /*--- Prefer square tiles for two large bases, widening the other dimension
+   * when either basis is small. At most 64 partial sums per thread and 4 KiB of
+   * dynamic shared memory per block in double precision. ---*/
+  const auto tileRows = std::min(n, MULTIDOT_TILE / std::min<size_t>(m, 8));
+  const auto tileCols = std::min(m, MULTIDOT_TILE / tileRows);
+  for (size_t i = 0; i < n; i += tileRows) {
+    const auto rows = std::min(tileRows, n - i);
+    MultiDotPointers<ScalarType> a{};
+    for (size_t r = 0; r < rows; ++r) a.ptr[r] = V[i0 + i + r].GetDevicePointer();
+    for (size_t j = 0; j < m; j += tileCols) {
+      const auto cols = std::min(tileCols, m - j);
+      MultiDotPointers<ScalarType> b{};
+      for (size_t c = 0; c < cols; ++c) b.ptr[c] = W[j + c].GetDevicePointer();
+
+      const auto sharedBytes = (threadsPerBlock / 32u) * rows * cols * sizeof(ScalarType);
+      MultiDotKernel<ScalarType><<<blocks, threadsPerBlock, sharedBytes>>>(
+          a, static_cast<unsigned>(rows), b, static_cast<unsigned>(cols), size, ws.d_D + i * m + j, m);
+      gpuErrChk(cudaPeekAtLastError());
+    }
   }
 
-  MultiDotKernel<ScalarType><<<blocks, threadsPerBlock, sharedBytes>>>(
-      aPtrs, static_cast<unsigned int>(aCount), bPtrs, static_cast<unsigned int>(bCount), size, ws.d_D);
-
-  if (!swap) {
-    gpuErrChk(cudaMemcpyAsync(local.data(), ws.d_D, nm * sizeof(ScalarType), cudaMemcpyDeviceToHost));
-    gpuErrChk(cudaStreamSynchronize(nullptr));
-  } else {
-    /*--- D is aCount*bCount = m*n row-major (D(a,b) = <W[a],V[b]>); local is n*m with
-     * local(i,j) = <V[i],W[j]> = D(j,i), i.e. local is D transposed. ---*/
-    static std::vector<ScalarType> D;
-    D.resize(nm);
-    gpuErrChk(cudaMemcpyAsync(D.data(), ws.d_D, nm * sizeof(ScalarType), cudaMemcpyDeviceToHost));
-    gpuErrChk(cudaStreamSynchronize(nullptr));
-    for (size_t i = 0; i < n; ++i)
-      for (size_t j = 0; j < m; ++j) local(i, j) = D[j * n + i];
-  }
-  gpuErrChk(cudaGetLastError());
-
+  gpuErrChk(cudaMemcpy(local.data(), ws.d_D, nm * sizeof(ScalarType), cudaMemcpyDeviceToHost));
   return local;
 }
 

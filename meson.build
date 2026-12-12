@@ -269,7 +269,9 @@ endif
 # CUDA dependencies
 if get_option('enable-cuda')
   su2_cpp_args += '-DHAVE_CUDA'
-  su2_deps += meson.get_compiler('cuda').find_library('cudart', required : true)
+  # Host sources also include CUDA headers. Resolve both headers and the runtime
+  # through the toolkit, even when they are outside the host compiler's search path.
+  su2_deps += dependency('cuda', modules : ['cudart'])
 endif
 
 # blas-type dependencies
