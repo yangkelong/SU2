@@ -105,6 +105,11 @@ CFlowIncOutput::CFlowIncOutput(CConfig *config, unsigned short nDim) : CFlowOutp
 }
 
 void CFlowIncOutput::SetHistoryOutputFields(CConfig *config){
+  if (!config->GetMultizone_Problem() && !config->GetTime_Domain()) {
+    AddHistoryOutput("FLOW_ITER_TIME", "FlowIterTime(s)", ScreenOutputFormat::SCIENTIFIC, "FLOW_ITER_TIME",
+                     "Flow iteration in seconds, excluding initialization, monitoring and file output.");
+  }
+
 
   /// BEGIN_GROUP: RMS_RES, DESCRIPTION: The root-mean-square residuals of the SOLUTION variables.
   /// DESCRIPTION: Root-mean square residual of the pressure.

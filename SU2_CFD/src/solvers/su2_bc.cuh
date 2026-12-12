@@ -16,7 +16,7 @@ namespace su2gpu {
 template <int Dim>
 __device__ inline void boundaryFlux(const State<Dim>& interior, const State<Dim>& freestream, const double* normal,
                                     double gamma, double kappa, double entropyFix, double* flux,
-                                    double* jacLeft = nullptr) {
+                                    double* jacLeft = nullptr, State<Dim>* far = nullptr) {
   for (int v = 0; v < Dim + 2; ++v) flux[v] = 0.0;
 
   double outward[Dim], unit[Dim], area2 = 0.0;
@@ -57,6 +57,7 @@ __device__ inline void boundaryFlux(const State<Dim>& interior, const State<Dim>
     velocity2 += exterior.vel[d] * exterior.vel[d];
   }
   exterior.h = exterior.p / (gm1 * exterior.rho) + 0.5 * velocity2 + exterior.p / exterior.rho;
+  if (far) *far = exterior;
   roe<Dim>(interior, exterior, outward, gamma, kappa, entropyFix, flux);
   /*--- SU2 adds only the interior Jacobian to this point's diagonal block,
    * treating the characteristic exterior state as fixed. ---*/

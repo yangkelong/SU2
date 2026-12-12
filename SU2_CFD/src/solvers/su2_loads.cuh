@@ -12,16 +12,19 @@ namespace su2gpu {
 /*--- Mirror CFVMFlowSolverBase::Pressure_Forces using the updated primitive states.
  * Zero the monitor slots and the trailing aggregate slot before each launch. ---*/
 template <int D>
-__global__ void sumLoads(Options o, const Face* faces, const State<D>* states, Loads* loads) {
+__global__ void sumLoads(Options o, const Face* faces, const State<D>* states, Loads* loads, const double* traction) {
   static_assert(D == 2 || D == 3);
   const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= o.faces) return;
   const Face& face = faces[index];
   if (face.monitor < 0) return;
 
-  const double pressure = -(states[face.node].p - o.pInf) / o.forceRef;
-  const double fx = pressure * face.normal[0];
-  const double fy = pressure * face.normal[1];
+  /*--- Group 0 is total, group 1 is pressure and group 2 is viscous. ---*/
+  loads += blockIdx.y * (o.monitors + 1);
+  const double pressure = blockIdx.y == 2 ? 0.0 : -(states[face.node].p - o.pInf) / o.forceRef;
+  const double* shear = traction && blockIdx.y != 1 ? traction + size_t(index) * D : nullptr;
+  const double fx = pressure * face.normal[0] + (shear ? shear[0] : 0.0);
+  const double fy = pressure * face.normal[1] + (shear ? shear[1] : 0.0);
 
   /*--- The moment arm already includes 1/RefLength. SU2 stores separate
    * center-of-pressure numerators using absolute, unscaled coordinates. ---*/
@@ -34,7 +37,7 @@ __global__ void sumLoads(Options o, const Face* faces, const State<D>* states, L
       atomicAdd(&load.center[0], fy * face.coord[0]);
       atomicAdd(&load.center[1], fx * face.coord[1]);
     } else {
-      const double fz = pressure * face.normal[2];
+      const double fz = pressure * face.normal[2] + (shear ? shear[2] : 0.0);
       atomicAdd(&load.force[2], fz);
       atomicAdd(&load.moment[0], fz * face.arm[1] - fy * face.arm[2]);
       atomicAdd(&load.moment[1], fx * face.arm[2] - fz * face.arm[0]);
@@ -50,7 +53,7 @@ template <int D>
 __global__ void finishLoads(Options o, Loads* loads) {
   static_assert(D == 2 || D == 3);
   const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index > o.monitors) return;
+  if (index >= (o.monitors + 1) * (o.viscous ? 3 : 1)) return;
   Loads& load = loads[index];
   const double fx = load.force[0], fy = load.force[1];
   if constexpr (D == 2) {

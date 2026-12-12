@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the device-resident Euler solver against SU2's CPU solver in double precision."""
+"""Check the device-resident flow solvers against SU2's CPU solver in double precision."""
 
 import argparse
 import csv
@@ -116,6 +116,63 @@ def compare(cpu, gpu, fields):
     print("  Max absolute differences  " + "  ".join(errors))
 
 
+def transport_case(solver, name, backend, box, cuda):
+    """Use a common 3D smoke test or map the same options to the 2D airfoil."""
+    config = (QUICKSTART / f"{name}_box_cuda.cfg").read_text()
+    options = {}
+    for line in config.splitlines():
+        key, _, value = line.partition("%")[0].partition("=")
+        if key.strip():
+            options[key.strip()] = value.strip()
+    options["ENABLE_CUDA"] = options["CUDA_FLOW"] = "YES" if cuda else "NO"
+    if not box:
+        for key in list(options):
+            if key.startswith(("MARKER_", "MESH_")) or key == "SIDESLIP_ANGLE":
+                del options[key]
+        options.update(MESH_FILENAME="mesh_NACA0012_inv.su2", MARKER_FAR="(farfield)",
+                       MARKER_MONITORING="(airfoil)")
+        if name == "inc_euler":
+            options.update(MARKER_EULER="(airfoil)", INC_VELOCITY_INIT="(1.0, 0.05, 0.0)")
+        else:
+            options.update(MARKER_HEATFLUX="(airfoil, 0.0)", REYNOLDS_NUMBER="50000", CFL_NUMBER="0.1")
+    env = os.environ.copy()
+    if not cuda:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        if not box:
+            shutil.copy(QUICKSTART / options["MESH_FILENAME"], work)
+        (work / "run.cfg").write_text("".join(f"{k}= {v}\n" for k, v in options.items()))
+        result = subprocess.run([str(solver), "-t", "1", "run.cfg"], cwd=work, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        if result.returncode or (f"CUDA resident {backend} (" in result.stdout) != cuda:
+            raise RuntimeError(f"{name} failed or used the wrong backend\n{result.stdout}")
+        history = read_csv(work / "history.csv", "Inner_Iter", STEPS)
+        if not all(row["FlowIterTime(s)"] > 0 for row in history):
+            raise RuntimeError("Invalid flow iteration time")
+        restart = read_csv(work / "restart_flow.csv", "PointID", math.prod(BOX_SIZE) if box else 5233)
+        if name in ("species", "rans_sa"):
+            fields = ("Species_0", "Species_1") if name == "species" else ("Nu_Tilde",)
+            for key in fields:
+                values = [row[key] for row in restart]
+                if min(values) < 0 or max(values) - min(values) < 1e-10:
+                    raise RuntimeError(f"Negative or uniform {key} field")
+        return history, restart
+
+
+def check_transport(solver):
+    models = {"inc_euler": "INC_EULER", "navier_stokes": "NAVIER_STOKES",
+              "rans_sa": "RANS-SA", "species": "NAVIER_STOKES+SPECIES"}
+    for name, backend in models.items():
+        for box in (False, True):
+            cpu, ref = transport_case(solver, name, backend, box, False)
+            gpu, actual = transport_case(solver, name, backend, box, True)
+            fields = [k for k in cpu[0] if k != "FlowIterTime(s)"]
+            compare(cpu, gpu, fields)
+            compare(ref, actual, list(ref[0]))
+            print(f"PASS  {backend} {3 if box else 2}D matched {STEPS} steps and {len(ref)} points")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("solver", type=Path, help="path to the CUDA-enabled SU2_CFD")
@@ -140,6 +197,7 @@ def main():
         raise RuntimeError("Expected FGMRES to converge after reorthogonalization before its limit")
     print("PASS  FGMRES reorthogonalization and early convergence")
     run(solver, "EULER_EXPLICIT", cuda=True, muscl=True)
+    check_transport(solver)
 
 
 if __name__ == "__main__":

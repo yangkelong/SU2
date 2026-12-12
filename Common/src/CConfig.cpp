@@ -3718,9 +3718,14 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     SU2_MPI::Error("CUDA_FLOW requires a double-precision CUDA build without automatic differentiation.", CURRENT_FUNCTION);
 #endif
     if (!Enable_Cuda) SU2_MPI::Error("CUDA_FLOW requires ENABLE_CUDA= YES.", CURRENT_FUNCTION);
-    if (val_software != SU2_COMPONENT::SU2_CFD || Kind_Solver != MAIN_SOLVER::EULER || Multizone_Problem ||
+    const bool supported = Kind_Solver == MAIN_SOLVER::EULER || Kind_Solver == MAIN_SOLVER::NAVIER_STOKES ||
+                           Kind_Solver == MAIN_SOLVER::RANS || Kind_Solver == MAIN_SOLVER::INC_EULER;
+    if ((Kind_Solver == MAIN_SOLVER::RANS && MUSCL_Turb) ||
+        (Kind_Species_Model != SPECIES_MODEL::NONE && MUSCL_Species))
+      SU2_MPI::Error("CUDA_FLOW requires first-order turbulence and species transport.", CURRENT_FUNCTION);
+    if (val_software != SU2_COMPONENT::SU2_CFD || !supported || Multizone_Problem ||
         Time_Domain || GetTime_Marching() != TIME_MARCHING::STEADY || ContinuousAdjoint || DiscreteAdjoint) {
-      SU2_MPI::Error("CUDA_FLOW requires a single-zone, steady, direct EULER case in SU2_CFD.", CURRENT_FUNCTION);
+      SU2_MPI::Error("CUDA_FLOW requires a single-zone, steady, direct EULER, INC_EULER, NAVIER_STOKES or RANS case.", CURRENT_FUNCTION);
     }
   }
 

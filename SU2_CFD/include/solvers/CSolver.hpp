@@ -69,6 +69,9 @@
 using namespace std;
 
 class CSolver {
+#ifdef SU2_CUDA_FLOW
+  friend class CEulerGPU;
+#endif
 protected:
   enum : size_t {OMP_MIN_SIZE = 32}; /*!< \brief Chunk size for small loops. */
 

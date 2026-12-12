@@ -36,6 +36,9 @@
  * \author F. Palacios
  */
 class CNSSolver final : public CEulerSolver {
+#ifdef SU2_CUDA_FLOW
+  friend class CEulerGPU;
+#endif
 private:
 
   vector<su2double> Surface_Buffet_Metric;  /*!< \brief Integrated separation sensor for each monitoring surface. */

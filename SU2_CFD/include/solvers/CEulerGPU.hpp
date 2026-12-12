@@ -24,7 +24,7 @@ struct Edge {
 struct Face {
   unsigned node;
   int monitor;
-  bool wall;
+  bool wall, noSlip;
   double normal[3], unit[3], coord[3], arm[3];
 };
 
@@ -35,11 +35,14 @@ struct Mesh {
   std::vector<Face> faces;
   std::vector<unsigned> row, boundary;
   std::vector<int> incident;
-  std::vector<double> volume;
+  std::vector<double> volume, coord, distance, scalar, eddy;
 };
 
 struct Options {
-  unsigned points, edges, faces, monitors, steps;
+  unsigned points, edges, faces, monitors, steps, scalars;
+  bool viscous, inc, sa;
+  double mu, gas, pr, prt, betaFactor, scalarCfl, diffusion, maxSA;
+  double scalarInf[8], buffetK, buffetLambda, areaRef;
   double gamma, kappa, entropy, cfl, dtMax, maxUpdate, tolerance, epsilon;
   double rhoInf, pInf, velInf[3], forceRef, lengthRef;
   double cosAlpha, sinAlpha, cosBeta, sinBeta;
@@ -51,6 +54,11 @@ struct Report {
   int failed;
 };
 
+struct ScalarReport {
+  double rms[8], maximum[8];
+  unsigned location[8];
+};
+
 struct Loads {
   double force[3], moment[3], center[3], lift, drag, side, efficiency, thrust, torque, merit;
 };
@@ -58,8 +66,8 @@ struct Loads {
 class DeviceEuler {
  public:
   virtual ~DeviceEuler() = default;
-  virtual void Step(Report& report, Loads* loads) = 0;
-  virtual void Download(double* solution, double* residual, double* dt) const = 0;
+  virtual void Step(Report& report, Loads* loads, ScalarReport* extra, double* buffet) = 0;
+  virtual void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes, double* eddy) const = 0;
 };
 
 std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Options& options, const double* solution);
@@ -67,16 +75,18 @@ std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Opt
 }  // namespace su2gpu
 
 class CEulerGPU {
-  CEulerSolver& flow;
+  CSolver& flow;
+  CSolver* aux = nullptr;
+  bool inc, viscous, sa;
   CGeometry* geometry;
   CConfig* config;
   std::unique_ptr<su2gpu::DeviceEuler> device;
   std::vector<su2gpu::Loads> loads;
   std::vector<int> monitoring;
-  std::vector<double> dt;
+  std::vector<double> dt, eddy, buffet;
 
  public:
-  CEulerGPU(CSolver* solver, CGeometry* geometry, CConfig* config);
+  CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config);
   void Step();
   void PrepareOutput(CSolver** solvers, bool final);
 };
