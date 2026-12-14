@@ -6,6 +6,8 @@
  */
 
 #include "../../include/solvers/CEulerGPU.hpp"
+#include <algorithm>
+#include <limits>
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
 namespace su2gpu {
@@ -39,6 +41,9 @@ struct View {
   double *distance, *scalar, *scalarRes, *eddy, *blend, *limiter;
   unsigned char* firstOrder;
   ScalarReport* stats;
+  unsigned char* afterFirst;
+  double *localZ, *localW;
+  double *prev, *older, *prevTurb, *olderTurb;
   double *solution, *residual, *rawDt, *dt, *radius, *flux;
   double *left, *right, *diagonal, *inverse, *increment;
   KrylovData* krylov;
@@ -100,7 +105,7 @@ __device__ void primitive(const double* u, Options o, State<D>& s, Report* repor
 template <int D>
 __global__ void initialize(Options o, View<D> v) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < o.points) primitive(v.solution + i * (D + 2), o, v.state[i], v.report, o.sst ? v.scalar[2 * i] : 0);
+  if (i < o.nodes) primitive(v.solution + i * (D + 2), o, v.state[i], v.report, o.sst ? v.scalar[2 * i] : 0);
 }
 
 template <int D, bool Implicit>
@@ -182,6 +187,15 @@ __global__ void assemble(Options o, View<D> v) {
       for (int k = 0; k < B; ++k) diagonal[k] += sign * block[k];
     }
   }
+  if (o.dualOrder) {
+    const double scale = v.volume[i] / o.physicalDt;
+    for (int k = 0; k < N; ++k) {
+      const size_t a = i * N + k;
+      sum[k] += scale * (o.dualOrder == 1 ? v.solution[a] - v.prev[a] :
+                         0.5 * (3 * v.solution[a] - 4 * v.prev[a] + v.older[a]));
+      if constexpr (Implicit) diagonal[k * N + k] += scale * (o.dualOrder == 1 ? 1 : 1.5);
+    }
+  }
   const auto start = v.boundary[i], end = v.boundary[i + 1];
   for (unsigned j = start; j < end; ++j) {
     const auto& face = v.faces[j];
@@ -205,12 +219,18 @@ __global__ void assemble(Options o, View<D> v) {
     } else {
       radius += spectralRadius(v.state[i], v.state[i], face.normal);
       State<D> far = exterior;
-      boundaryFlux(v.state[i], exterior, face.normal, o.gamma, o.kappa, o.entropy, flux,
-                   Implicit ? jac : nullptr, &far, o.sst ? o.scalarInf[0] : 0);
+      double n[D];
+      for (int d = 0; d < D; ++d) n[d] = -face.normal[d];
+      if (face.kind == Boundary::Far) {
+        boundaryFlux(v.state[i], exterior, face.normal, o.gamma, o.kappa, o.entropy, flux,
+                     Implicit ? jac : nullptr, &far, o.sst ? o.scalarInf[0] : 0);
+      } else {
+        far = openState(o, face, v.state[i], v.report);
+        roe(v.state[i], far, n, o.gamma, o.kappa, o.entropy, flux);
+        if constexpr (Implicit) roeJacobian(v.state[i], far, n, o.gamma, o.kappa, o.entropy, jac, nullptr);
+      }
       if (o.scalars) v.far[j] = far;
-      if (o.viscous) {
-        double n[D];
-        for (int d = 0; d < D; ++d) n[d] = -face.normal[d];
+      if (o.viscous && face.kind == Boundary::Far) {
         viscousFlux(o, v, i, i, far, n, flux, Implicit ? jac : nullptr, nullptr, face.spacing);
       }
     }
@@ -222,6 +242,7 @@ __global__ void assemble(Options o, View<D> v) {
     const auto& face = v.faces[j];
     if (!face.wall) continue;
     if (face.noSlip) {
+      thermalWall(o, face, v.state, v.eddy, sum[N - 1], Implicit ? diagonal + N * (N - 1) : nullptr);
       for (int d = 1; d <= D; ++d) {
         sum[d] = 0;
         if constexpr (Implicit)
@@ -249,7 +270,8 @@ __global__ void assemble(Options o, View<D> v) {
   double raw = o.cfl * v.volume[i] / radius;
   if (diff > 0) raw = fmin(raw, 0.25 * o.cfl * v.volume[i] * v.volume[i] / diff);
   v.rawDt[i] = raw;
-  v.dt[i] = fmin(raw, o.dtMax);
+  v.dt[i] = o.physicalStep ? o.physicalDt : fmin(raw, o.dtMax);
+  if (o.dualOrder && !Implicit) v.dt[i] = fmin(v.dt[i], (2.0 / 3) * o.physicalDt);
   if constexpr (Implicit) {
     for (int k = 0; k < N; ++k) diagonal[k * N + k] += v.volume[i] / v.dt[i];
     for (int k = 0; k < B; ++k) v.diagonal[i * B + k] = diagonal[k];
@@ -333,8 +355,11 @@ __global__ void advance(Options o, View<D> v) {
   primitive(u, o, v.state[i], v.report, o.sst ? v.scalar[2 * i] : 0);
 }
 
+template <int D> class PartitionedEuler;
+
 template <int D>
 class ResidentEuler final : public DeviceEuler {
+  friend class PartitionedEuler<D>;
   static constexpr int N = D + 2;
   Options o;
   View<D> v{};
@@ -365,8 +390,9 @@ class ResidentEuler final : public DeviceEuler {
 
   template <int K>
   void turbulence(unsigned grid) {
-    if (o.venkatTurb) limitSlopes<D, true><<<grid, threads, 0, stream>>>(o, v);
+    if (o.venkatTurb) limitSlopes<D, true><<<blocks(o.stencil), threads, 0, stream>>>(o, v);
     assembleTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
+    if (o.devices > 1) return;
     if (o.steps) {
       auto apply = [&](const double* x, double* z, double* w) {
         precondition<K><<<grid, threads, 0, stream>>>(o.points, v, x, z);
@@ -388,10 +414,11 @@ class ResidentEuler final : public DeviceEuler {
   void iterate() {
     const unsigned grid = blocks(o.points);
     if (o.inc) betaMaximum<<<1, threads, 0, stream>>>(o, v);
-    if (o.venkat) limitSlopes<D, false><<<grid, threads, 0, stream>>>(o, v);
+    if (o.venkat) limitSlopes<D, false><<<blocks(o.stencil), threads, 0, stream>>>(o, v);
     evaluateEdges<D, Implicit><<<blocks(o.edges), threads, 0, stream>>>(o, v);
     assemble<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
     if constexpr (Implicit) {
+      if (o.devices > 1) return;
       auto apply = [&](const double* x, double* z, double* w) {
         precondition<N><<<grid, threads, 0, stream>>>(o.points, v, x, z);
         applyMatrix<<<grid, threads, 0, stream>>>(o.points, v, z, w);
@@ -399,10 +426,23 @@ class ResidentEuler final : public DeviceEuler {
       solveFGMRES(size_t(o.points) * N, o.steps, o.tolerance, v.residual, v.increment,
                   basis, directions, v.krylov, stream, apply);
     }
+    advanceFlow<Implicit>();
+  }
+
+  template <bool Implicit>
+  void advanceFlow() {
+    const unsigned grid = blocks(o.points);
     advance<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
     reducePoints<D><<<grid, threads, 0, stream>>>(o, v.residual, v.rawDt, partial);
     finishReport<D><<<1, threads, 0, stream>>>(o, partial, grid, v.krylov, v.report);
-    if (o.viscous || o.muscl) gradients<<<grid, threads, 0, stream>>>(o, v);
+    if (o.devices == 1) finishIteration();
+  }
+
+  /*--- Multi-GPU partitions refresh the halo before computing the next
+   * gradients and viscous wall loads. The single-device graph includes both. ---*/
+  void finishIteration() {
+    const unsigned grid = blocks(o.points);
+    if (o.viscous || o.muscl) gradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
     if (o.viscous && o.faces) wallStress<<<blocks(o.faces), threads, 0, stream>>>(o, v);
     if (o.faces) {
       const dim3 gridLoads(blocks(o.faces), o.viscous ? 3 : 1);
@@ -415,9 +455,9 @@ class ResidentEuler final : public DeviceEuler {
         speciesResidual<<<grid, threads, 0, stream>>>(o, v);
         speciesUpdate<<<grid, threads, 0, stream>>>(o, v);
       }
-      scalarStats<<<o.scalars, threads, 0, stream>>>(o, v);
+      if (o.devices == 1) scalarStats<<<o.scalars, threads, 0, stream>>>(o, v);
     }
-    finishLoads<D><<<blocks(loadCount), threads, 0, stream>>>(o, loads);
+    if (o.devices == 1) finishLoads<D><<<blocks(loadCount), threads, 0, stream>>>(o, loads);
     gpuErrChk(cudaPeekAtLastError());
   }
 
@@ -430,8 +470,16 @@ class ResidentEuler final : public DeviceEuler {
     v.boundary = upload(mesh.boundary);
     v.incident = upload(mesh.incident);
     v.volume = upload(mesh.volume);
-    v.solution = allocate(size, solution);
-    v.state = allocate<State<D>>(o.points);
+    v.solution = allocate(size_t(o.nodes) * N, solution);
+    if (o.dualOrder) {
+      v.afterFirst = allocate<unsigned char>(1);
+      gpuErrChk(cudaMemset(v.afterFirst, 0, 1));
+      v.prev = allocate(size, solution);
+      if (o.dualOrder == 2) v.older = allocate(size, solution);
+      v.prevTurb = upload(mesh.scalar);
+      if (o.dualOrder == 2) v.olderTurb = upload(mesh.scalar);
+    }
+    v.state = allocate<State<D>>(o.nodes);
     v.residual = allocate<double>(size);
     v.rawDt = allocate<double>(o.points);
     v.dt = allocate<double>(o.points);
@@ -444,7 +492,7 @@ class ResidentEuler final : public DeviceEuler {
     if (o.muscl) v.firstOrder = allocate<unsigned char>(o.edges);
     if (o.viscous || o.muscl) {
       v.coord = upload(mesh.coord);
-      const size_t rows = size_t(o.points) * (D + 1 + o.scalars + o.muscl);
+      const size_t rows = size_t(o.stencil) * (D + 1 + o.scalars + o.muscl);
       v.grad = allocate<double>(rows * D);
       if (o.venkat || o.venkatTurb) v.limiter = allocate<double>(rows);
     }
@@ -460,6 +508,7 @@ class ResidentEuler final : public DeviceEuler {
       v.eddy = upload(mesh.eddy);
       v.blend = upload(mesh.blend);
       v.stats = allocate<ScalarReport>(1);
+      gpuErrChk(cudaMemset(v.stats, 0, sizeof(ScalarReport)));
     }
     v.report = allocate<Report>(1);
     loadCount = (o.monitors + 1) * (o.viscous ? 3 : 1);
@@ -472,8 +521,15 @@ class ResidentEuler final : public DeviceEuler {
       v.diagonal = allocate<double>(size * N);
       v.inverse = allocate<double>(size * N);
       v.increment = allocate<double>(size);
-      basis = allocate<double>(size * (o.steps + 1));
-      directions = allocate<double>(size * o.steps);
+      if (o.devices == 1) {
+        basis = allocate<double>(size * (o.steps + 1));
+        directions = allocate<double>(size * o.steps);
+      } else {
+        v.localZ = allocate<double>(size_t(o.nodes) * N);
+        v.localW = allocate<double>(size);
+        gpuErrChk(cudaMemset(v.localZ, 0, size_t(o.nodes) * N * sizeof(double)));
+        gpuErrChk(cudaMemset(v.localW, 0, size * sizeof(double)));
+      }
       v.krylov = allocate<KrylovData>(1);
     }
 
@@ -481,9 +537,9 @@ class ResidentEuler final : public DeviceEuler {
      * dependencies are on the device, so no host reads interrupt the graph. ---*/
     gpuErrChk(cudaStreamCreate(&stream));
     gpuErrChk(cudaMemsetAsync(v.report, 0, sizeof(Report), stream));
-    initialize<<<blocks(o.points), threads, 0, stream>>>(o, v);
+    initialize<<<blocks(o.nodes), threads, 0, stream>>>(o, v);
     if (o.muscl) gpuErrChk(cudaMemsetAsync(v.firstOrder, 0, o.edges, stream));
-    if (o.viscous || o.muscl) gradients<<<blocks(o.points), threads, 0, stream>>>(o, v);
+    if (o.viscous || o.muscl) gradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
     gpuErrChk(cudaPeekAtLastError());
     gpuErrChk(cudaStreamSynchronize(stream));
     cudaGraph_t graph;
@@ -512,6 +568,10 @@ class ResidentEuler final : public DeviceEuler {
   void Step(Report& report, Loads* output, ScalarReport* extra, double* buffet) override {
     /*--- A failure is terminal. Keep its flag across kernels, including initialization. ---*/
     gpuErrChk(cudaGraphLaunch(stepGraph, stream));
+    readSummary(report, output, extra, buffet);
+  }
+
+  void readSummary(Report& report, Loads* output, ScalarReport* extra, double* buffet) {
     if (buffet) {
       gpuErrChk(cudaMemcpyAsync(buffet, v.buffet, (o.monitors + 1) * sizeof(double), cudaMemcpyDeviceToHost, stream));
     }
@@ -520,6 +580,21 @@ class ResidentEuler final : public DeviceEuler {
     }
     gpuErrChk(cudaMemcpyAsync(&report, v.report, sizeof(Report), cudaMemcpyDeviceToHost, stream));
     gpuErrChk(cudaMemcpyAsync(output, loads, loadCount * sizeof(Loads), cudaMemcpyDeviceToHost, stream));
+    gpuErrChk(cudaStreamSynchronize(stream));
+  }
+
+  void EndTimeStep() override {
+    if (!o.dualOrder) return;
+    /*--- Captured pointers remain fixed. Rotate values only after the last
+     * pseudo-iteration, keeping both time levels in device memory. ---*/
+    auto shift = [&](double* older, double* prev, const double* current, size_t width) {
+      const size_t bytes = size_t(o.points) * width * sizeof(double);
+      if (older) gpuErrChk(cudaMemcpyAsync(older, prev, bytes, cudaMemcpyDeviceToDevice, stream));
+      gpuErrChk(cudaMemcpyAsync(prev, current, bytes, cudaMemcpyDeviceToDevice, stream));
+    };
+    gpuErrChk(cudaMemsetAsync(v.afterFirst, 1, 1, stream));
+    shift(v.older, v.prev, v.solution, N);
+    if (o.scalars) shift(v.olderTurb, v.prevTurb, v.scalar, o.scalars);
     gpuErrChk(cudaStreamSynchronize(stream));
   }
 
@@ -540,9 +615,18 @@ class ResidentEuler final : public DeviceEuler {
   }
 };
 
+#include "su2_partition.cuh"
+
 }  // namespace
 
 std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Options& o, const double* solution) {
+  if (o.devices > 1) {
+    int count = 0;
+    gpuErrChk(cudaGetDeviceCount(&count));
+    if (o.devices > static_cast<unsigned>(count)) return nullptr;
+    if (dim == 2) return std::make_unique<PartitionedEuler<2>>(mesh, o, solution);
+    return std::make_unique<PartitionedEuler<3>>(mesh, o, solution);
+  }
   if (dim == 2) return std::make_unique<ResidentEuler<2>>(mesh, o, solution);
   return std::make_unique<ResidentEuler<3>>(mesh, o, solution);
 }

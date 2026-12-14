@@ -64,6 +64,80 @@ __device__ inline void boundaryFlux(const State<Dim>& interior, const State<Dim>
   if (jacLeft) roeJacobian<Dim>(interior, exterior, outward, gamma, kappa, entropyFix, jacLeft, nullptr);
 }
 
+/*--- Static-pressure outlet or prescribed total conditions. As in
+ * CEulerSolver, the characteristic state is frozen in the flux Jacobian. ---*/
+template <int D>
+__device__ State<D> openState(Options o, const Face& face, const State<D>& s, Report* report) {
+  State<D> x{};
+  const double gm = o.gamma - 1;
+  double vn = 0, u2 = 0, alpha = 0;
+  for (int d = 0; d < D; ++d) {
+    const double n = -face.normal[d] / face.area;
+    vn += n * s.vel[d];
+    alpha += n * face.direction[d];
+    u2 += s.vel[d] * s.vel[d];
+  }
+  const double riemann = vn + 2 * s.a / gm;
+  if (face.kind == Boundary::Outlet) {
+    if (u2 >= s.a * s.a) return s;
+    x.p = face.value;
+    x.rho = pow(x.p / (s.p * pow(1 / s.rho, o.gamma)), 1 / o.gamma);
+    x.a = sqrt(o.gamma * x.p / x.rho);
+    const double delta = riemann - 2 * x.a / gm - vn;
+    u2 = 0;
+    for (int d = 0; d < D; ++d) {
+      x.vel[d] = s.vel[d] - delta * face.normal[d] / face.area;
+      u2 += x.vel[d] * x.vel[d];
+    }
+  } else {
+    const double pt = face.atWall ? s.p : face.value;
+    const double tt = face.atWall ? s.p / (o.gas * s.rho) : face.temperature;
+    const double h = o.gamma * o.gas * tt / gm;
+    const double total = gm * (h - s.h + 0.5 * u2) + s.a * s.a;
+    const double a = 1 + 0.5 * gm * alpha * alpha, b = -gm * alpha * riemann;
+    const double c = 0.5 * gm * riemann * riemann - 2 * total / gm;
+    const double speed = fmax(0.0, (sqrt(fmax(0.0, b * b - 4 * a * c)) - b) / (2 * a));
+    u2 = fmin(speed * speed, total - 0.5 * gm * speed * speed);
+    const double a2 = total - 0.5 * gm * u2;
+    const double t = a2 / (o.gamma * o.gas);
+    x.p = pt * pow(t / tt, o.gamma / gm);
+    x.rho = x.p / (o.gas * t);
+    x.a = sqrt(a2);
+    for (int d = 0; d < D; ++d) x.vel[d] = sqrt(u2) * face.direction[d];
+  }
+  x.h = x.p / (gm * x.rho) + 0.5 * u2 + x.p / x.rho + (o.sst ? o.scalarInf[0] : 0);
+  if (!(x.rho > 0 && x.p > 0 && u2 >= 0 && isfinite(x.h))) atomicExch(&report->failed, 1);
+  return x;
+}
+
+template <int D>
+__device__ void thermalWall(Options o, const Face& face, const State<D>* state, const double* eddy,
+                            double& energy, double* jac) {
+  const auto& s = state[face.node];
+  if (face.kind == Boundary::HeatFlux) {
+    energy -= face.value * face.area;
+    return;
+  }
+  const bool fixed = face.kind == Boundary::Temperature;
+  const auto& sample = fixed ? state[face.neighbor] : s;
+  double transfer = face.value;
+  if (fixed) {
+    const double cp = o.gamma * o.gas / (o.gamma - 1);
+    transfer = cp * (o.mu / o.pr + (eddy ? eddy[face.node] / o.prt : 0)) / face.normalDistance;
+  }
+  transfer *= face.area;
+  energy += transfer * (sample.p / (o.gas * sample.rho) - face.temperature);
+  if (!jac) return;
+  const double factor = transfer / s.rho, invCv = (o.gamma - 1) / o.gas;
+  double speed2 = 0;
+  for (int d = 0; d < D; ++d) {
+    speed2 += s.vel[d] * s.vel[d];
+    if (!fixed) jac[d + 1] -= factor * invCv * s.vel[d];
+  }
+  jac[0] += factor * (0.5 * invCv * speed2 - face.temperature);
+  jac[D + 1] += factor * invCv;
+}
+
 /*--- Apply BC_Sym_Plane after adding all weak boundary fluxes. Use the
  * corrected symmetry unit normal where multiple walls meet. ---*/
 template <int Dim>

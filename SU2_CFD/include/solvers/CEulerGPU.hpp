@@ -21,7 +21,13 @@ struct Edge {
   double normal[3];
 };
 
+enum class Boundary { Far, Slip, HeatFlux, Temperature, HeatTransfer, Inlet, Outlet };
+
 struct Face {
+  Boundary kind;
+  unsigned neighbor;
+  bool atWall;
+  double value, temperature, direction[3], turb[2], area, normalDistance;
   unsigned node;
   int monitor;
   bool wall, noSlip;
@@ -41,6 +47,11 @@ struct Mesh {
 
 struct Options {
   unsigned points, edges, faces, monitors, steps, scalars;
+  /*--- Owned points, gradient stencil (one ring) and total points
+   * (two rings when needed) coincide on a single device. ---*/
+  unsigned nodes, stencil, devices, dualOrder;
+  bool physicalStep;
+  double physicalDt;
   bool viscous, inc, sa, sst, sst2003, accurateTurb, muscl, vanAlbada;
   bool turbReducer, musclTurb, venkat, venkatTurb;
   double musclKappa, turbKappa, limiterEps;
@@ -71,6 +82,7 @@ class DeviceEuler {
  public:
   virtual ~DeviceEuler() = default;
   virtual void Step(Report& report, Loads* loads, ScalarReport* extra, double* buffet) = 0;
+  virtual void EndTimeStep() = 0;
   virtual void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes, double* eddy) const = 0;
 };
 

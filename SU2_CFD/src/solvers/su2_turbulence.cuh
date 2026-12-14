@@ -6,6 +6,13 @@
  */
 #pragma once
 
+/*--- SetDualTime_Solver resets local CFL to the flow CFL at each physical
+ * step boundary, including the turbulence system. ---*/
+template <int D>
+__device__ double turbDt(Options o, View<D> v, size_t i) {
+  return (o.dualOrder && *v.afterFirst ? 1.0 : o.scalarCfl) * v.dt[i];
+}
+
 /*--- Original SA without ft2, smooth walls, standard modified vorticity. ---*/
 __device__ inline double fv1(double chi) {
   const double cube = chi * chi * chi;
@@ -69,7 +76,7 @@ __device__ double shearSquared(Options o, View<D> v, size_t i, bool strain) {
 template <int D>
 __global__ void blendSST(Options o, View<D> v) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= o.points) return;
+  if (i >= o.stencil) return;
   const double rho = v.state[i].rho, k = v.scalar[2 * i], w = v.scalar[2 * i + 1];
   const double dist = v.distance[i], eps2 = o.epsilon * o.epsilon;
   const auto* grad = v.grad + (i * (D + 3 + o.muscl) + D + 1) * D;
@@ -186,6 +193,21 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
   } else {
     sstSource(o, v, i, sum, diag);
   }
+  if (o.dualOrder) {
+    const double scale = v.volume[i] / o.physicalDt;
+    for (int k = 0; k < K; ++k) {
+      const size_t a = i * K + k;
+      const double now = yi[k] * (K == 1 ? 1 : ri);
+      const double prev = v.prevTurb[a] * (K == 1 ? 1 : v.prev[i * (D + 2)]);
+      if (o.dualOrder == 1) {
+        sum[k] += scale * (now - prev);
+      } else {
+        const double older = v.olderTurb[a] * (K == 1 ? 1 : v.older[i * (D + 2)]);
+        sum[k] += 0.5 * scale * (3 * now - 4 * prev + older);
+      }
+      diag[k * K + k] += scale * (o.dualOrder == 1 ? 1 : 1.5);
+    }
+  }
   bool wall = false;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
@@ -197,7 +219,18 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
     double q = 0;
     for (int d = 0; d < D; ++d) q -= 0.5 * (v.state[i].vel[d] + far.vel[d]) * face.normal[d];
     for (int k = 0; k < K; ++k) {
-      sum[k] += q * (q >= 0 ? yi[k] * (K == 1 ? 1 : ri) : o.scalarInf[k] * (K == 1 ? 1 : far.rho));
+      double ghost = face.kind == Boundary::Outlet ? yi[k] : o.scalarInf[k];
+      if (face.kind == Boundary::Inlet) {
+        if constexpr (K == 1) {
+          ghost = face.turb[0] * o.mu / far.rho;
+        } else {
+          double speed2 = 0;
+          for (int d = 0; d < D; ++d) speed2 += far.vel[d] * far.vel[d];
+          ghost = 1.5 * speed2 * face.turb[0] * face.turb[0];
+          if (k) ghost *= far.rho / (o.mu * face.turb[1]);
+        }
+      }
+      sum[k] += q * (q >= 0 ? yi[k] * (K == 1 ? 1 : ri) : ghost * (K == 1 ? 1 : far.rho));
       diag[k * K + k] += fmax(q, 0.0);
     }
   }
@@ -208,7 +241,7 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
     for (size_t a = v.row[i]; a < v.row[i + 1]; ++a)
       for (int b = 0; b < B; ++b) v.left[a * B + b] = 0;
   }
-  for (int k = 0; k < K; ++k) diag[k * K + k] += v.volume[i] / (o.scalarCfl * v.dt[i]);
+  for (int k = 0; k < K; ++k) diag[k * K + k] += v.volume[i] / turbDt(o, v, i);
   for (int b = 0; b < B; ++b) v.diagonal[i * B + b] = diag[b];
   invert<K>(diag, v.inverse + i * B, v.report);
 }
@@ -243,7 +276,7 @@ __global__ void updateTurbulence(Options o, View<D> v) {
   double du[K], relax = 1;
   for (int k = 0; k < K; ++k) {
     const auto b = i * K + k;
-    du[k] = o.steps ? v.increment[b] : -o.scalarCfl * v.dt[i] / v.volume[i] * v.scalarRes[b];
+    du[k] = o.steps ? v.increment[b] : -turbDt(o, v, i) / v.volume[i] * v.scalarRes[b];
     const double ratio = fabs(du[k] / (weight * y[k] + o.epsilon));
     if (ratio > o.maxTurb) relax = fmin(relax, o.maxTurb / ratio);
   }

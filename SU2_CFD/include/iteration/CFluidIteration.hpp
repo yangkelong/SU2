@@ -29,6 +29,9 @@
 #pragma once
 
 #include "CIteration.hpp"
+#include <memory>
+
+class CEulerGPU;
 
 /*!
  * \class CFluidIteration
@@ -37,6 +40,9 @@
  * \author T. Economon
  */
 class CFluidIteration : public CIteration {
+  /*--- Preserve device fields, time levels and the captured graph across physical steps. ---*/
+  std::shared_ptr<CEulerGPU> gpu;
+
  public:
   /*!
    * \brief Constructor of the class.

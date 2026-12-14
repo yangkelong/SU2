@@ -16,7 +16,7 @@ __device__ inline double venkat(double proj, double delta, double eps) {
 template <int D, bool Turb>
 __global__ void limitSlopes(Options o, View<D> v) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= o.points) return;
+  if (i >= o.stencil) return;
   const int width = D + 1 + o.scalars + o.muscl;
   const double kappa = Turb ? o.turbKappa : o.musclKappa;
   for (int row = 0; row < width; ++row) {

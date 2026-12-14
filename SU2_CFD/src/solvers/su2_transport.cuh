@@ -69,7 +69,7 @@ __device__ double property(Options o, View<D> v, size_t i, int k) {
 template <int D>
 __global__ void gradients(Options o, View<D> v) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= o.points) return;
+  if (i >= o.stencil) return;
   const int width = D + 1 + o.scalars + o.muscl;
   for (int k = 0; k < width; ++k) {
     const double here = property(o, v, i, k);

@@ -434,9 +434,8 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
              val_iZone, INST_0);
 
 #ifdef SU2_CUDA_FLOW
-  std::unique_ptr<CEulerGPU> gpu;
-  if (config[val_iZone]->GetCudaFlow()) {
-    gpu = std::make_unique<CEulerGPU>(solver[val_iZone][val_iInst][MESH_0],
+  if (config[val_iZone]->GetCudaFlow() && (!gpu || steady)) {
+    gpu = std::make_shared<CEulerGPU>(solver[val_iZone][val_iInst][MESH_0],
                                       geometry[val_iZone][val_iInst][MESH_0], config[val_iZone]);
   }
 #endif
@@ -481,6 +480,12 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
     /*--- If the iteration has converged, break the loop ---*/
     if (StopCalc) break;
   }
+
+#ifdef SU2_CUDA_FLOW
+  /*--- SU2's time-averaging output reads every physical state, even if
+   * no file is written. No fields are downloaded during pseudo-iterations. ---*/
+  if (gpu && !steady) gpu->PrepareOutput(solver[val_iZone][val_iInst][MESH_0], true);
+#endif
 
   if (multizone && steady) {
     Output(output, geometry, solver, config, config[val_iZone]->GetOuterIter(), StopCalc, val_iZone, val_iInst);

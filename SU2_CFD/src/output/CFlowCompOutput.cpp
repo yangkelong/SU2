@@ -99,7 +99,7 @@ CFlowCompOutput::CFlowCompOutput(const CConfig *config, unsigned short nDim) : C
 
 void CFlowCompOutput::SetHistoryOutputFields(CConfig *config){
 
-  if (!config->GetMultizone_Problem() && !config->GetTime_Domain()) {
+  if (!config->GetMultizone_Problem()) {
     AddHistoryOutput("FLOW_ITER_TIME", "FlowIterTime(s)", ScreenOutputFormat::SCIENTIFIC, "FLOW_ITER_TIME",
                      "Flow iteration in seconds, excluding initialization, monitoring and file output.");
   }

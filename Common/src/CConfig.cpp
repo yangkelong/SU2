@@ -3722,9 +3722,16 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                            Kind_Solver == MAIN_SOLVER::RANS || Kind_Solver == MAIN_SOLVER::INC_EULER;
     if (Kind_Species_Model != SPECIES_MODEL::NONE && MUSCL_Species)
       SU2_MPI::Error("CUDA_FLOW requires first-order species transport.", CURRENT_FUNCTION);
+    const bool dual = TimeMarching == TIME_MARCHING::DT_STEPPING_1ST || TimeMarching == TIME_MARCHING::DT_STEPPING_2ND;
+    const bool marching = TimeMarching == TIME_MARCHING::TIME_STEPPING;
+    if (Time_Domain && ((!dual && !marching) || Kind_Solver == MAIN_SOLVER::INC_EULER ||
+                        Kind_Species_Model != SPECIES_MODEL::NONE || Restart || Unst_CFL != 0 || !(Time_Step > 0) ||
+                        (marching && Kind_Solver == MAIN_SOLVER::RANS)))
+      SU2_MPI::Error("Unsteady CUDA_FLOW needs fixed TIME_STEP, UNST_CFL_NUMBER=0 and compressible flow without "
+                     "restart or species. RANS requires dual time stepping.", CURRENT_FUNCTION);
     if (val_software != SU2_COMPONENT::SU2_CFD || !supported || Multizone_Problem ||
-        Time_Domain || GetTime_Marching() != TIME_MARCHING::STEADY || ContinuousAdjoint || DiscreteAdjoint) {
-      SU2_MPI::Error("CUDA_FLOW requires a single-zone, steady, direct EULER, INC_EULER, NAVIER_STOKES or RANS case.", CURRENT_FUNCTION);
+        (!Time_Domain && TimeMarching != TIME_MARCHING::STEADY) || ContinuousAdjoint || DiscreteAdjoint) {
+      SU2_MPI::Error("CUDA_FLOW requires a single-zone, direct EULER, INC_EULER, NAVIER_STOKES or RANS case.", CURRENT_FUNCTION);
     }
   }
 

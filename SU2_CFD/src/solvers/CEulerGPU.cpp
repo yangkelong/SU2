@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 
@@ -118,10 +119,27 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   o.limiterEps = std::max(length * length * length, std::numeric_limits<double>::epsilon());
   o.vanAlbada = config->GetKind_SlopeLimit_Flow() == LIMITER::VAN_ALBADA_EDGE;
   o.viscous = viscous = turb || config->GetKind_Solver() == MAIN_SOLVER::NAVIER_STOKES;
-  o.points = geometry->GetnPoint();
+  o.nodes = o.stencil = o.points = geometry->GetnPoint();
   o.edges = geometry->GetnEdge();
   o.monitors = config->GetnMarker_Monitoring();
   o.steps = config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT ? config->GetLinear_Solver_Iter() : 0;
+  o.devices = 1;
+  if (const char* count = std::getenv("SU2_CUDA_GPUS")) {
+    char* end = nullptr;
+    const long n = std::strtol(count, &end, 10);
+    if (*end || n < 1 || n > 64 || n > o.points)
+      SU2_MPI::Error("SU2_CUDA_GPUS must be 1 to 64 and no larger than the mesh.", CURRENT_FUNCTION);
+    o.devices = static_cast<unsigned>(n);
+  }
+  if (o.devices > 1 && (inc || config->GetKind_Species_Model() != SPECIES_MODEL::NONE))
+    SU2_MPI::Error("Multi-GPU CUDA_FLOW requires compressible EULER, NAVIER_STOKES or RANS without species.", CURRENT_FUNCTION);
+  const auto marching = config->GetTime_Marching();
+  o.physicalStep = marching == TIME_MARCHING::TIME_STEPPING;
+  o.dualOrder = marching == TIME_MARCHING::DT_STEPPING_1ST ? 1 : marching == TIME_MARCHING::DT_STEPPING_2ND ? 2 : 0;
+  if (o.physicalStep) config->SetDelta_UnstTimeND(config->GetDelta_UnstTime());
+  o.physicalDt = config->GetDelta_UnstTimeND();
+  if ((o.physicalStep || o.dualOrder) && !(o.physicalDt > 0 && std::isfinite(o.physicalDt)))
+    SU2_MPI::Error("CUDA_FLOW needs a finite positive physical time step.", CURRENT_FUNCTION);
   o.gamma = config->GetGamma();
   o.kappa = config->GetRoe_Kappa();
   o.entropy = config->GetEntropyFix_Coeff();
@@ -225,14 +243,19 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   mesh.boundary.resize(o.points + 1);
   for (unsigned m = 0; m < geometry->GetnMarker(); ++m) {
     const auto kind = config->GetMarker_All_KindBC(m);
-    const bool solid = viscous ? kind == HEAT_FLUX : kind == EULER_WALL;
-    if (!solid && kind != FAR_FIELD && (viscous || kind != SYMMETRY_PLANE))
-      SU2_MPI::Error("Unsupported CUDA_FLOW boundary. Viscous runs allow far-field and adiabatic walls.", CURRENT_FUNCTION);
+    const auto& tag = config->GetMarker_All_TagBound(m);
+    const bool solid = viscous ? (kind == HEAT_FLUX || kind == ISOTHERMAL || kind == HEAT_TRANSFER)
+                               : kind == EULER_WALL;
+    const bool open = kind == INLET_FLOW || kind == OUTLET_FLOW;
+    if (open && (inc || (aux && !turb) || config->GetInlet_Profile_From_File() ||
+                 (kind == INLET_FLOW && config->GetKind_Inlet() != INLET_TYPE::TOTAL_CONDITIONS)))
+      SU2_MPI::Error("CUDA_FLOW supports compressible total-condition inlets and pressure outlets without species "
+                     "or inlet files.", CURRENT_FUNCTION);
+    if (!solid && !open && kind != FAR_FIELD && (viscous || kind != SYMMETRY_PLANE))
+      SU2_MPI::Error("Unsupported CUDA_FLOW boundary. See Docs/GPU.md.", CURRENT_FUNCTION);
     if (viscous && solid) {
-      const auto tag = config->GetMarker_All_TagBound(m);
-      if (config->GetWall_HeatFlux(tag) != 0 || config->GetMarker_All_PyCustom(m) ||
-          config->GetWallRoughnessProperties(tag).first != WALL_TYPE::SMOOTH)
-        SU2_MPI::Error("CUDA_FLOW requires stationary adiabatic walls.", CURRENT_FUNCTION);
+      if (config->GetMarker_All_PyCustom(m) || config->GetWallRoughnessProperties(tag).first != WALL_TYPE::SMOOTH)
+        SU2_MPI::Error("CUDA_FLOW requires smooth stationary walls with prescribed thermal data.", CURRENT_FUNCTION);
       if (aux && !turb) {
         for (unsigned k = 0; k < o.scalars; ++k) {
           if (config->GetWall_SpeciesType(tag, k) != WALL_SPECIES_TYPE::FLUX || config->GetWall_SpeciesVal(tag, k) != 0)
@@ -250,19 +273,64 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
         }
       }
     }
+    double heatFlux = 0;
+    if (kind == HEAT_FLUX) {
+      heatFlux = config->GetWall_HeatFlux(tag) / config->GetHeat_Flux_Ref();
+      if (config->GetIntegrated_HeatFlux()) heatFlux /= geometry->GetSurfaceArea(config, m);
+    }
     for (unsigned long v = 0; v < geometry->GetnVertex(m); ++v) {
       auto* vertex = geometry->vertex[m][v];
       su2gpu::Face face{};
       face.node = vertex->GetNode();
       face.monitor = monitoring[m];
-      face.wall = kind != FAR_FIELD;
+      face.wall = solid || kind == SYMMETRY_PLANE;
       face.noSlip = viscous && solid;
       std::copy_n(vertex->GetNormal(), dim, face.normal);
       std::copy_n(geometry->nodes->GetCoord(face.node), dim, face.coord);
+      using B = su2gpu::Boundary;
+      face.kind = face.wall ? B::Slip : B::Far;
+      face.area = sqrt(std::inner_product(face.normal, face.normal + dim, face.normal, 0.0));
+      if (kind == HEAT_FLUX) {
+        face.kind = B::HeatFlux;
+        face.value = heatFlux;
+      } else if (kind == ISOTHERMAL) {
+        face.kind = B::Temperature;
+        face.temperature = config->GetIsothermal_Temperature(tag) / config->GetTemperature_Ref();
+        face.neighbor = vertex->GetNormal_Neighbor();
+        const auto* coord = geometry->nodes->GetCoord(face.neighbor);
+        double unit[3]{};
+        for (unsigned d = 0; d < dim; ++d) unit[d] = face.normal[d] / face.area;
+        face.normalDistance = GeometryToolbox::NormalDistance(dim, unit, coord, face.coord);
+        if (!(face.normalDistance > 0 && face.temperature > 0))
+          SU2_MPI::Error("Isothermal walls require positive temperature and normal distance.", CURRENT_FUNCTION);
+      } else if (kind == HEAT_TRANSFER) {
+        face.kind = B::HeatTransfer;
+        face.temperature = config->GetWall_HeatTransfer_Temperature(tag) / config->GetTemperature_Ref();
+        face.value = config->GetWall_HeatTransfer_Coefficient(tag) * config->GetTemperature_Ref() /
+                     config->GetHeat_Flux_Ref();
+      } else if (kind == INLET_FLOW) {
+        face.kind = B::Inlet;
+        face.value = flow.GetInletPtotal(m, v) / config->GetPressure_Ref();
+        face.temperature = flow.GetInletTtotal(m, v) / config->GetTemperature_Ref();
+        face.atWall = geometry->nodes->GetViscousBoundary(face.node);
+        double mag = 0;
+        for (unsigned d = 0; d < dim; ++d) {
+          face.direction[d] = config->GetInletUseNormal() ? face.normal[d] : flow.GetInletFlowDir(m, v, d);
+          mag += face.direction[d] * face.direction[d];
+        }
+        if (!(mag > 0 && face.value > 0 && face.temperature > 0 && face.area > 0))
+          SU2_MPI::Error("Invalid CUDA_FLOW inlet state or direction.", CURRENT_FUNCTION);
+        for (unsigned d = 0; d < dim; ++d) face.direction[d] /= sqrt(mag);
+        if (turb) std::copy_n(config->GetInlet_TurbVal(tag), o.scalars, face.turb);
+      } else if (kind == OUTLET_FLOW) {
+        face.kind = B::Outlet;
+        face.value = config->GetOutlet_Pressure(tag) / config->GetPressure_Ref();
+        if (!(face.value > 0 && face.area > 0)) SU2_MPI::Error("Invalid outlet pressure or area.", CURRENT_FUNCTION);
+      }
       if (face.noSlip && o.sst) {
         face.spacing = vertex->GetNearestNeighborDistance();
         if (!(face.spacing > 0)) SU2_MPI::Error("SST needs positive wall spacing.", CURRENT_FUNCTION);
-      } else if (viscous && !solid && o.steps) {
+      } else if (viscous && kind == FAR_FIELD && o.steps) {
         const auto* neighbor = geometry->nodes->GetCoord(vertex->GetNormal_Neighbor());
         for (unsigned d = 0; d < dim; ++d) face.spacing += pow(face.coord[d] - neighbor[d], 2);
         face.spacing = sqrt(face.spacing);
@@ -292,6 +360,8 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   loads.resize((o.monitors + 1) * (viscous ? 3 : 1));
   dt.resize(o.points);
   device = su2gpu::MakeEuler(dim, mesh, o, flow.GetNodes()->GetSolution().data());
+  if (!device) SU2_MPI::Error("Insufficient visible CUDA devices or unsupported partition.", CURRENT_FUNCTION);
+  if (o.devices > 1) std::cout << "CUDA partitions: " << o.devices << std::endl;
   const char* model = inc ? "INC_EULER" : o.sst ? "RANS-SST" : o.sa ? "RANS-SA" :
                       aux ? "NAVIER_STOKES+SPECIES" : viscous ? "NAVIER_STOKES" : "Euler";
   std::cout << "CUDA resident " << model << " (" << dim << "D, " << o.points << " points, " << o.edges << " edges, "
@@ -322,8 +392,11 @@ void CEulerGPU::Step() {
         aux->Point_Max_Coord(k, d) = geometry->nodes->GetCoord(extra.location[k], d);
     }
   }
-  flow.Min_Delta_Time = r.dtMin;
-  flow.Max_Delta_Time = r.dtMax;
+  /*--- SetTime_Step reports the raw minimum before overriding the local
+   * CFL with UNST_CFL_NUMBER (zero for fixed dt) and the maximum with dt. ---*/
+  const bool physical = config->GetTime_Marching() == TIME_MARCHING::TIME_STEPPING;
+  flow.Min_Delta_Time = physical && config->GetTimeIter() ? 0.0 : r.dtMin;
+  flow.Max_Delta_Time = physical ? config->GetDelta_UnstTime() : r.dtMax;
   flow.SetCFL_Local_Stats(config->GetCFL(MESH_0));
   if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) {
     if (turb) {
@@ -391,13 +464,15 @@ void CEulerGPU::PrepareOutput(CSolver** solvers, bool final) {
     if (iter && iter % freq == 0) write = true;
   }
   if (!write) return;
+  if (config->GetTime_Domain()) device->EndTimeStep();
 
   auto* nodes = flow.GetNodes();
   device->Download(nodes->GetSolution().data(), &flow.LinSysRes[0], dt.data(),
                    aux ? aux->GetNodes()->GetSolution().data() : nullptr, aux ? &aux->LinSysRes[0] : nullptr,
                    turb ? eddy.data() : nullptr);
   if (aux) {
-    const double ratio = turb ? config->GetCFLRedCoeff_Turb() : config->GetCFLRedCoeff_Species();
+    const double ratio = !turb ? config->GetCFLRedCoeff_Species() :
+                         config->GetTimeIter() ? 1.0 : config->GetCFLRedCoeff_Turb();
     for (unsigned i = 0; i < dt.size(); ++i) {
       aux->GetNodes()->SetDelta_Time(i, ratio * dt[i]);
       if (turb) aux->GetNodes()->SetmuT(i, eddy[i]);
