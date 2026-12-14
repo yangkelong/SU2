@@ -45,11 +45,11 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 
 | 物理模型 | GPU 上的离散与推进 | 边界和示例 |
 | --- | --- | --- |
-| 可压缩无黏流 `EULER` | 一阶或 MUSCL 二阶 Roe，显式 Euler 或隐式 Euler。隐式用 FGMRES 和块 Jacobi，1 到 32 步，无嵌套求解 | 滑移壁、对称、远场、总状态或质量流量入口、静压出口和超声速进出口。一阶定常还支持一对平移周期面。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
+| 可压缩无黏流 `EULER` | 一阶或 MUSCL 二阶 Roe，显式 Euler 或隐式 Euler。隐式用 FGMRES 和块 Jacobi，1 到 32 步，无嵌套求解 | 滑移壁、对称、远场、总状态或质量流量入口、静压出口和超声速进出口。一阶定常还支持一对平移或旋转周期面。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
 | 不可压缩无黏流 `INC_EULER` | 常密度、人工可压缩法，`KIND_INCOMP_SYSTEM= DENSITY_BASED`，一阶 FDS，显式 Euler，关闭能量方程 | 滑移壁、对称、远场。[不可压缩箱体](../QuickStart/inc_euler_box_cuda.cfg) |
-| 可压缩层流 `NAVIER_STOKES` | 一阶或 MUSCL 二阶 Roe，Green–Gauss 原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
-| 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
-| 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
+| 可压缩层流 `NAVIER_STOKES` | 一阶或 MUSCL 二阶 Roe，Green–Gauss 原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。一阶定常支持一对平移或旋转周期面。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
+| 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。一阶定常支持一对平移或旋转周期面。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
+| 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。一阶定常支持一对平移或旋转周期面。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
 | 无反应多组分 `NAVIER_STOKES` + `SPECIES_TRANSPORT` | 层流速度场驱动 1 到 8 个被动质量分数，标量一阶迎风、常扩散率和显式 Euler，无质量分数裁剪。剩余组分由 1 减去已输运质量分数之和确定 | 壁面零组分通量、远场给定质量分数。[两个输运方程的示例](../QuickStart/species_box_cuda.cfg) |
 
 ### 入口、出口和热壁面
@@ -65,7 +65,7 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 | `MARKER_OUTLET` | 给定静压，亚声速时由内部熵和特征量构造出口状态，超声速时采用内部状态。湍流量从内部外推 |
 | `MARKER_SUPERSONIC_INLET` | 按静温、静压和速度分量指定完整外部状态。速度分量保留大小。SST 入口湍动能由速度和入口湍流强度计算 |
 | `MARKER_SUPERSONIC_OUTLET` | 从内部外推状态。黏性流包括出口反射点的黏性通量和近似导数 |
-| `MARKER_PERIODIC` | 一对平移匹配面。支持单卡、多卡定常可压缩 Euler 一阶 Roe，显式或隐式 |
+| `MARKER_PERIODIC` | 一对平移或旋转匹配面。支持单卡、多卡定常可压缩 Euler、层流、SA 及 SST，一阶 Roe，显式或隐式 |
 | `MARKER_HEATFLUX` | 光滑静止无滑移壁，零热流表示绝热。非零热流按面积积分，`INTEGRATED_HEATFLUX= YES` 时先将给定总热量除以标记面积 |
 | `MARKER_ISOTHERMAL` | 给定壁温，用法向邻点温度和距离计算热流 |
 | `MARKER_HEATTRANSFER` | 给定换热系数与环境温度，按壁面局部温差计算热流 |
@@ -86,13 +86,19 @@ MARKER_SUPERSONIC_INLET= (x_minus, 290.0, 100000.0, 645.0, 0.0, 12.0)
 MARKER_SUPERSONIC_OUTLET= (x_plus)
 ```
 
-对平移周期面，可在 [Euler 箱体](../QuickStart/euler_box_cuda.cfg) 中移除 `MARKER_SYM`，替换为以下配置。两侧必须一一匹配。暂不支持旋转、多对周期面、流向压降或指定流量的流向周期模型，也不能在周期面上监测气动力。
+对平移周期面，可在 [Euler 箱体](../QuickStart/euler_box_cuda.cfg) 中移除 `MARKER_SYM`，替换为以下配置。两侧必须一一匹配。要求 `MUSCL_FLOW= NO`，RANS 还要求 `MUSCL_TURB= NO`。暂不支持多对周期面、流向压降或指定流量的流向周期模型，也不能在周期面上监测气动力。
 
 ```ini
 MARKER_PERIODIC= (y_minus, y_plus, 0, 0, 0, 0, 0, 0, 0, 0.8, 0)
 ```
 
-周期节点用本侧体积求时间步，再取配对点中较小的步长。两侧残差相加后投影滑移壁约束，更新使用总体积。隐式求解合并对角块，仅一侧参与线性求解，更新后同步另一侧。跨卡配对时在设备间交换原始残差、时间步、隐式对角块及求解后的守恒量。
+旋转算例使用以 (0.3, −0.2, 0) 为中心、绕 z 轴旋转 30° 的扇形网格。两侧标记为 `start` 和 `end`。[扩展测试](../TestCases/cuda_extended_regression.py) 的 `write_sector` 可生成二维和三维网格。
+
+```ini
+MARKER_PERIODIC= (start, end, 0.3, -0.2, 0, 0, 0, 30, 0, 0, 0)
+```
+
+每对节点取本侧与配对侧时间步的较小值，按总体积更新。动量残差先转入接收侧坐标系。隐式求解把供体对角块按 `Q J Qᵀ` 变换后相加，只在主动侧求解，随后同步被动侧。黏性流合并两侧 Green–Gauss 积分，旋转速度梯度的两个指标以及温度和湍流标量的空间梯度。SA 和 SST 另行合并标量残差和对角块。跨卡周期通信仅打包远端配对点，首层邻点落在周期面时还会补齐另一侧的梯度模板。
 
 ### 固定时间步的非定常推进
 
@@ -114,15 +120,17 @@ python3 TestCases/cuda_extended_regression.py build-gpu/SU2_CFD/src/SU2_CFD --gp
 unset SU2_CUDA_GPUS
 ```
 
-双卡日志应有 `CUDA partitions: 2`。[分区实现](../SU2_CFD/src/solvers/su2_partition.cuh)按 SU2 本地节点序号划分连续区间，每个节点仅由所属设备更新并计入统计。各卡计算本分区的边，跨区边由两侧各算一次。按需保留一至两层邻点，在设备打包状态、湍流量或预条件方向，以 `cudaMemcpyPeerAsync` 传输。实际传输路径取决于设备拓扑与 CUDA 运行时。主机负责调度与同步。
+双卡日志应有 `CUDA partitions: 2`。默认启用 `SU2_CUDA_PARTITION=GRAPH`。[图分区器](../SU2_CFD/src/solvers/su2_graph_partition.hpp)以网格邻接关系递归二分，在各坐标轴下界选取种子，用多源广度优先搜索扩展到目标点数。优先减少按接收设备去重的首层交换节点数，其次减少跨区边数。最终与 SU2 原编号连续划分比较，没有改善时保留原划分。各卡自有点数最多相差 1。分区在计时开始前完成。用 `SU2_CUDA_PARTITION=LINEAR` 固定原划分，日志给出实际选择、切边数、交换节点数及定向链路数。
+
+[跨卡通信](../SU2_CFD/src/solvers/su2_partition.cuh)只由所属卡更新每个节点并计入统计。跨区边由两侧各算一次。按需保留一至两层邻点，使用 `cudaMemcpyPeerAsync` 传递守恒量，在接收卡重建原始变量。湍流更新只传输标量和涡黏度。三维 SST 的流动与湍流两次状态交换合计从每个邻点 17 个双精度数降至 8 个，不含 Krylov 向量、周期面专用交换及归约。最大残差位置及输出场恢复为 SU2 原编号。主机负责调度与同步。
 
 各卡只存储所属节点的 FGMRES 基向量和预条件方向。每次矩阵乘法只交换一层邻点的预条件方向。通信流打包、复制数据时，计算流同时处理内部行。收发事件确保边界行只在收到所需方向后求值，且上一轮的缓冲区不被提前覆盖。允许直连时启用 CUDA peer access。
 
 各卡先计算局部点积和范数平方，再交换当前列所需的标量。每个设备按相同顺序求和，以同一全局残差决定何时结束。小型 Hessenberg 矩阵和回代在各卡重复计算。大向量留在所属卡，正交化、二次正交化和增量更新均在当地执行。首卡仅负责合并监控量。当前标量交换采用全互连方式，设备数增加时通信开销也会增加。未实现多机或多进程 GPU 通信。
 
-扩展回归默认使用一张卡，传入 `--gpus 2` 可检查双卡。使用同一可执行文件以单 CPU 线程生成参照，核对三维箱体的物理步与伪迭代序号、残差、时间步、气动力及各输出时刻重启场，并复查二维非结构翼型。时间列只检查有效性，不比较耗时。
+扩展回归默认使用一张卡，传入 `--gpus 2` 或 `--gpus 4` 可检查双卡或四卡。使用同一可执行文件以单 CPU 线程生成参照，核对三维箱体的物理步与伪迭代序号、残差、时间步、气动力及各输出时刻重启场，并复查二维非结构翼型。时间列只检查有效性，不比较耗时。
 
-周期面测试对照每步 CPU 结果，并检查三维箱体的 91 对节点和二维矩形的 9 对节点的密度、动量和能量。超声速进出口覆盖 Euler 显式、隐式、层流和双时间 SA、SST。
+周期面测试对照每步 CPU 结果，并检查三维箱体的 91 对节点和二维矩形的 9 对节点的密度、动量和能量。旋转测试在二维及三维扇形上分别核对 Euler、层流、SA、SST 的显式和隐式历史量及完整重启场。超声速进出口覆盖 Euler 显式、隐式、层流和双时间 SA、SST。
 
 ### 二阶隐式 RANS
 
@@ -160,6 +168,37 @@ unset SU2_CUDA_GPUS
 ### 纯求解迭代计时
 
 在单区算例的 `HISTORY_OUTPUT` 中选用 `FLOW_ITER_TIME`，读取 CSV 的 `FlowIterTime(s)`。每一步从进入 CPU 的 `Iterate` 或 GPU 的 `Step` 前开始，到该调用返回为止。包含残差、载荷和 GPU 统计回传及同步，排除初始化、顶点牵引后处理、历史监控、全场下载与输出。原有 `ITER_TIME` 为相邻监控点之差，会包含上一步的写盘时间。
+
+#### 百万与千万节点的强扩展测试
+
+三维箱体使用 125×100×80 和 250×200×200 个节点，分别有 969,804 和 9,860,649 个六面体。Euler 用一阶 Roe，SST 对流动与湍流均用二阶 MUSCL。两者均为定常隐式 FGMRES/Jacobi，每次线性求解最多 8 步。箱体使用原有壁面、远场及适用的对称边界，周期边界通过独立回归验证。
+
+CPU 用 Xeon Gold 6530 的 8 个物理核（0–7）。RTX 6000D 按 5、4、3、2 的顺序取前 1、2、4 张，均支持 P2P，第四张跨 NUMA。每项取一次完整 20 步，含首步，仅累加 `FlowIterTime(s)`。单位为秒。相对 CPU 的加速比按单、双、四卡排列。强扩展加速比为 T₁/Tₙ，效率为 T₁/(nTₙ)，单卡为 1× 和 100%。
+
+| 模型 | 节点 | CPU 8 核 | 单卡 | 双卡 | 四卡 | 相对 CPU 倍数 | 双卡加速 / 效率 | 四卡加速 / 效率 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Euler | 1,000,000 | 8.4341 | 0.6218 | 0.3163 | 0.1705 | 13.56 / 26.66 / 49.48 | 1.966× / 98.3% | 3.648× / 91.2% |
+| Euler | 10,000,000 | 89.5735 | 6.4316 | 3.4849 | 1.6618 | 13.93 / 25.70 / 53.90 | 1.846× / 92.3% | 3.870× / 96.8% |
+| MUSCL SST | 1,000,000 | 11.4688 | 0.8035 | 0.4326 | 0.2489 | 14.27 / 26.51 / 46.09 | 1.857× / 92.9% | 3.229× / 80.7% |
+| MUSCL SST | 10,000,000 | 142.8494 | 7.8411 | 4.0246 | 2.0954 | 18.22 / 35.49 / 68.17 | 1.948× / 97.4% | 3.742× / 93.6% |
+
+四卡下，百万节点的切边数由 57,006 降至 18,392，首层交换节点由 38,468 降至 36,002。千万节点的切边数由 272,660 降至 90,000，首层交换节点由 182,670 降至 180,000。双卡下原编号首层交换量更低，两种尺寸都保留了原划分。百万节点旧版四卡 Euler 和 SST 分别用 0.1688、0.2469 秒。通信量虽降低，本轮未观察到四卡迭代时间改善。上表衡量增加设备的收益。
+
+测试主机共享，未锁频。两次 GPU 计算重叠的试跑已整组剔除并复测。千万节点 SST 的 CPU 数据采用独立复测。多卡计时使用图分区及紧凑交换版本 `43457f3a57`，CPU 和单卡沿用相同求解路径。后续周期边界版本 `190e8d7088` 单独通过 1、2、4 卡回归。脚本同时校验逐步历史和实际设备数，并生成 `scaling.csv`。
+
+```bash
+export CUDA_VISIBLE_DEVICES=5,4,3,2
+out=$(mktemp -d)
+for model in euler rans_sst
+do
+  for mesh in "125 100 80" "250 200 200"
+  do
+    taskset -c 0-7 python3 TestCases/cuda_scaling.py build-gpu/SU2_CFD/src/SU2_CFD \
+      "$out/$model-${mesh%% *}" --model "$model" --mesh $mesh --steps 20 --repeat 1 \
+      --threads 8 --gpus 1 2 4 --partition GRAPH
+  done
+done
+```
 
 #### 分布式 FGMRES 与双卡实测
 
