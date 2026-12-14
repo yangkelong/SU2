@@ -64,7 +64,7 @@ __device__ inline void boundaryFlux(const State<Dim>& interior, const State<Dim>
   if (jacLeft) roeJacobian<Dim>(interior, exterior, outward, gamma, kappa, entropyFix, jacLeft, nullptr);
 }
 
-/*--- Static-pressure outlet or prescribed total conditions. As in
+/*--- Static-pressure outlet or prescribed inlet conditions. As in
  * CEulerSolver, the characteristic state is frozen in the flux Jacobian. ---*/
 template <int D>
 __device__ State<D> openState(Options o, const Face& face, const State<D>& s, Report* report) {
@@ -89,6 +89,12 @@ __device__ State<D> openState(Options o, const Face& face, const State<D>& s, Re
       x.vel[d] = s.vel[d] - delta * face.normal[d] / face.area;
       u2 += x.vel[d] * x.vel[d];
     }
+  } else if (face.massFlow && !face.atWall) {
+    x.rho = face.temperature;
+    x.a = fmax(0.0, 0.5 * gm * (riemann - face.value * alpha));
+    x.p = x.rho * x.a * x.a / o.gamma;
+    u2 = face.value * face.value;
+    for (int d = 0; d < D; ++d) x.vel[d] = face.value * face.direction[d];
   } else {
     const double pt = face.atWall ? s.p : face.value;
     const double tt = face.atWall ? s.p / (o.gas * s.rho) : face.temperature;

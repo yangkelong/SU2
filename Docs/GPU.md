@@ -45,11 +45,11 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 
 | 物理模型 | GPU 上的离散与推进 | 边界和示例 |
 | --- | --- | --- |
-| 可压缩无黏流 `EULER` | 一阶或 MUSCL 二阶 Roe，显式 Euler 或隐式 Euler。隐式用 FGMRES 和块 Jacobi，1 到 32 步，无嵌套求解 | 滑移壁、对称、远场、总状态入口和静压出口。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
+| 可压缩无黏流 `EULER` | 一阶或 MUSCL 二阶 Roe，显式 Euler 或隐式 Euler。隐式用 FGMRES 和块 Jacobi，1 到 32 步，无嵌套求解 | 滑移壁、对称、远场、总状态或质量流量入口和静压出口。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
 | 不可压缩无黏流 `INC_EULER` | 常密度、人工可压缩法，`KIND_INCOMP_SYSTEM= DENSITY_BASED`，一阶 FDS，显式 Euler，关闭能量方程 | 滑移壁、对称、远场。[不可压缩箱体](../QuickStart/inc_euler_box_cuda.cfg) |
-| 可压缩层流 `NAVIER_STOKES` | 一阶或 MUSCL 二阶 Roe，Green–Gauss 原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态入口和静压出口。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
-| 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态入口和静压出口。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
-| 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 光滑静止无滑移热壁面、远场、总状态入口和静压出口。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
+| 可压缩层流 `NAVIER_STOKES` | 一阶或 MUSCL 二阶 Roe，Green–Gauss 原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口和静压出口。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
+| 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口和静压出口。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
+| 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口和静压出口。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
 | 无反应多组分 `NAVIER_STOKES` + `SPECIES_TRANSPORT` | 层流速度场驱动 1 到 8 个被动质量分数，标量一阶迎风、常扩散率和显式 Euler，无质量分数裁剪。剩余组分由 1 减去已输运质量分数之和确定 | 壁面零组分通量、远场给定质量分数。[两个输运方程的示例](../QuickStart/species_box_cuda.cfg) |
 
 ### 入口、出口和热壁面
@@ -61,12 +61,20 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 | `MARKER_FAR` | 基于来流和局部特征量的远场。不可压缩无黏流使用 FDS |
 | `MARKER_EULER`、`MARKER_SYM` | 无黏流的滑移壁和对称面。黏性流暂不接受这两类标记 |
 | `MARKER_INLET` | `INLET_TYPE= TOTAL_CONDITIONS`，给定总温、总压和方向，方向归一化或使用内法向。由内部特征量恢复静态量，SA、SST 使用入口湍流参数 |
+| `MARKER_INLET` | `INLET_TYPE= MASS_FLOW`，给定密度、速度大小和方向。压力由内部声学特征量恢复。支持 `INLET_USE_NORMAL= YES` |
 | `MARKER_OUTLET` | 给定静压，亚声速时由内部熵和特征量构造出口状态，超声速时采用内部状态。湍流量从内部外推 |
 | `MARKER_HEATFLUX` | 光滑静止无滑移壁，零热流表示绝热。非零热流按面积积分，`INTEGRATED_HEATFLUX= YES` 时先将给定总热量除以标记面积 |
 | `MARKER_ISOTHERMAL` | 给定壁温，用法向邻点温度和距离计算热流 |
 | `MARKER_HEATTRANSFER` | 给定换热系数与环境温度，按壁面局部温差计算热流 |
 
-热壁面用于黏性流。被动组分仍要求壁面零组分通量。不可压缩流和被动组分不支持上述进出口。未实现质量流量入口、入口剖面文件、专用超声速进出口标记、周期面、粗糙壁和运动壁。
+可在通道示例中替换以下两行以测试质量流量入口。在 SI 制下，前两个数分别为密度（kg/m³）和速度大小（m/s）。面积分得到的总质量流率取决于入口面积和法向速度。默认将给定的方向向量归一化。设置 `INLET_USE_NORMAL= YES` 时使用局部内法向。
+
+```ini
+INLET_TYPE= MASS_FLOW
+MARKER_INLET= (x_minus, 1.18, 149.0, 2.0, 0.12, -0.04)
+```
+
+热壁面用于黏性流。被动组分仍要求壁面零组分通量。不可压缩流和被动组分不支持上述进出口。未实现入口剖面文件、专用超声速进出口标记、周期面、粗糙壁和运动壁。
 
 ### 固定时间步的非定常推进
 
@@ -203,7 +211,7 @@ GROUP BY copyKind, bytes
 
 | 顺序 | 实施内容 | 主要验收条件 |
 | --- | --- | --- |
-| 1 | 在已有 Green–Gauss 梯度上增加加权最小二乘和更多限制器，加入自适应 CFL、质量流量入口和二阶稳定性保护 | 二维光滑解网格加密阶次、跨声速翼型激波位置、非物理点数、CL 和 CD 与同配置 CPU 一致 |
+| 1 | 在已有 Green–Gauss 梯度上增加加权最小二乘和更多限制器，加入自适应 CFL、入口剖面文件和二阶稳定性保护 | 二维光滑解网格加密阶次、跨声速翼型激波位置、非物理点数、CL 和 CD 与同配置 CPU 一致 |
 | 2 | 扩展变黏度、共轭传热边界、SST 修正项、不可压缩黏性流和多组分物性反馈，逐项核对隐式耦合 | 平板摩阻、热流、壁面距离、湍流变量及翼型压力分布。每个子方程独立检查残差和耦合顺序 |
 | 3 | 设备端多重网格限制、延拓和平滑，扩展预条件器。扩展非定常重启与变步长，动网格在设备上更新体积和法向 | 层间守恒、非定常时间精度、网格运动下均匀来流保持、同收敛阈值下的总耗时和显存峰值 |
 | 4 | 多区与重叠网格分离供体搜索、插值权重更新、设备插值和守恒校核。扩展到跨进程多卡，按进程绑定设备，通信和内部行计算重叠 | 单区与分区界面守恒，单卡与多卡解及载荷对照，1、2、4 卡端到端扩展效率。验证前保留多进程保护 |

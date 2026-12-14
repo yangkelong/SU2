@@ -248,9 +248,10 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
                                : kind == EULER_WALL;
     const bool open = kind == INLET_FLOW || kind == OUTLET_FLOW;
     if (open && (inc || (aux && !turb) || config->GetInlet_Profile_From_File() ||
-                 (kind == INLET_FLOW && config->GetKind_Inlet() != INLET_TYPE::TOTAL_CONDITIONS)))
-      SU2_MPI::Error("CUDA_FLOW supports compressible total-condition inlets and pressure outlets without species "
-                     "or inlet files.", CURRENT_FUNCTION);
+                 (kind == INLET_FLOW && config->GetKind_Inlet() != INLET_TYPE::TOTAL_CONDITIONS &&
+                  config->GetKind_Inlet() != INLET_TYPE::MASS_FLOW)))
+      SU2_MPI::Error("CUDA_FLOW supports compressible TOTAL_CONDITIONS and MASS_FLOW inlets and pressure outlets "
+                     "without species or inlet files.", CURRENT_FUNCTION);
     if (!solid && !open && kind != FAR_FIELD && (viscous || kind != SYMMETRY_PLANE))
       SU2_MPI::Error("Unsupported CUDA_FLOW boundary. See Docs/GPU.md.", CURRENT_FUNCTION);
     if (viscous && solid) {
@@ -310,15 +311,22 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
                      config->GetHeat_Flux_Ref();
       } else if (kind == INLET_FLOW) {
         face.kind = B::Inlet;
-        face.value = flow.GetInletPtotal(m, v) / config->GetPressure_Ref();
-        face.temperature = flow.GetInletTtotal(m, v) / config->GetTemperature_Ref();
+        face.massFlow = config->GetKind_Inlet() == INLET_TYPE::MASS_FLOW;
+        if (face.massFlow) {
+          face.value = flow.GetInletPtotal(m, v) / config->GetVelocity_Ref();
+          face.temperature = flow.GetInletTtotal(m, v) / config->GetDensity_Ref();
+        } else {
+          face.value = flow.GetInletPtotal(m, v) / config->GetPressure_Ref();
+          face.temperature = flow.GetInletTtotal(m, v) / config->GetTemperature_Ref();
+        }
         face.atWall = geometry->nodes->GetViscousBoundary(face.node);
         double mag = 0;
         for (unsigned d = 0; d < dim; ++d) {
           face.direction[d] = config->GetInletUseNormal() ? face.normal[d] : flow.GetInletFlowDir(m, v, d);
           mag += face.direction[d] * face.direction[d];
         }
-        if (!(mag > 0 && face.value > 0 && face.temperature > 0 && face.area > 0))
+        const bool validValue = face.massFlow ? face.value >= 0 : face.value > 0;
+        if (!(mag > 0 && validValue && face.temperature > 0 && face.area > 0))
           SU2_MPI::Error("Invalid CUDA_FLOW inlet state or direction.", CURRENT_FUNCTION);
         for (unsigned d = 0; d < dim; ++d) face.direction[d] /= sqrt(mag);
         if (turb) std::copy_n(config->GetInlet_TurbVal(tag), o.scalars, face.turb);

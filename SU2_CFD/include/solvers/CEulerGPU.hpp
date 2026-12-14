@@ -30,7 +30,7 @@ struct Face {
   double value, temperature, direction[3], turb[2], area, normalDistance;
   unsigned node;
   int monitor;
-  bool wall, noSlip;
+  bool wall, noSlip, massFlow;
   double spacing;
   double normal[3], unit[3], coord[3], arm[3];
 };

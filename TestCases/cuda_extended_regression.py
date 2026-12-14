@@ -24,6 +24,10 @@ def options(case):
 def cases():
     channel = options("navier_stokes_channel")
     yield "NS total inlet, pressure outlet and isothermal wall", channel
+    # Compressible MASS_FLOW prescribes density and speed, not total mass per second.
+    # The non-unit, oblique vector distinguishes normalization from INLET_USE_NORMAL.
+    mass = dict(INLET_TYPE="MASS_FLOW", MARKER_INLET="(x_minus, 1.18, 149.0, 2.0, 0.12, -0.04)")
+    yield "NS oblique mass-flow inlet", dict(channel, **mass)
     ns = options("navier_stokes_box")
     ns.update(CFL_NUMBER="0.18", ITER="10", OUTPUT_PRECISION="15")
     yield "NS heat flux", dict(ns, MARKER_HEATFLUX="(z_minus,800.0)")
@@ -39,11 +43,14 @@ def cases():
                                           "INIT_OPTION", "FREESTREAM_OPTION", "FREESTREAM_PRESSURE",
                                           "FREESTREAM_TEMPERATURE")}
     yield "SST BDF2 inlet and outlet", dict(sst, **inlet)
+    mass_inlet = dict(inlet, **mass)
+    yield "SST BDF2 mass-flow inlet", dict(sst, **mass_inlet)
     sa = dict(sst, KIND_TURB_MODEL="SA", SA_OPTIONS="NONE", TIME_MARCHING="DUAL_TIME_STEPPING-1ST_ORDER")
     del sa["SST_OPTIONS"]
     del sa["SCREEN_OUTPUT"]
     yield "SA implicit BDF1 MUSCL", sa
     yield "SA BDF1 inlet and outlet", dict(sa, **inlet)
+    yield "SA BDF1 normal mass-flow inlet", dict(sa, INLET_USE_NORMAL="YES", **mass_inlet)
     yield "SA explicit BDF2 MUSCL", dict(sa, TIME_MARCHING=sst["TIME_MARCHING"], **explicit)
 
     del channel["ITER"]
@@ -59,6 +66,7 @@ def cases():
                  MESH_BOX_SIZE="(13,9,7)", CFL_NUMBER="0.18", OUTPUT_PRECISION="15",
                  MARKER_INLET=inlet["MARKER_INLET"], MARKER_OUTLET=inlet["MARKER_OUTLET"], MARKER_FAR="(z_plus)")
     yield "Euler direct time stepping", euler
+    yield "Euler explicit mass-flow inlet", dict(euler, TIME_DISCRE_FLOW="EULER_EXPLICIT", **mass)
     yield "Euler explicit BDF2", dict(euler, TIME_MARCHING=sst["TIME_MARCHING"], TIME_STEP="1e-5",
                                      INNER_ITER="4", TIME_DISCRE_FLOW="EULER_EXPLICIT")
 
