@@ -80,8 +80,10 @@ __global__ void gradients(Options o, View<D> v) {
       const double mean = (idx > 0 ? 0.5 : -0.5) * (here + property(o, v, idx > 0 ? e.right : e.left, k));
       for (int d = 0; d < D; ++d) grad[d] += mean * e.normal[d];
     }
-    for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j)
+    for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
+      if (v.faces[j].kind == Boundary::Periodic) continue;
       for (int d = 0; d < D; ++d) grad[d] -= here * v.faces[j].normal[d];
+    }
     for (int d = 0; d < D; ++d) v.grad[(i * width + k) * D + d] = grad[d] / v.volume[i];
   }
   /*--- Slip and symmetry planes retain the normal derivative of normal

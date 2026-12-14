@@ -211,6 +211,7 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
   bool wall = false;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
+    if (face.kind == Boundary::Periodic) continue;
     if (face.noSlip) {
       wall = true;
       continue;
@@ -242,9 +243,11 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
     for (size_t a = v.row[i]; a < v.row[i + 1]; ++a)
       for (int b = 0; b < B; ++b) v.left[a * B + b] = 0;
   }
-  for (int k = 0; k < K; ++k) diag[k * K + k] += v.volume[i] / turbDt(o, v, i);
+  if (!o.periodic) {
+    for (int k = 0; k < K; ++k) diag[k * K + k] += v.volume[i] / turbDt(o, v, i);
+  }
   for (int b = 0; b < B; ++b) v.diagonal[i * B + b] = diag[b];
-  invert<K>(diag, v.inverse + i * B, v.report);
+  if (!o.periodic) invert<K>(diag, v.inverse + i * B, v.report);
 }
 
 template <int K, int D>
@@ -260,6 +263,9 @@ __global__ void applyTurbulence(unsigned points, View<D> v, const double* x, dou
     const size_t j = idx > 0 ? edge.right : edge.left;
     multiplyAdd<K>(v.left + a * K * K, x + j * K, 1.0, result);
   }
+  for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a)
+    if (v.faces[a].passive)
+      for (int k = 0; k < K; ++k) result[k] = 0;
   for (int k = 0; k < K; ++k) y[i * K + k] = result[k];
 }
 
@@ -275,10 +281,15 @@ __global__ void updateTurbulence(Options o, View<D> v) {
     y[0] = 0;
     if constexpr (K == 2) y[1] = 60 * o.mu / (rho * 0.075 * face.spacing * face.spacing);
   }
+  double volume = v.volume[i];
+  if (o.periodic) {
+    for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a)
+      if (v.faces[a].kind == Boundary::Periodic) volume += v.volume[v.faces[a].neighbor];
+  }
   double du[K], relax = 1;
   for (int k = 0; k < K; ++k) {
     const auto b = i * K + k;
-    du[k] = o.steps ? v.increment[b] : -turbDt(o, v, i) / v.volume[i] * v.scalarRes[b];
+    du[k] = o.steps ? v.increment[b] : -turbDt(o, v, i) / volume * v.scalarRes[b];
     const double ratio = fabs(du[k] / (weight * y[k] + o.epsilon));
     if (ratio > o.maxTurb) relax = fmin(relax, o.maxTurb / ratio);
   }

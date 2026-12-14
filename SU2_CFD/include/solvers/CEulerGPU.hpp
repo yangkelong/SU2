@@ -30,9 +30,10 @@ struct Face {
   double value, temperature, direction[3], turb[2], area, normalDistance;
   unsigned node;
   int monitor;
-  bool wall, noSlip, massFlow, passive;
+  bool wall, noSlip, massFlow, passive, rotating;
   double spacing;
   double normal[3], unit[3], coord[3], arm[3];
+  double rotation[9], donorRotation[9];
 };
 
 /*--- Signed edge indices are one-based, positive at the left node. Boundary

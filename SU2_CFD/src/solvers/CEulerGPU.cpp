@@ -35,11 +35,14 @@ void CheckOptions(const CConfig* c) {
   const bool turb = kind == MAIN_SOLVER::RANS;
   const bool visc = turb || kind == MAIN_SOLVER::NAVIER_STOKES;
   const bool periodic = c->GetnMarker_Periodic() != 0;
-  if (periodic && (c->GetnMarker_Periodic() != 2 || kind != MAIN_SOLVER::EULER ||
-                   c->GetMUSCL_Flow() || c->GetTime_Marching() != TIME_MARCHING::STEADY ||
+  const bool periodicSolver = kind == MAIN_SOLVER::EULER || kind == MAIN_SOLVER::NAVIER_STOKES ||
+                              kind == MAIN_SOLVER::RANS;
+  if (periodic && (c->GetnMarker_Periodic() != 2 || !periodicSolver ||
+                   c->GetKind_Species_Model() != SPECIES_MODEL::NONE || c->GetMUSCL_Flow() ||
+                   c->GetTime_Marching() != TIME_MARCHING::STEADY ||
                    c->GetKind_Streamwise_Periodic() != ENUM_STREAMWISE_PERIODIC::NONE))
-    SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC supports one translation pair with steady compressible EULER, "
-                   "first-order ROE only.", CURRENT_FUNCTION);
+    SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC supports one matched pair with steady compressible EULER, "
+                   "NAVIER_STOKES or RANS, first-order ROE only.", CURRENT_FUNCTION);
   if ((inc || c->GetKind_Species_Model() != SPECIES_MODEL::NONE) && scheme != EULER_EXPLICIT)
     SU2_MPI::Error("CUDA_FLOW requires explicit Euler for INC_EULER and species.", CURRENT_FUNCTION);
   if (c->GetKind_ConvNumScheme_Flow() != SPACE_UPWIND || c->GetKind_Upwind_Flow() != (inc ? UPWIND::FDS : UPWIND::ROE) ||
@@ -198,6 +201,8 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       o.turbReducer = static_cast<CTurbSolver*>(aux)->UsesEdgeReducer();
       config->SetGlobalParam(config->GetKind_Solver(), RUNTIME_TURB_SYS);
       o.musclTurb = config->GetMUSCL();
+      if (o.periodic && o.musclTurb)
+        SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires MUSCL_TURB= NO.", CURRENT_FUNCTION);
       o.turbKappa = config->GetMUSCL_Kappa();
       config->SetGlobalParam(config->GetKind_Solver(), RUNTIME_FLOW_SYS);
       const auto limit = config->GetKind_SlopeLimit_Turb();
@@ -262,9 +267,10 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       if (!geometry->GetnVertex(m))
         SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires nonempty matched markers.", CURRENT_FUNCTION);
       const auto* angles = config->GetPeriodicRotAngles(tag);
+      const auto* center = config->GetPeriodicRotCenter(tag);
       for (unsigned d = 0; d < 3; ++d)
-        if (angles[d] != 0 || !std::isfinite(angles[d]))
-          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC supports translation without rotation only.", CURRENT_FUNCTION);
+        if (!std::isfinite(angles[d]) || !std::isfinite(center[d]))
+          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires finite rotation angles and center.", CURRENT_FUNCTION);
       if (config->GetMarker_All_Monitoring(m))
         SU2_MPI::Error("CUDA_FLOW does not support monitored periodic markers.", CURRENT_FUNCTION);
     }
@@ -332,17 +338,42 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
             match->GetDonorProcessor() != SU2_MPI::GetRank() || match->GetDonorMarker() != static_cast<long>(m) ||
             match->GetDonorVertex() != static_cast<long>(v))
           SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires reciprocal donor pairs.", CURRENT_FUNCTION);
+        auto storeRotation = [&](const auto& periodicTag, double* matrix) {
+          const auto* periodicAngles = config->GetPeriodicRotAngles(periodicTag);
+          if (dim == 2) {
+            double rotation[2][2];
+            GeometryToolbox::RotationMatrix(periodicAngles[2], rotation);
+            for (unsigned row = 0; row < 2; ++row)
+              for (unsigned col = 0; col < 2; ++col) matrix[row * 3 + col] = rotation[row][col];
+          } else {
+            double rotation[3][3];
+            GeometryToolbox::RotationMatrix(periodicAngles[0], periodicAngles[1], periodicAngles[2], rotation);
+            for (unsigned row = 0; row < 3; ++row)
+              for (unsigned col = 0; col < 3; ++col) matrix[row * 3 + col] = rotation[row][col];
+          }
+        };
+        storeRotation(tag, face.rotation);
+        storeRotation(config->GetMarker_All_TagBound(donorMarker), face.donorRotation);
+        face.rotating = GeometryToolbox::HasRotation(config->GetPeriodicRotAngles(tag));
+        const auto* center = config->GetPeriodicRotCenter(tag);
         const auto* translation = config->GetPeriodicTranslation(tag);
         const auto* donorCoord = geometry->nodes->GetCoord(donor);
         double distance2 = 0;
         for (unsigned d = 0; d < dim; ++d) {
-          const double delta = donorCoord[d] - face.coord[d] - translation[d];
-          distance2 += delta * delta;
           if (!std::isfinite(translation[d]))
             SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires finite translation.", CURRENT_FUNCTION);
+          double delta;
+          if (face.rotating) {
+            delta = center[d] + translation[d] - donorCoord[d];
+            for (unsigned k = 0; k < dim; ++k) delta += face.rotation[d * 3 + k] * (face.coord[k] - center[k]);
+          } else {
+            delta = donorCoord[d] - face.coord[d] - translation[d];
+          }
+          distance2 += delta * delta;
         }
         if (!(distance2 <= 1e-12))
-          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC donor coordinates do not match the translation.", CURRENT_FUNCTION);
+          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC donor coordinates do not match the periodic transform.",
+                         CURRENT_FUNCTION);
         periodicNode[face.node] = true;
         /*--- CompletePeriodicComms tests the sending marker stored in
          * Local_Marker_PeriodicRecv, i.e. the donor's periodic index. ---*/

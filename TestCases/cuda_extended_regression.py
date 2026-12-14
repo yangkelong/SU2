@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare open/thermal boundaries and time histories on CPU and one or more GPUs."""
+"""Compare periodic, open and thermal boundaries and time histories on CPU and one or more GPUs."""
 
 import argparse
 import csv
@@ -52,7 +52,21 @@ def supersonic_cases():
     yield "SA unsteady supersonic", sa
 
 
+def viscous_periodic(model, mode):
+    cfg = options(model + "_box")
+    cfg.update(MARKER_FAR="(x_minus,x_plus,z_plus)", MARKER_PERIODIC=periodic_box()["MARKER_PERIODIC"],
+               TIME_DISCRE_FLOW=mode, CFL_NUMBER=0.15, MUSCL_FLOW="NO", OUTPUT_PRECISION=15,
+               ITER=10, LINEAR_SOLVER="FGMRES", LINEAR_SOLVER_PREC="JACOBI", LINEAR_SOLVER_ITER=8,
+               SIDESLIP_ANGLE=2)
+    if model.startswith("rans"):
+        cfg.update(MUSCL_TURB="NO", TIME_DISCRE_TURB=mode)
+    return cfg
+
+
 def cases():
+    for model in ("navier_stokes", "rans_sa", "rans_sst"):
+        for mode in ("EULER_EXPLICIT", "EULER_IMPLICIT"):
+            yield f"{model} {mode} translation", viscous_periodic(model, mode)
     yield "Euler explicit translation", periodic_box()
     yield "Euler implicit translation", dict(periodic_box(), TIME_DISCRE_FLOW="EULER_IMPLICIT")
     yield from supersonic_cases()
@@ -116,7 +130,73 @@ def cases():
                                      INNER_ITER="4", TIME_DISCRE_FLOW="EULER_EXPLICIT")
 
 
-def solve(solver, cfg, devices, reject=None):
+def write_sector(path, dim):
+    """Build a matching 30 degree annular sector about a displaced axis."""
+    nr, nt, nz = 9, 13, (5 if dim == 3 else 1)
+    plane = nr * nt
+    points, cells = [], []
+    faces = {name: [] for name in ("inner", "outer", "start", "end")}
+    if dim == 3:
+        faces["caps"] = []
+    for k in range(nz):
+        for j in range(nt):
+            theta = math.radians(30 * j / (nt - 1))
+            for i in range(nr):
+                r = 1 + 0.6 * i / (nr - 1)
+                x = [0.3 + r * math.cos(theta), -0.2 + r * math.sin(theta), k * 0.1]
+                a = len(points)
+                points.append([*x[:dim], a])
+                if i == nr - 1 or j == nt - 1 or (dim == 3 and k == nz - 1):
+                    continue
+                b, c, d = a + 1, a + 1 + nr, a + nr
+                if dim == 2:
+                    cells.append([9, a, b, c, d])
+                else:
+                    cells.append([12, a, b, c, d, a + plane, b + plane, c + plane, d + plane])
+                    if k == 0:
+                        faces["caps"].append([9, a, d, c, b])
+                    if k == nz - 2:
+                        faces["caps"].append([9, a + plane, b + plane, c + plane, d + plane])
+                for active, name, l, h in [(i == 0, "inner", d, a), (i == nr - 2, "outer", b, c),
+                                           (j == 0, "start", a, b), (j == nt - 2, "end", c, d)]:
+                    if active:
+                        faces[name].append([3, l, h] if dim == 2 else [9, l, h, h + plane, l + plane])
+    with path.open("w") as stream:
+        print("NDIME=", dim, file=stream)
+        print("NELEM=", len(cells), file=stream)
+        for i, cell in enumerate(cells):
+            print(*cell, i, file=stream)
+        print("NPOIN=", len(points), file=stream)
+        for point in points:
+            print(*point, file=stream)
+        print("NMARK=", len(faces), file=stream)
+        for name, boundary in faces.items():
+            print("MARKER_TAG=", name, file=stream)
+            print("MARKER_ELEMS=", len(boundary), file=stream)
+            for face in boundary:
+                print(*face, file=stream)
+    return len(points)
+
+
+def rotational_case(mesh, dim, model, mode):
+    cfg = options(model + "_box")
+    cfg.pop("MARKER_SYM", None)
+    cfg.pop("SIDESLIP_ANGLE", None)
+    cfg.update(MESH_FORMAT="SU2", MESH_FILENAME=str(mesh), ITER=10, TIME_DISCRE_FLOW=mode, CFL_NUMBER=0.1,
+               MARKER_PERIODIC="(start,end,0.3,-0.2,0,0,0,30,0,0,0)", MARKER_MONITORING="(inner)",
+               MARKER_PLOTTING="(inner)", MARKER_FAR="(outer,caps)" if dim == 3 else "(outer)",
+               OUTPUT_PRECISION=15, OUTPUT_FILES="(RESTART_ASCII)", MUSCL_FLOW="NO", LINEAR_SOLVER="FGMRES",
+               LINEAR_SOLVER_PREC="JACOBI", LINEAR_SOLVER_ITER=8)
+    if model == "euler":
+        cfg["MARKER_EULER"] = "(inner)"
+    else:
+        cfg["MARKER_HEATFLUX"] = "(inner,0)"
+    if model.startswith("rans"):
+        cfg.update(MUSCL_TURB="NO", TIME_DISCRE_TURB=mode)
+    return cfg
+
+
+def solve(solver, cfg, devices, reject=None, sector_points=None):
     flag = "YES" if devices is not None else "NO"
     env = dict(os.environ, SU2_CUDA_GPUS=str(devices))
     if devices is None:
@@ -156,11 +236,11 @@ def solve(solver, cfg, devices, reject=None):
         if len(files) < (4 if steps > 1 else 2):
             raise RuntimeError("Missing restart output")
         planar = cfg["MESH_FORMAT"] == "RECTANGLE"
-        points = 13 * 9 * (1 if planar else 7)
+        points = sector_points or 13 * 9 * (1 if planar else 7)
         for name, data in files.items():
             if name != "history.csv" and list(data["PointID"]) != list(range(points)):
                 raise RuntimeError(f"Incomplete restart {name}")
-            if name != "history.csv" and "MARKER_PERIODIC" in cfg:
+            if name != "history.csv" and "MARKER_PERIODIC" in cfg and not sector_points:
                 # A nonzero transverse velocity makes reversing the implicit owner observable.
                 sides = {}
                 axis, length, pair_count = ("x", 1.0, 9) if planar else ("y", 0.8, 13 * 7)
@@ -203,6 +283,16 @@ def main():
     for title, cfg in cases():
         print(f"Checking {title}", flush=True)
         check(solve(solver, cfg, None), solve(solver, cfg, args.gpus))
+    for dim in (2, 3):
+        with tempfile.TemporaryDirectory() as folder:
+            mesh = Path(folder) / "sector.su2"
+            points = write_sector(mesh, dim)
+            for model in ("euler", "navier_stokes", "rans_sa", "rans_sst"):
+                for mode in ("EULER_EXPLICIT", "EULER_IMPLICIT"):
+                    print(f"Checking {dim}D {model} {mode} rotation", flush=True)
+                    cfg = rotational_case(mesh, dim, model, mode)
+                    check(solve(solver, cfg, None, sector_points=points),
+                          solve(solver, cfg, args.gpus, sector_points=points))
     print("Checking 2D airfoil on an unstructured mesh", flush=True)
     cpu, gpu = [run(solver, "EULER_IMPLICIT", enabled, muscl=True) for enabled in (False, True)]
     compare(cpu[0], gpu[0], HISTORY)
@@ -221,6 +311,11 @@ def main():
     solve(solver, cfg, 0, "SU2_CUDA_GPUS")
     solve(solver, dict(periodic_box(), MUSCL_FLOW="YES", NUM_METHOD_GRAD="GREEN_GAUSS"),
           args.gpus, "CUDA_FLOW MARKER_PERIODIC")
+    solve(solver, dict(viscous_periodic("rans_sst", "EULER_IMPLICIT"), MUSCL_TURB="YES"),
+          args.gpus, "CUDA_FLOW MARKER_PERIODIC")
+    if args.gpus > 1:
+        os.environ["SU2_CUDA_PARTITION"] = "INVALID"
+        solve(solver, periodic_box(), args.gpus, "SU2_CUDA_PARTITION")
     print(f"PASS  extended CUDA flow regression with {args.gpus} GPU(s)")
 
 

@@ -23,6 +23,7 @@ struct State {
 
 #include "su2_roe.cuh"
 #include "su2_bc.cuh"
+#include "su2_rotation.cuh"
 #include "su2_krylov.cuh"
 #include "su2_loads.cuh"
 #include "su2_report.cuh"
@@ -246,7 +247,7 @@ __global__ void assemble(Options o, View<D> v) {
   }
   for (unsigned j = start; j < end; ++j) {
     const auto& face = v.faces[j];
-    if (!face.wall || o.periodic) continue;
+    if (!face.wall || (o.periodic && !o.viscous)) continue;
     if (face.noSlip) {
       thermalWall(o, face, v.state, v.eddy, sum[N - 1], Implicit ? diagonal + N * (N - 1) : nullptr);
       for (int d = 1; d <= D; ++d) {
@@ -302,15 +303,35 @@ __global__ void completePeriodic(Options o, View<D> v) {
     if (face.kind != Boundary::Periodic || face.neighbor <= i) continue;
     const size_t a = face.passive ? face.neighbor : i, b = face.passive ? i : face.neighbor;
     v.dt[a] = v.dt[b] = fmin(v.dt[a], v.dt[b]);
-    for (int k = 0; k < N; ++k) {
-      v.residual[a * N + k] += v.residual[b * N + k];
-      v.residual[b * N + k] = Implicit ? 0 : v.residual[a * N + k];
+    if (face.rotating) {
+      const double* toMaster = face.passive ? face.rotation : face.donorRotation;
+      const double* toPassive = face.passive ? face.donorRotation : face.rotation;
+      double donated[N], total[N];
+      rotatePeriodicConservative<D>(toMaster, v.residual + b * N, donated);
+      for (int k = 0; k < N; ++k) total[k] = v.residual[a * N + k] + donated[k];
+      if constexpr (!Implicit) rotatePeriodicConservative<D>(toPassive, v.residual + a * N, donated);
+      for (int k = 0; k < N; ++k) v.residual[a * N + k] = total[k];
+      if constexpr (Implicit) {
+        for (int k = 0; k < N; ++k) v.residual[b * N + k] = 0;
+      } else {
+        for (int k = 0; k < N; ++k) v.residual[b * N + k] += donated[k];
+      }
+    } else {
+      for (int k = 0; k < N; ++k) {
+        v.residual[a * N + k] += v.residual[b * N + k];
+        v.residual[b * N + k] = Implicit ? 0 : v.residual[a * N + k];
+      }
     }
     if constexpr (Implicit) {
-      for (int k = 0; k < B; ++k) {
-        v.diagonal[a * B + k] += v.diagonal[b * B + k];
-        v.diagonal[b * B + k] = k % (N + 1) == 0;
+      if (face.rotating) {
+        const double* toMaster = face.passive ? face.rotation : face.donorRotation;
+        double donated[B];
+        rotatePeriodicJacobian<D>(toMaster, v.diagonal + b * B, donated);
+        for (int k = 0; k < B; ++k) v.diagonal[a * B + k] += donated[k];
+      } else {
+        for (int k = 0; k < B; ++k) v.diagonal[a * B + k] += v.diagonal[b * B + k];
       }
+      for (int k = 0; k < B; ++k) v.diagonal[b * B + k] = k % (N + 1) == 0;
     }
   }
 }
@@ -324,7 +345,7 @@ __global__ void projectPeriodicWalls(Options o, View<D> v) {
   for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
     const auto& face = v.faces[j];
     if (face.kind == Boundary::Periodic) volume += v.volume[face.neighbor];
-    if (!face.wall) continue;
+    if (!face.wall || o.viscous) continue;
     projectWall<D>(face.unit, v.residual + i * N);
     if constexpr (Implicit) {
       double* block = v.diagonal + i * B;
@@ -347,11 +368,15 @@ __global__ void projectPeriodicWalls(Options o, View<D> v) {
 template <int D>
 __global__ void copyPeriodicState(Options o, View<D> v) {
   const size_t j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= o.faces || !v.faces[j].passive) return;
+  if (j >= o.faces || !v.faces[j].passive || v.faces[j].node >= o.points) return;
   const auto& face = v.faces[j];
   double* u = v.solution + size_t(face.node) * (D + 2);
-  for (int k = 0; k < D + 2; ++k) u[k] = v.solution[size_t(face.neighbor) * (D + 2) + k];
-  primitive(u, o, v.state[face.node], v.report, 0.0);
+  const double* donor = v.solution + size_t(face.neighbor) * (D + 2);
+  if (face.rotating)
+    rotatePeriodicConservative<D>(face.donorRotation, donor, u);
+  else
+    for (int k = 0; k < D + 2; ++k) u[k] = donor[k];
+  primitive(u, o, v.state[face.node], v.report, o.sst ? v.scalar[2 * face.node] : 0.0);
 }
 
 template <int N>
@@ -364,6 +389,7 @@ __device__ void multiplyAdd(const double* block, const double* x, double sign, d
 }
 
 #include "su2_turbulence.cuh"
+#include "su2_periodic.cuh"
 
 template <int N, int D>
 __global__ void precondition(unsigned points, View<D> v, const double* x, double* z) {
@@ -481,6 +507,10 @@ class ResidentEuler final : public DeviceEuler {
     if (o.venkatTurb) limitSlopes<D, true><<<blocks(o.stencil), threads, 0, stream>>>(o, v);
     assembleTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
     if (o.devices > 1) return;
+    if (o.periodic) {
+      completePeriodicTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
+      preparePeriodicTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
+    }
     if (o.steps) {
       auto apply = [&](const double* x, double* z, double* w) {
         precondition<K><<<grid, threads, 0, stream>>>(o.points, v, x, z);
@@ -490,10 +520,12 @@ class ResidentEuler final : public DeviceEuler {
                   basis, directions, v.krylov, stream, apply);
     }
     updateTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
+    if (o.periodic && o.steps) copyPeriodicTurbulence<K><<<blocks(o.faces), threads, 0, stream>>>(o, v);
     if constexpr (K == 2) {
       /*--- Refresh thermodynamics after the segregated k update. ---*/
       initialize<<<grid, threads, 0, stream>>>(o, v);
       gradients<<<grid, threads, 0, stream>>>(o, v);
+      if (o.periodic) completePeriodicGradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
       blendSST<<<grid, threads, 0, stream>>>(o, v);
     }
   }
@@ -544,7 +576,10 @@ class ResidentEuler final : public DeviceEuler {
    * gradients and viscous wall loads. The single-device graph includes both. ---*/
   void finishIteration() {
     const unsigned grid = blocks(o.points);
-    if (o.viscous || o.muscl) gradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+    if (o.viscous || o.muscl) {
+      gradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+      if (o.periodic) completePeriodicGradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+    }
     if (o.viscous && o.faces) wallStress<<<blocks(o.faces), threads, 0, stream>>>(o, v);
     if (o.faces) {
       const dim3 gridLoads(blocks(o.faces), o.viscous ? 3 : 1);
@@ -639,7 +674,10 @@ class ResidentEuler final : public DeviceEuler {
     gpuErrChk(cudaMemsetAsync(v.report, 0, sizeof(Report), stream));
     initialize<<<blocks(o.nodes), threads, 0, stream>>>(o, v);
     if (o.muscl) gpuErrChk(cudaMemsetAsync(v.firstOrder, 0, o.edges, stream));
-    if (o.viscous || o.muscl) gradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+    if (o.viscous || o.muscl) {
+      gradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+      if (o.periodic) completePeriodicGradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+    }
     gpuErrChk(cudaPeekAtLastError());
     gpuErrChk(cudaStreamSynchronize(stream));
     cudaGraph_t graph;

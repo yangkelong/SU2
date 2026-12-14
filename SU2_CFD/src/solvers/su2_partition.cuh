@@ -8,7 +8,8 @@
 
 /*--- K = 0 transfers the conservative state, K = -1 transfers turbulence
  * variables and eddy viscosity, K > 0 transfers a block Krylov direction.
- * Periodic faces also exchange raw rows (-2) and solved states (-3). ---*/
+ * Periodic faces exchange flow rows (-2), solved states (-3), turbulence
+ * rows (-4) and solved turbulence variables (-5) only for paired points. ---*/
 template <int K, bool Pack, int D>
 __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> v, double* buffer, Options o) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -19,6 +20,19 @@ __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> 
     for (int k = 0; k < K; ++k) {
       if constexpr (Pack) values[i * K + k] = v.localZ[j * K + k];
       else v.localZ[j * K + k] = values[i * K + k];
+    }
+  } else if constexpr (K == -4) {
+    const auto n = o.scalars;
+    auto* values = buffer + i * (n + (o.steps ? n * n : 0));
+    for (unsigned k = 0; k < n; ++k) {
+      if constexpr (Pack) values[k] = v.scalarRes[j * n + k];
+      else v.scalarRes[j * n + k] = values[k];
+    }
+    if (o.steps) {
+      for (unsigned k = 0; k < n * n; ++k) {
+        if constexpr (Pack) values[n + k] = v.diagonal[j * n * n + k];
+        else v.diagonal[j * n * n + k] = values[n + k];
+      }
     }
   } else if constexpr (K == -2 || K == -3) {
     constexpr int N = D + 2;
@@ -50,12 +64,12 @@ __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> 
       if constexpr (Pack) values[k] = field[k];
       else field[k] = values[k];
     }
-    if constexpr (K == -1) {
+    if constexpr (K == -1 || K == -5) {
       if constexpr (Pack) values[count] = v.eddy[j];
       else v.eddy[j] = values[count];
     }
     if constexpr (!Pack) {
-      if (K == 0 || o.sst)
+      if (K == 0 || (K == -1 && o.sst))
         primitive(v.solution + j * N, o, v.state[j], v.report, o.sst ? v.scalar[2 * j] : 0);
     }
   }
@@ -140,7 +154,7 @@ class PartitionedEuler final : public DeviceEuler {
   std::vector<unsigned> order;  // partition position -> original SU2 point
   std::vector<std::unique_ptr<Solver>> partitions;
   struct Exchange {
-    unsigned source, dest, count, adjacent;
+    unsigned source, dest, count, adjacent, paired;
     unsigned *send, *receive;
     double *outgoing, *incoming;
   };
@@ -210,7 +224,7 @@ class PartitionedEuler final : public DeviceEuler {
         Face face = mesh.faces[a];
         face.node = i;
         if (i >= o.points) face.monitor = -1;
-        if (i < o.points && (face.kind == Boundary::Temperature || face.kind == Boundary::Periodic))
+        if ((i < o.points && face.kind == Boundary::Temperature) || face.kind == Boundary::Periodic)
           face.neighbor = index(face.neighbor);
         local.faces.push_back(face);
       }
@@ -218,6 +232,15 @@ class PartitionedEuler final : public DeviceEuler {
       if (i + 1 == o.points) {
         o.edges = local.edges.size();
         links[p].firstRing = ids.size();
+        // A ghost gradient at a periodic boundary needs both half volumes
+        // and both edge neighborhoods. Add reciprocal donors before ring two.
+        if (o.viscous && o.periodic) {
+          for (unsigned g = o.points; g < links[p].firstRing; ++g) {
+            const auto j = ids[g];
+            for (unsigned a = mesh.boundary[j]; a < mesh.boundary[j + 1]; ++a)
+              if (mesh.faces[a].kind == Boundary::Periodic) index(mesh.faces[a].neighbor);
+          }
+        }
         if (o.viscous || o.muscl) o.stencil = ids.size();
       }
     }
@@ -315,11 +338,24 @@ class PartitionedEuler final : public DeviceEuler {
     for (unsigned dest = 0; dest < o.devices; ++dest) {
       auto& dst = *partitions[dest];
       std::vector<std::vector<unsigned>> send(o.devices), receive(o.devices);
+      std::vector<unsigned> paired(o.devices);
       for (unsigned j = dst.o.points; j < ids[dest].size(); ++j) {
         const size_t i = position[ids[dest][j]];
         const unsigned src = ((i + 1) * o.devices - 1) / o.points;
         send[src].push_back(i - begin(src));
         receive[src].push_back(j);
+        if (o.periodic && j < links[dest].firstRing) {
+          const auto node = ids[dest][j];
+          for (unsigned a = mesh.boundary[node]; a < mesh.boundary[node + 1]; ++a) {
+            if (mesh.faces[a].kind != Boundary::Periodic) continue;
+            const auto donor = position[mesh.faces[a].neighbor];
+            if (donor < begin(dest) || donor >= begin(dest + 1)) continue;
+            // Prefixes: paired donors, all first-ring nodes, full stencil.
+            const auto k = paired[src]++;
+            std::swap(send[src][k], send[src].back());
+            std::swap(receive[src][k], receive[src].back());
+          }
+        }
       }
       for (unsigned src = 0; src < o.devices; ++src) {
         if (send[src].empty()) continue;
@@ -328,11 +364,14 @@ class PartitionedEuler final : public DeviceEuler {
         x.source = src;
         x.dest = dest;
         x.count = send[src].size();
+        x.paired = paired[src];
         const auto& recv = receive[src];
-        x.adjacent = std::lower_bound(recv.begin(), recv.end(), links[dest].firstRing) - recv.begin();
+        x.adjacent = std::partition_point(recv.begin(), recv.end(), [&](unsigned j) {
+          return j < links[dest].firstRing;
+        }) - recv.begin();
         gpuErrChk(cudaSetDevice(src));
-        const size_t width = o.periodic ? N + 1 + (o.steps ? N * N : 0) : N;
-        const size_t capacity = width * x.count;
+        const size_t width = N + 1 + (o.steps ? N * N : 0);
+        const size_t capacity = std::max(width * x.paired, size_t(N) * x.count);
         x.send = sender.upload(send[src]);
         x.outgoing = sender.template allocate<double>(capacity);
         gpuErrChk(cudaSetDevice(dest));
@@ -426,13 +465,14 @@ class PartitionedEuler final : public DeviceEuler {
     if constexpr (K == 0) bytes = N * sizeof(double);
     if constexpr (K == -2) bytes = (N + 1 + (global.steps ? N * N : 0)) * sizeof(double);
     if constexpr (K == -3) bytes = N * sizeof(double);
+    if constexpr (K == -4) bytes = global.scalars * (1 + (global.steps ? global.scalars : 0)) * sizeof(double);
     each([&](unsigned p, Solver& local) {
       auto& link = links[p];
       gpuErrChk(cudaEventRecord(link.ready, local.stream));
       gpuErrChk(cudaStreamWaitEvent(link.comm, link.ready, 0));
       for (const auto& x : transfers) {
         if (x.source != p) continue;
-        const unsigned count = K > 0 ? x.adjacent : x.count;
+        const unsigned count = K > 0 ? x.adjacent : K <= -2 ? x.paired : x.count;
         if (!count) continue;
         exchangeFields<K, true><<<blocks(count), threads, 0, link.comm>>>(count, x.send, local.v, x.outgoing, local.o);
         gpuErrChk(cudaStreamWaitEvent(link.comm, links[x.dest].consumed, 0));
@@ -445,7 +485,7 @@ class PartitionedEuler final : public DeviceEuler {
       auto& link = links[p];
       for (const auto& x : transfers) {
         if (x.dest != p) continue;
-        const unsigned count = K > 0 ? x.adjacent : x.count;
+        const unsigned count = K > 0 ? x.adjacent : K <= -2 ? x.paired : x.count;
         if (!count) continue;
         gpuErrChk(cudaStreamWaitEvent(local.stream, links[x.source].sent, 0));
         exchangeFields<K, false><<<blocks(count), threads, 0, local.stream>>>(count, x.receive, local.v, x.incoming, local.o);
@@ -521,15 +561,28 @@ class PartitionedEuler final : public DeviceEuler {
 
   template <int K>
   void updateScalars() {
+    if (global.periodic) {
+      exchange<-4>();
+      each([](unsigned, Solver& part) {
+        const auto grid = blocks(part.o.points);
+        completePeriodicTurbulence<K><<<grid, threads, 0, part.stream>>>(part.o, part.v);
+        if (part.o.steps) preparePeriodicTurbulence<K><<<grid, threads, 0, part.stream>>>(part.o, part.v);
+      });
+    }
     if (global.steps) solve<K>();
     each([](unsigned, Solver& part) {
       const auto grid = blocks(part.o.points);
       updateTurbulence<K><<<grid, threads, 0, part.stream>>>(part.o, part.v);
+    });
+    if (global.periodic && global.steps) exchange<-5>();
+    each([](unsigned, Solver& part) {
+      if (part.o.periodic && part.o.steps && part.o.faces)
+        copyPeriodicTurbulence<K><<<blocks(part.o.faces), threads, 0, part.stream>>>(part.o, part.v);
       scalarStats<<<K, threads, 0, part.stream>>>(part.o, part.v);
       if constexpr (K == 2) {
         auto owned = part.o;
         owned.nodes = owned.points;
-        initialize<<<grid, threads, 0, part.stream>>>(owned, part.v);
+        initialize<<<blocks(owned.points), threads, 0, part.stream>>>(owned, part.v);
       }
     });
     exchange<-1>();
@@ -537,6 +590,7 @@ class PartitionedEuler final : public DeviceEuler {
       each([](unsigned, Solver& part) {
         const auto grid = blocks(part.o.stencil);
         gradients<<<grid, threads, 0, part.stream>>>(part.o, part.v);
+        if (part.o.periodic) completePeriodicGradients<<<grid, threads, 0, part.stream>>>(part.o, part.v);
         blendSST<<<grid, threads, 0, part.stream>>>(part.o, part.v);
       });
     }
