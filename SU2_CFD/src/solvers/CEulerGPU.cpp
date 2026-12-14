@@ -34,6 +34,12 @@ void CheckOptions(const CConfig* c) {
   const bool inc = kind == MAIN_SOLVER::INC_EULER;
   const bool turb = kind == MAIN_SOLVER::RANS;
   const bool visc = turb || kind == MAIN_SOLVER::NAVIER_STOKES;
+  const bool periodic = c->GetnMarker_Periodic() != 0;
+  if (periodic && (c->GetnMarker_Periodic() != 2 || kind != MAIN_SOLVER::EULER ||
+                   c->GetMUSCL_Flow() || c->GetTime_Marching() != TIME_MARCHING::STEADY ||
+                   c->GetKind_Streamwise_Periodic() != ENUM_STREAMWISE_PERIODIC::NONE))
+    SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC supports one translation pair with steady compressible EULER, "
+                   "first-order ROE only.", CURRENT_FUNCTION);
   if ((inc || c->GetKind_Species_Model() != SPECIES_MODEL::NONE) && scheme != EULER_EXPLICIT)
     SU2_MPI::Error("CUDA_FLOW requires explicit Euler for INC_EULER and species.", CURRENT_FUNCTION);
   if (c->GetKind_ConvNumScheme_Flow() != SPACE_UPWIND || c->GetKind_Upwind_Flow() != (inc ? UPWIND::FDS : UPWIND::ROE) ||
@@ -106,6 +112,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     SU2_MPI::Error("CUDA_FLOW requires a nonempty 2D/3D mesh without halos and with 32-bit indices.", CURRENT_FUNCTION);
 
   su2gpu::Options o{};
+  o.periodic = config->GetnMarker_Periodic() != 0;
   o.inc = inc = config->GetKind_Solver() == MAIN_SOLVER::INC_EULER;
   turb = config->GetKind_Solver() == MAIN_SOLVER::RANS;
   o.sa = turb && config->GetKind_Turb_Model() == TURB_MODEL::SA;
@@ -240,19 +247,33 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   }
 
   monitoring.assign(geometry->GetnMarker(), -1);
+  std::vector<bool> periodicNode(o.periodic ? o.points : 0, false);
   mesh.boundary.resize(o.points + 1);
   for (unsigned m = 0; m < geometry->GetnMarker(); ++m) {
     const auto kind = config->GetMarker_All_KindBC(m);
     const auto& tag = config->GetMarker_All_TagBound(m);
+    const bool periodic = kind == PERIODIC_BOUNDARY;
+    if (periodic) {
+      if (!geometry->GetnVertex(m))
+        SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires nonempty matched markers.", CURRENT_FUNCTION);
+      const auto* angles = config->GetPeriodicRotAngles(tag);
+      for (unsigned d = 0; d < 3; ++d)
+        if (angles[d] != 0 || !std::isfinite(angles[d]))
+          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC supports translation without rotation only.", CURRENT_FUNCTION);
+      if (config->GetMarker_All_Monitoring(m))
+        SU2_MPI::Error("CUDA_FLOW does not support monitored periodic markers.", CURRENT_FUNCTION);
+    }
     const bool solid = viscous ? (kind == HEAT_FLUX || kind == ISOTHERMAL || kind == HEAT_TRANSFER)
                                : kind == EULER_WALL;
-    const bool open = kind == INLET_FLOW || kind == OUTLET_FLOW;
+    const bool supersonicInlet = kind == SUPERSONIC_INLET;
+    const bool supersonicOutlet = kind == SUPERSONIC_OUTLET;
+    const bool open = kind == INLET_FLOW || kind == OUTLET_FLOW || supersonicInlet || supersonicOutlet;
     if (open && (inc || (aux && !turb) || config->GetInlet_Profile_From_File() ||
                  (kind == INLET_FLOW && config->GetKind_Inlet() != INLET_TYPE::TOTAL_CONDITIONS &&
                   config->GetKind_Inlet() != INLET_TYPE::MASS_FLOW)))
-      SU2_MPI::Error("CUDA_FLOW supports compressible TOTAL_CONDITIONS and MASS_FLOW inlets and pressure outlets "
-                     "without species or inlet files.", CURRENT_FUNCTION);
-    if (!solid && !open && kind != FAR_FIELD && (viscous || kind != SYMMETRY_PLANE))
+      SU2_MPI::Error("CUDA_FLOW supports compressible TOTAL_CONDITIONS, MASS_FLOW and supersonic inlets and "
+                     "pressure or supersonic outlets without species or inlet files.", CURRENT_FUNCTION);
+    if (!solid && !open && kind != FAR_FIELD && !periodic && (viscous || kind != SYMMETRY_PLANE))
       SU2_MPI::Error("Unsupported CUDA_FLOW boundary. See Docs/GPU.md.", CURRENT_FUNCTION);
     if (viscous && solid) {
       if (config->GetMarker_All_PyCustom(m) || config->GetWallRoughnessProperties(tag).first != WALL_TYPE::SMOOTH)
@@ -289,8 +310,40 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       std::copy_n(vertex->GetNormal(), dim, face.normal);
       std::copy_n(geometry->nodes->GetCoord(face.node), dim, face.coord);
       using B = su2gpu::Boundary;
-      face.kind = face.wall ? B::Slip : B::Far;
+      face.kind = periodic ? B::Periodic : face.wall ? B::Slip : B::Far;
       face.area = sqrt(std::inner_product(face.normal, face.normal + dim, face.normal, 0.0));
+      if (periodic) {
+        const long donor = vertex->GetDonorPoint();
+        const long donorMarker = vertex->GetDonorMarker();
+        const long donorVertex = vertex->GetDonorVertex();
+        if (donor < 0 || static_cast<unsigned long>(donor) >= o.points || donor == static_cast<long>(face.node) ||
+            vertex->GetDonorProcessor() != SU2_MPI::GetRank() || periodicNode[face.node] ||
+            donorMarker < 0 || donorMarker == m || static_cast<unsigned long>(donorMarker) >= geometry->GetnMarker() ||
+            config->GetMarker_All_KindBC(static_cast<unsigned short>(donorMarker)) != PERIODIC_BOUNDARY || donorVertex < 0 ||
+            static_cast<unsigned long>(donorVertex) >= geometry->GetnVertex(static_cast<unsigned short>(donorMarker)))
+          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires local one-to-one donor pairs.", CURRENT_FUNCTION);
+        const auto* match = geometry->vertex[donorMarker][donorVertex];
+        if (match->GetNode() != static_cast<unsigned long>(donor) || match->GetDonorPoint() != static_cast<long>(face.node) ||
+            match->GetDonorProcessor() != SU2_MPI::GetRank() || match->GetDonorMarker() != static_cast<long>(m) ||
+            match->GetDonorVertex() != static_cast<long>(v))
+          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires reciprocal donor pairs.", CURRENT_FUNCTION);
+        const auto* translation = config->GetPeriodicTranslation(tag);
+        const auto* donorCoord = geometry->nodes->GetCoord(donor);
+        double distance2 = 0;
+        for (unsigned d = 0; d < dim; ++d) {
+          const double delta = donorCoord[d] - face.coord[d] - translation[d];
+          distance2 += delta * delta;
+          if (!std::isfinite(translation[d]))
+            SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires finite translation.", CURRENT_FUNCTION);
+        }
+        if (!(distance2 <= 1e-12))
+          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC donor coordinates do not match the translation.", CURRENT_FUNCTION);
+        periodicNode[face.node] = true;
+        /*--- CompletePeriodicComms tests the sending marker stored in
+         * Local_Marker_PeriodicRecv, i.e. the donor's periodic index. ---*/
+        face.passive = config->GetMarker_All_PerBound(static_cast<unsigned short>(donorMarker)) == 2;
+        face.neighbor = static_cast<unsigned>(donor);
+      }
       if (kind == HEAT_FLUX) {
         face.kind = B::HeatFlux;
         face.value = heatFlux;
@@ -309,9 +362,9 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
         face.temperature = config->GetWall_HeatTransfer_Temperature(tag) / config->GetTemperature_Ref();
         face.value = config->GetWall_HeatTransfer_Coefficient(tag) * config->GetTemperature_Ref() /
                      config->GetHeat_Flux_Ref();
-      } else if (kind == INLET_FLOW) {
-        face.kind = B::Inlet;
-        face.massFlow = config->GetKind_Inlet() == INLET_TYPE::MASS_FLOW;
+      } else if (kind == INLET_FLOW || supersonicInlet) {
+        face.kind = supersonicInlet ? B::SupersonicInlet : B::Inlet;
+        face.massFlow = kind == INLET_FLOW && config->GetKind_Inlet() == INLET_TYPE::MASS_FLOW;
         if (face.massFlow) {
           face.value = flow.GetInletPtotal(m, v) / config->GetVelocity_Ref();
           face.temperature = flow.GetInletTtotal(m, v) / config->GetDensity_Ref();
@@ -319,26 +372,32 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
           face.value = flow.GetInletPtotal(m, v) / config->GetPressure_Ref();
           face.temperature = flow.GetInletTtotal(m, v) / config->GetTemperature_Ref();
         }
-        face.atWall = geometry->nodes->GetViscousBoundary(face.node);
+        face.atWall = !supersonicInlet && geometry->nodes->GetViscousBoundary(face.node);
         double mag = 0;
+        bool finiteVelocity = true;
         for (unsigned d = 0; d < dim; ++d) {
-          face.direction[d] = config->GetInletUseNormal() ? face.normal[d] : flow.GetInletFlowDir(m, v, d);
+          face.direction[d] = !supersonicInlet && config->GetInletUseNormal() ?
+                              face.normal[d] : flow.GetInletFlowDir(m, v, d);
+          if (supersonicInlet) face.direction[d] /= config->GetVelocity_Ref();
           mag += face.direction[d] * face.direction[d];
+          finiteVelocity &= std::isfinite(face.direction[d]);
         }
         const bool validValue = face.massFlow ? face.value >= 0 : face.value > 0;
-        if (!(mag > 0 && validValue && face.temperature > 0 && face.area > 0))
+        if (!((supersonicInlet || mag > 0) && validValue && face.temperature > 0 && face.area > 0 && finiteVelocity))
           SU2_MPI::Error("Invalid CUDA_FLOW inlet state or direction.", CURRENT_FUNCTION);
-        for (unsigned d = 0; d < dim; ++d) face.direction[d] /= sqrt(mag);
+        if (!supersonicInlet)
+          for (unsigned d = 0; d < dim; ++d) face.direction[d] /= sqrt(mag);
         if (turb) std::copy_n(config->GetInlet_TurbVal(tag), o.scalars, face.turb);
-      } else if (kind == OUTLET_FLOW) {
-        face.kind = B::Outlet;
-        face.value = config->GetOutlet_Pressure(tag) / config->GetPressure_Ref();
-        if (!(face.value > 0 && face.area > 0)) SU2_MPI::Error("Invalid outlet pressure or area.", CURRENT_FUNCTION);
+      } else if (kind == OUTLET_FLOW || supersonicOutlet) {
+        face.kind = supersonicOutlet ? B::SupersonicOutlet : B::Outlet;
+        if (!supersonicOutlet) face.value = config->GetOutlet_Pressure(tag) / config->GetPressure_Ref();
+        if (!(face.area > 0) || (!supersonicOutlet && !(face.value > 0)))
+          SU2_MPI::Error("Invalid outlet pressure or area.", CURRENT_FUNCTION);
       }
       if (face.noSlip && o.sst) {
         face.spacing = vertex->GetNearestNeighborDistance();
         if (!(face.spacing > 0)) SU2_MPI::Error("SST needs positive wall spacing.", CURRENT_FUNCTION);
-      } else if (viscous && kind == FAR_FIELD && o.steps) {
+      } else if (viscous && (kind == FAR_FIELD || supersonicOutlet) && o.steps) {
         const auto* neighbor = geometry->nodes->GetCoord(vertex->GetNormal_Neighbor());
         for (unsigned d = 0; d < dim; ++d) face.spacing += pow(face.coord[d] - neighbor[d], 2);
         face.spacing = sqrt(face.spacing);

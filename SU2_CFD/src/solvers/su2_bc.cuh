@@ -64,10 +64,11 @@ __device__ inline void boundaryFlux(const State<Dim>& interior, const State<Dim>
   if (jacLeft) roeJacobian<Dim>(interior, exterior, outward, gamma, kappa, entropyFix, jacLeft, nullptr);
 }
 
-/*--- Static-pressure outlet or prescribed inlet conditions. As in
- * CEulerSolver, the characteristic state is frozen in the flux Jacobian. ---*/
+/*--- Static, static-pressure or characteristic open-boundary states. As in
+ * CEulerSolver, the exterior state is frozen in the flux Jacobian. ---*/
 template <int D>
 __device__ State<D> openState(Options o, const Face& face, const State<D>& s, Report* report) {
+  if (face.kind == Boundary::SupersonicOutlet) return s;
   State<D> x{};
   const double gm = o.gamma - 1;
   double vn = 0, u2 = 0, alpha = 0;
@@ -78,7 +79,16 @@ __device__ State<D> openState(Options o, const Face& face, const State<D>& s, Re
     u2 += s.vel[d] * s.vel[d];
   }
   const double riemann = vn + 2 * s.a / gm;
-  if (face.kind == Boundary::Outlet) {
+  if (face.kind == Boundary::SupersonicInlet) {
+    x.p = face.value;
+    x.rho = x.p / (o.gas * face.temperature);
+    x.a = sqrt(o.gamma * x.p / x.rho);
+    u2 = 0;
+    for (int d = 0; d < D; ++d) {
+      x.vel[d] = face.direction[d];
+      u2 += x.vel[d] * x.vel[d];
+    }
+  } else if (face.kind == Boundary::Outlet) {
     if (u2 >= s.a * s.a) return s;
     x.p = face.value;
     x.rho = pow(x.p / (s.p * pow(1 / s.rho, o.gamma)), 1 / o.gamma);
@@ -111,7 +121,9 @@ __device__ State<D> openState(Options o, const Face& face, const State<D>& s, Re
     x.a = sqrt(a2);
     for (int d = 0; d < D; ++d) x.vel[d] = sqrt(u2) * face.direction[d];
   }
-  x.h = x.p / (gm * x.rho) + 0.5 * u2 + x.p / x.rho + (o.sst ? o.scalarInf[0] : 0);
+  const double tke = !o.sst ? 0.0 : face.kind == Boundary::SupersonicInlet ?
+                     1.5 * u2 * face.turb[0] * face.turb[0] : o.scalarInf[0];
+  x.h = x.p / (gm * x.rho) + 0.5 * u2 + x.p / x.rho + tke;
   if (!(x.rho > 0 && x.p > 0 && u2 >= 0 && isfinite(x.h))) atomicExch(&report->failed, 1);
   return x;
 }

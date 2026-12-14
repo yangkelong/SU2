@@ -42,7 +42,7 @@ struct View {
   unsigned char* firstOrder;
   ScalarReport* stats;
   unsigned char* afterFirst;
-  double *localZ, *localW;
+  double* localZ;
   double *prev, *older, *prevTurb, *olderTurb;
   double *solution, *residual, *rawDt, *dt, *radius, *flux;
   double *left, *right, *diagonal, *inverse, *increment;
@@ -199,6 +199,7 @@ __global__ void assemble(Options o, View<D> v) {
   const auto start = v.boundary[i], end = v.boundary[i + 1];
   for (unsigned j = start; j < end; ++j) {
     const auto& face = v.faces[j];
+    if (face.kind == Boundary::Periodic) continue;
     if (o.viscous) diff += diffusionRadius(o, v, i, i, face.normal);
     if (face.noSlip) radius += spectralRadius(v.state[i], v.state[i], face.normal);
     if (face.wall) continue;
@@ -230,8 +231,9 @@ __global__ void assemble(Options o, View<D> v) {
         if constexpr (Implicit) roeJacobian(v.state[i], far, n, o.gamma, o.kappa, o.entropy, jac, nullptr);
       }
       if (o.scalars) v.far[j] = far;
-      if (o.viscous && face.kind == Boundary::Far) {
-        viscousFlux(o, v, i, i, far, n, flux, Implicit ? jac : nullptr, nullptr, face.spacing);
+      if (o.viscous && (face.kind == Boundary::Far || face.kind == Boundary::SupersonicOutlet)) {
+        viscousFlux(o, v, i, i, far, n, flux, Implicit ? jac : nullptr, nullptr, face.spacing,
+                    face.kind == Boundary::SupersonicOutlet);
       }
     }
     for (int k = 0; k < N; ++k) sum[k] += flux[k];
@@ -240,7 +242,7 @@ __global__ void assemble(Options o, View<D> v) {
   }
   for (unsigned j = start; j < end; ++j) {
     const auto& face = v.faces[j];
-    if (!face.wall) continue;
+    if (!face.wall || o.periodic) continue;
     if (face.noSlip) {
       thermalWall(o, face, v.state, v.eddy, sum[N - 1], Implicit ? diagonal + N * (N - 1) : nullptr);
       for (int d = 1; d <= D; ++d) {
@@ -273,10 +275,79 @@ __global__ void assemble(Options o, View<D> v) {
   v.dt[i] = o.physicalStep ? o.physicalDt : fmin(raw, o.dtMax);
   if (o.dualOrder && !Implicit) v.dt[i] = fmin(v.dt[i], (2.0 / 3) * o.physicalDt);
   if constexpr (Implicit) {
+    if (o.periodic) {
+      for (int k = 0; k < B; ++k) v.diagonal[i * B + k] = diagonal[k];
+      return;  // Add the pseudo-time term only after combining periodic rows.
+    }
     for (int k = 0; k < N; ++k) diagonal[k * N + k] += v.volume[i] / v.dt[i];
     for (int k = 0; k < B; ++k) v.diagonal[i * B + k] = diagonal[k];
     invert<N>(diagonal, v.inverse + i * B, v.report);
   }
+}
+
+/*--- A pair is visited once per partition, from the smaller local index.
+ * Remote donors occupy ghost slots. As in SU2, the explicit scheme advances
+ * both sides, whereas the implicit scheme solves the active side only. ---*/
+template <int D, bool Implicit>
+__global__ void completePeriodic(Options o, View<D> v) {
+  constexpr int N = D + 2, B = N * N;
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= o.points) return;
+  for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
+    const auto& face = v.faces[j];
+    if (face.kind != Boundary::Periodic || face.neighbor <= i) continue;
+    const size_t a = face.passive ? face.neighbor : i, b = face.passive ? i : face.neighbor;
+    v.dt[a] = v.dt[b] = fmin(v.dt[a], v.dt[b]);
+    for (int k = 0; k < N; ++k) {
+      v.residual[a * N + k] += v.residual[b * N + k];
+      v.residual[b * N + k] = Implicit ? 0 : v.residual[a * N + k];
+    }
+    if constexpr (Implicit) {
+      for (int k = 0; k < B; ++k) {
+        v.diagonal[a * B + k] += v.diagonal[b * B + k];
+        v.diagonal[b * B + k] = k % (N + 1) == 0;
+      }
+    }
+  }
+}
+
+template <int D, bool Implicit>
+__global__ void projectPeriodicWalls(Options o, View<D> v) {
+  constexpr int N = D + 2, B = N * N;
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= o.points) return;
+  double volume = v.volume[i];
+  for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
+    const auto& face = v.faces[j];
+    if (face.kind == Boundary::Periodic) volume += v.volume[face.neighbor];
+    if (!face.wall) continue;
+    projectWall<D>(face.unit, v.residual + i * N);
+    if constexpr (Implicit) {
+      double* block = v.diagonal + i * B;
+      for (int k = 0; k < N; ++k) {
+        double normal = 0;
+        for (int d = 0; d < D; ++d) normal += face.unit[d] * block[(d + 1) * N + k];
+        for (int d = 0; d < D; ++d) block[(d + 1) * N + k] -= face.unit[d] * normal;
+      }
+    }
+  }
+  if constexpr (Implicit) {
+    double* block = v.diagonal + i * B;
+    for (int k = 0; k < N; ++k) block[k * N + k] += volume / v.dt[i];
+    double work[B];
+    for (int k = 0; k < B; ++k) work[k] = block[k];
+    invert<N>(work, v.inverse + i * B, v.report);
+  }
+}
+
+template <int D>
+__global__ void copyPeriodicState(Options o, View<D> v) {
+  const size_t j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= o.faces || !v.faces[j].passive) return;
+  const auto& face = v.faces[j];
+  double* u = v.solution + size_t(face.node) * (D + 2);
+  for (int k = 0; k < D + 2; ++k) u[k] = v.solution[size_t(face.neighbor) * (D + 2) + k];
+  primitive(u, o, v.state[face.node], v.report, 0.0);
 }
 
 template <int N>
@@ -300,10 +371,11 @@ __global__ void precondition(unsigned points, View<D> v, const double* x, double
 }
 
 template <int D>
-__global__ void applyMatrix(unsigned points, View<D> v, const double* x, double* y) {
+__global__ void applyMatrix(unsigned points, View<D> v, const double* x, double* y, const unsigned* rows = nullptr) {
   constexpr int N = D + 2;
-  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= points || v.krylov->done) return;
+  const size_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= points || v.krylov->done) return;
+  const size_t i = rows ? rows[row] : row;
   double result[N]{};
   for (unsigned j = v.row[i]; j < v.row[i + 1]; ++j) {
     const int idx = v.incident[j];
@@ -315,7 +387,9 @@ __global__ void applyMatrix(unsigned points, View<D> v, const double* x, double*
   /*--- Project the sum of off-diagonal products. Modifying the edge blocks
    * themselves would also change the neighboring row. ---*/
   for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
-    if (v.faces[j].noSlip) {
+    if (v.faces[j].passive) {
+      for (int k = 0; k < N; ++k) result[k] = 0;
+    } else if (v.faces[j].noSlip) {
       for (int d = 1; d <= D; ++d) result[d] = 0;
     } else if (v.faces[j].wall) projectWall<D>(v.faces[j].unit, result);
   }
@@ -342,7 +416,17 @@ __global__ void advance(Options o, View<D> v) {
     factor = fmin(1.0, o.maxUpdate / fmax(ratio, o.epsilon));
     if (factor < 1e-10) factor = 0.0;
   } else {
-    factor = -v.dt[i] / v.volume[i];
+    double volume = v.volume[i];
+    if (o.periodic) {
+      for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
+        const auto& face = v.faces[j];
+        if (face.kind == Boundary::Periodic) {
+          volume += v.volume[face.neighbor];
+          break;
+        }
+      }
+    }
+    factor = -v.dt[i] / volume;
   }
   for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
     if (v.faces[j].noSlip) {
@@ -417,6 +501,10 @@ class ResidentEuler final : public DeviceEuler {
     if (o.venkat) limitSlopes<D, false><<<blocks(o.stencil), threads, 0, stream>>>(o, v);
     evaluateEdges<D, Implicit><<<blocks(o.edges), threads, 0, stream>>>(o, v);
     assemble<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
+    if (o.periodic) {
+      if (o.devices > 1) return;
+      periodicRows<Implicit>();
+    }
     if constexpr (Implicit) {
       if (o.devices > 1) return;
       auto apply = [&](const double* x, double* z, double* w) {
@@ -430,12 +518,22 @@ class ResidentEuler final : public DeviceEuler {
   }
 
   template <bool Implicit>
+  void periodicRows() {
+    const unsigned grid = blocks(o.points);
+    completePeriodic<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
+    projectPeriodicWalls<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
+  }
+
+  template <bool Implicit>
   void advanceFlow() {
     const unsigned grid = blocks(o.points);
     advance<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
     reducePoints<D><<<grid, threads, 0, stream>>>(o, v.residual, v.rawDt, partial);
     finishReport<D><<<1, threads, 0, stream>>>(o, partial, grid, v.krylov, v.report);
-    if (o.devices == 1) finishIteration();
+    if (o.devices == 1) {
+      if (Implicit && o.periodic) copyPeriodicState<<<blocks(o.faces), threads, 0, stream>>>(o, v);
+      finishIteration();
+    }
   }
 
   /*--- Multi-GPU partitions refresh the halo before computing the next
@@ -480,9 +578,10 @@ class ResidentEuler final : public DeviceEuler {
       if (o.dualOrder == 2) v.olderTurb = upload(mesh.scalar);
     }
     v.state = allocate<State<D>>(o.nodes);
-    v.residual = allocate<double>(size);
+    const size_t matrixRows = o.periodic ? o.nodes : o.points;
+    v.residual = allocate<double>(matrixRows * N);
     v.rawDt = allocate<double>(o.points);
-    v.dt = allocate<double>(o.points);
+    v.dt = allocate<double>(matrixRows);
     v.radius = allocate<double>(o.edges);
     v.flux = allocate<double>(fluxSize);
     if (o.inc) {
@@ -518,18 +617,15 @@ class ResidentEuler final : public DeviceEuler {
     if (o.steps) {
       v.left = allocate<double>(fluxSize * N);
       v.right = allocate<double>(fluxSize * N);
-      v.diagonal = allocate<double>(size * N);
+      v.diagonal = allocate<double>(matrixRows * N * N);
       v.inverse = allocate<double>(size * N);
       v.increment = allocate<double>(size);
-      if (o.devices == 1) {
-        basis = allocate<double>(size * (o.steps + 1));
-        directions = allocate<double>(size * o.steps);
-      } else {
-        v.localZ = allocate<double>(size_t(o.nodes) * N);
-        v.localW = allocate<double>(size);
-        gpuErrChk(cudaMemset(v.localZ, 0, size_t(o.nodes) * N * sizeof(double)));
-        gpuErrChk(cudaMemset(v.localW, 0, size * sizeof(double)));
-      }
+      basis = allocate<double>(size * (o.steps + 1));
+      /*--- A direction only needs ghosts until its matrix product finishes.
+       * Borrow the next column's prefix and reserve a tail for the last one. ---*/
+      const size_t ghosts = size_t(o.nodes - o.points) * N;
+      directions = allocate<double>(size * o.steps + ghosts);
+      if (ghosts) gpuErrChk(cudaMemset(directions, 0, (size * o.steps + ghosts) * sizeof(double)));
       v.krylov = allocate<KrylovData>(1);
     }
 

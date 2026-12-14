@@ -150,14 +150,17 @@ __device__ double diffusionRadius(Options o, View<D> v, size_t i, size_t j, cons
 
 template <int D>
 __device__ void viscousFlux(Options o, View<D> v, size_t i, size_t j, const State<D>& other,
-                            const double* n, double* f, double* left, double* right, double distance = 0) {
+                            const double* n, double* f, double* left, double* right, double distance = 0,
+                            bool fullBoundaryCp = false) {
   double grad[(D + 1) * D], force[D];
   for (int k = 0; k <= D; ++k) corrected(o, v, i, j, k, grad + k * D);
   const double eddy = v.eddy ? 0.5 * (v.eddy[i] + v.eddy[j]) : 0.0;
   stress<D>(grad, n, o.mu + eddy, force);
   /*--- SU2's far-field ghost copies both viscosities but leaves Cp and
-   * conductivity zero. Boundary gradients are not skewness-corrected. ---*/
-  const double heat = (i == j ? 0.5 : 1.0) * o.gamma / (o.gamma - 1) * o.gas * (o.mu / o.pr + eddy / o.prt);
+   * conductivity zero. Supersonic outlets copy the complete interior state.
+   * Boundary gradients are not skewness-corrected. ---*/
+  const double heat = (i == j && !fullBoundaryCp ? 0.5 : 1.0) * o.gamma / (o.gamma - 1) * o.gas *
+                      (o.mu / o.pr + eddy / o.prt);
   for (int d = 0; d < D; ++d) {
     f[d + 1] -= force[d];
     f[D + 1] -= 0.5 * (v.state[i].vel[d] + other.vel[d]) * force[d] + heat * grad[D * D + d] * n[d];

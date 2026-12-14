@@ -45,11 +45,11 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 
 | 物理模型 | GPU 上的离散与推进 | 边界和示例 |
 | --- | --- | --- |
-| 可压缩无黏流 `EULER` | 一阶或 MUSCL 二阶 Roe，显式 Euler 或隐式 Euler。隐式用 FGMRES 和块 Jacobi，1 到 32 步，无嵌套求解 | 滑移壁、对称、远场、总状态或质量流量入口和静压出口。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
+| 可压缩无黏流 `EULER` | 一阶或 MUSCL 二阶 Roe，显式 Euler 或隐式 Euler。隐式用 FGMRES 和块 Jacobi，1 到 32 步，无嵌套求解 | 滑移壁、对称、远场、总状态或质量流量入口、静压出口和超声速进出口。一阶定常还支持一对平移周期面。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
 | 不可压缩无黏流 `INC_EULER` | 常密度、人工可压缩法，`KIND_INCOMP_SYSTEM= DENSITY_BASED`，一阶 FDS，显式 Euler，关闭能量方程 | 滑移壁、对称、远场。[不可压缩箱体](../QuickStart/inc_euler_box_cuda.cfg) |
-| 可压缩层流 `NAVIER_STOKES` | 一阶或 MUSCL 二阶 Roe，Green–Gauss 原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口和静压出口。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
-| 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口和静压出口。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
-| 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口和静压出口。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
+| 可压缩层流 `NAVIER_STOKES` | 一阶或 MUSCL 二阶 Roe，Green–Gauss 原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
+| 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
+| 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
 | 无反应多组分 `NAVIER_STOKES` + `SPECIES_TRANSPORT` | 层流速度场驱动 1 到 8 个被动质量分数，标量一阶迎风、常扩散率和显式 Euler，无质量分数裁剪。剩余组分由 1 减去已输运质量分数之和确定 | 壁面零组分通量、远场给定质量分数。[两个输运方程的示例](../QuickStart/species_box_cuda.cfg) |
 
 ### 入口、出口和热壁面
@@ -63,6 +63,9 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 | `MARKER_INLET` | `INLET_TYPE= TOTAL_CONDITIONS`，给定总温、总压和方向，方向归一化或使用内法向。由内部特征量恢复静态量，SA、SST 使用入口湍流参数 |
 | `MARKER_INLET` | `INLET_TYPE= MASS_FLOW`，给定密度、速度大小和方向。压力由内部声学特征量恢复。支持 `INLET_USE_NORMAL= YES` |
 | `MARKER_OUTLET` | 给定静压，亚声速时由内部熵和特征量构造出口状态，超声速时采用内部状态。湍流量从内部外推 |
+| `MARKER_SUPERSONIC_INLET` | 按静温、静压和速度分量指定完整外部状态。速度分量保留大小。SST 入口湍动能由速度和入口湍流强度计算 |
+| `MARKER_SUPERSONIC_OUTLET` | 从内部外推状态。黏性流包括出口反射点的黏性通量和近似导数 |
+| `MARKER_PERIODIC` | 一对平移匹配面。支持单卡、多卡定常可压缩 Euler 一阶 Roe，显式或隐式 |
 | `MARKER_HEATFLUX` | 光滑静止无滑移壁，零热流表示绝热。非零热流按面积积分，`INTEGRATED_HEATFLUX= YES` 时先将给定总热量除以标记面积 |
 | `MARKER_ISOTHERMAL` | 给定壁温，用法向邻点温度和距离计算热流 |
 | `MARKER_HEATTRANSFER` | 给定换热系数与环境温度，按壁面局部温差计算热流 |
@@ -74,7 +77,22 @@ INLET_TYPE= MASS_FLOW
 MARKER_INLET= (x_minus, 1.18, 149.0, 2.0, 0.12, -0.04)
 ```
 
-热壁面用于黏性流。被动组分仍要求壁面零组分通量。不可压缩流和被动组分不支持上述进出口。未实现入口剖面文件、专用超声速进出口标记、周期面、粗糙壁和运动壁。
+热壁面用于黏性流。被动组分仍要求壁面零组分通量。不可压缩流和被动组分不支持上述进出口。未实现入口剖面文件、粗糙壁和运动壁。
+
+对超声速进出口，可在通道示例中移除原有 `MARKER_INLET`、`INLET_TYPE` 和 `MARKER_OUTLET`，将马赫数调整到 1.85，并加入以下标记。使用这些边界前应确认入口及出口的流动方向和马赫数适用。
+
+```ini
+MARKER_SUPERSONIC_INLET= (x_minus, 290.0, 100000.0, 645.0, 0.0, 12.0)
+MARKER_SUPERSONIC_OUTLET= (x_plus)
+```
+
+对平移周期面，可在 [Euler 箱体](../QuickStart/euler_box_cuda.cfg) 中移除 `MARKER_SYM`，替换为以下配置。两侧必须一一匹配。暂不支持旋转、多对周期面、流向压降或指定流量的流向周期模型，也不能在周期面上监测气动力。
+
+```ini
+MARKER_PERIODIC= (y_minus, y_plus, 0, 0, 0, 0, 0, 0, 0, 0.8, 0)
+```
+
+周期节点用本侧体积求时间步，再取配对点中较小的步长。两侧残差相加后投影滑移壁约束，更新使用总体积。隐式求解合并对角块，仅一侧参与线性求解，更新后同步另一侧。跨卡配对时在设备间交换原始残差、时间步、隐式对角块及求解后的守恒量。
 
 ### 固定时间步的非定常推进
 
@@ -98,9 +116,13 @@ unset SU2_CUDA_GPUS
 
 双卡日志应有 `CUDA partitions: 2`。[分区实现](../SU2_CFD/src/solvers/su2_partition.cuh)按 SU2 本地节点序号划分连续区间，每个节点仅由所属设备更新并计入统计。各卡计算本分区的边，跨区边由两侧各算一次。按需保留一至两层邻点，在设备打包状态、湍流量或预条件方向，以 `cudaMemcpyPeerAsync` 传输。实际传输路径取决于设备拓扑与 CUDA 运行时。主机负责调度与同步。
 
-隐式求解使用全局 FGMRES，各卡分别执行块 Jacobi 和本地矩阵行乘法。首卡持有全局基向量，负责点积、正交化和统一收敛判定。首卡显存、通信量、跨卡同步和节点排序都会影响扩展效率。双卡对照验证数值一致性，不保证提速。当前未实现多机或多进程 GPU 通信。
+各卡只存储所属节点的 FGMRES 基向量和预条件方向。每次矩阵乘法只交换一层邻点的预条件方向。通信流打包、复制数据时，计算流同时处理内部行。收发事件确保边界行只在收到所需方向后求值，且上一轮的缓冲区不被提前覆盖。允许直连时启用 CUDA peer access。
+
+各卡先计算局部点积和范数平方，再交换当前列所需的标量。每个设备按相同顺序求和，以同一全局残差决定何时结束。小型 Hessenberg 矩阵和回代在各卡重复计算。大向量留在所属卡，正交化、二次正交化和增量更新均在当地执行。首卡仅负责合并监控量。当前标量交换采用全互连方式，设备数增加时通信开销也会增加。未实现多机或多进程 GPU 通信。
 
 扩展回归默认使用一张卡，传入 `--gpus 2` 可检查双卡。使用同一可执行文件以单 CPU 线程生成参照，核对三维箱体的物理步与伪迭代序号、残差、时间步、气动力及各输出时刻重启场，并复查二维非结构翼型。时间列只检查有效性，不比较耗时。
+
+周期面测试对照每步 CPU 结果，并检查三维箱体的 91 对节点和二维矩形的 9 对节点的密度、动量和能量。超声速进出口覆盖 Euler 显式、隐式、层流和双时间 SA、SST。
 
 ### 二阶隐式 RANS
 
@@ -138,6 +160,34 @@ unset SU2_CUDA_GPUS
 ### 纯求解迭代计时
 
 在单区算例的 `HISTORY_OUTPUT` 中选用 `FLOW_ITER_TIME`，读取 CSV 的 `FlowIterTime(s)`。每一步从进入 CPU 的 `Iterate` 或 GPU 的 `Step` 前开始，到该调用返回为止。包含残差、载荷和 GPU 统计回传及同步，排除初始化、顶点牵引后处理、历史监控、全场下载与输出。原有 `ITER_TIME` 为相邻监控点之差，会包含上一步的写盘时间。
+
+#### 分布式 FGMRES 与双卡实测
+
+在同一台机器上用 8 个物理核（32–39，每核一个 OpenMP 线程）和 NVIDIA RTX 6000D 实测。单卡使用 GPU 5，双卡使用 GPU 5 和 4，位于同一 NUMA 节点，支持对等访问。测试期间 GPU 4 有其他作业，结果反映共享负载。三轮交替执行顺序，每轮累加全部 `FlowIterTime(s)`，以三次累计时间的中位数相除。CPU 与 GPU 使用同一可执行文件、相同网格和离散参数。Euler 为一阶隐式 Roe，SST 为流动与湍流均启用 MUSCL 的二阶隐式计算。每个线性系统最多迭代 8 次。
+
+| 算例 | 点数 | 步数 | CPU 8 核 | 单卡 | 双卡 | CPU / 单卡 | CPU / 双卡 | 单卡 / 双卡 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 隐式 Euler | 105,105 | 40 | 1.67003 s | 0.13714 s | 0.09649 s | 12.18× | 17.31× | 1.42× |
+| 二阶隐式 SST | 105,105 | 40 | 2.29869 s | 0.18711 s | 0.15714 s | 12.29× | 14.63× | 1.19× |
+| 隐式 Euler | 813,345 | 20 | 7.41644 s | 0.50531 s | 0.29197 s | 14.68× | 25.40× | 1.73× |
+| 二阶隐式 SST | 813,345 | 20 | 9.24604 s | 0.66258 s | 0.40714 s | 13.95× | 22.71× | 1.63× |
+
+105,105 点网格还在同轮比较了优化前的双卡版本（`505e19be36`）。Euler 从 0.21415 秒降至 0.09649 秒，改进 2.22 倍。SST 从 0.32825 秒降至 0.15714 秒，改进 2.09 倍。新版双卡的单轮累计时间范围分别为 0.08685–0.10685 秒和 0.14002–0.17429 秒。结果只衡量指定步数的迭代耗时。
+
+[计时脚本](../TestCases/cuda_scaling.py)同时检查 CPU 与 GPU 的逐步残差、线性迭代和载荷。可用 `--baseline` 指定旧版双卡可执行文件。运行目录中每轮单独保留配置、日志和历史 CSV。请按机器的实际拓扑调整核号和卡号。
+
+```bash
+export CUDA_VISIBLE_DEVICES=5,4
+out=$(mktemp -d)
+for model in euler rans_sst
+do
+  taskset -c 32-39 python3 TestCases/cuda_scaling.py build-gpu/SU2_CFD/src/SU2_CFD \
+    "$out/$model" --threads 8 --repeat 3 --model "$model" --mesh 65 49 33 --steps 40
+  taskset -c 32-39 python3 TestCases/cuda_scaling.py build-gpu/SU2_CFD/src/SU2_CFD \
+    "$out/large-$model" --threads 8 --repeat 3 --model "$model" --mesh 129 97 65 --steps 20
+done
+```
+
 
 #### MUSCL 二阶隐式 SST
 

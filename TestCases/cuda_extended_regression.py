@@ -21,7 +21,52 @@ def options(case):
     return config
 
 
+def periodic_box():
+    cfg = options("euler_box")
+    del cfg["MARKER_SYM"]
+    cfg.update(MESH_BOX_SIZE="(13,9,7)", ITER="12", CFL_NUMBER="0.18", OUTPUT_PRECISION="15",
+               TIME_DISCRE_FLOW="EULER_EXPLICIT", OUTPUT_FILES="(RESTART_ASCII)", SIDESLIP_ANGLE="3.0",
+               MARKER_PERIODIC="(y_minus,y_plus,0,0,0,0,0,0,0,0.8,0)")
+    return cfg
+
+
+def supersonic_cases():
+    cfg = options("euler_box")
+    cfg.update(MESH_BOX_SIZE="(13,9,7)", ITER="12", CFL_NUMBER="0.18", OUTPUT_PRECISION="15",
+               OUTPUT_FILES="(RESTART_ASCII)", MARKER_FAR="(z_plus)")
+    markers = dict(MARKER_SUPERSONIC_INLET="(x_minus,290.0,100000.0,645.0,0.0,12.0)",
+                   MARKER_SUPERSONIC_OUTLET="(x_plus)", MACH_NUMBER="1.85")
+    yield "Euler explicit supersonic", dict(cfg, TIME_DISCRE_FLOW="EULER_EXPLICIT", **markers)
+    yield "Euler implicit supersonic", dict(cfg, **markers)
+    ns = options("navier_stokes_channel")
+    for key in ("INLET_TYPE", "MARKER_INLET", "MARKER_OUTLET"):
+        del ns[key]
+    yield "NS implicit supersonic", dict(ns, **markers)
+    sst = options("rans_sst_unsteady")
+    sst.update(MARKER_FAR=ns["MARKER_FAR"], INIT_OPTION="TD_CONDITIONS", FREESTREAM_OPTION="TEMPERATURE_FS",
+               FREESTREAM_PRESSURE="101325", FREESTREAM_TEMPERATURE="288.15", **markers)
+    yield "SST unsteady supersonic", sst
+    sa = dict(sst, KIND_TURB_MODEL="SA", SA_OPTIONS="NONE")
+    del sa["SST_OPTIONS"]
+    del sa["SCREEN_OUTPUT"]
+    yield "SA unsteady supersonic", sa
+
+
 def cases():
+    yield "Euler explicit translation", periodic_box()
+    yield "Euler implicit translation", dict(periodic_box(), TIME_DISCRE_FLOW="EULER_IMPLICIT")
+    yield from supersonic_cases()
+    rect = periodic_box()
+    del rect["SIDESLIP_ANGLE"]
+    rect.update(MESH_FORMAT="RECTANGLE", MESH_BOX_SIZE="(13,9,1)", MARKER_EULER="(y_minus)",
+                MARKER_FAR="(y_plus)", MARKER_MONITORING="(y_minus)", MARKER_PLOTTING="(y_minus)",
+                MARKER_PERIODIC="(x_minus,x_plus,0,0,0,0,0,0,1.0,0,0)", TIME_DISCRE_FLOW="EULER_IMPLICIT")
+    yield "2D implicit streamwise translation", rect
+    sup = dict(rect, MACH_NUMBER="1.85", MARKER_SUPERSONIC_INLET="(x_minus,290,100000,645,12,0)",
+               MARKER_SUPERSONIC_OUTLET="(x_plus)", MUSCL_FLOW="YES", NUM_METHOD_GRAD="GREEN_GAUSS",
+               SLOPE_LIMITER_FLOW="NONE")
+    del sup["MARKER_PERIODIC"]
+    yield "2D implicit supersonic MUSCL", sup
     channel = options("navier_stokes_channel")
     yield "NS total inlet, pressure outlet and isothermal wall", channel
     # Compressible MASS_FLOW prescribes density and speed, not total mass per second.
@@ -110,9 +155,25 @@ def solve(solver, cfg, devices, reject=None):
             raise RuntimeError("Invalid iteration timing")
         if len(files) < (4 if steps > 1 else 2):
             raise RuntimeError("Missing restart output")
+        planar = cfg["MESH_FORMAT"] == "RECTANGLE"
+        points = 13 * 9 * (1 if planar else 7)
         for name, data in files.items():
-            if name != "history.csv" and list(data["PointID"]) != list(range(13 * 9 * 7)):
+            if name != "history.csv" and list(data["PointID"]) != list(range(points)):
                 raise RuntimeError(f"Incomplete restart {name}")
+            if name != "history.csv" and "MARKER_PERIODIC" in cfg:
+                # A nonzero transverse velocity makes reversing the implicit owner observable.
+                sides = {}
+                axis, length, pair_count = ("x", 1.0, 9) if planar else ("y", 0.8, 13 * 7)
+                for i, coord in enumerate(data[axis]):
+                    if math.isclose(coord, 0.0) or math.isclose(coord, length):
+                        key = data["y"][i] if planar else (data["x"][i], data["z"][i])
+                        sides.setdefault(key, []).append(i)
+                if len(sides) != pair_count or any(len(pair) != 2 for pair in sides.values()):
+                    raise RuntimeError("Missing periodic pairs")
+                for i, j in sides.values():
+                    for key in CONSERVATIVE + (() if planar else ("Momentum_z",)):
+                        if not math.isclose(data[key][i], data[key][j], rel_tol=1e-12, abs_tol=1e-14):
+                            raise RuntimeError(f"Periodic {key} mismatch at points {i}, {j}")
         return files
 
 
@@ -146,9 +207,20 @@ def main():
     cpu, gpu = [run(solver, "EULER_IMPLICIT", enabled, muscl=True) for enabled in (False, True)]
     compare(cpu[0], gpu[0], HISTORY)
     compare(cpu[1], gpu[1], CONSERVATIVE)
+    if args.gpus > 1:
+        # Cross the second Gram-Schmidt pass and leave inactive columns after convergence.
+        print("Checking distributed FGMRES early convergence", flush=True)
+        cpu, gpu = [run(solver, "EULER_IMPLICIT", enabled, limit=32, tolerance=1e-8)
+                    for enabled in (False, True)]
+        compare(cpu[0], gpu[0], HISTORY + ("Linear_Solver_Iterations", "LinSolRes"))
+        compare(cpu[1], gpu[1], CONSERVATIVE)
+        if not any(5 < row["Linear_Solver_Iterations"] < 32 for row in gpu[0]):
+            raise RuntimeError("Expected distributed FGMRES to converge after reorthogonalization")
     cfg = options("rans_sst_unsteady")
     solve(solver, dict(cfg, UNST_CFL_NUMBER="1"), args.gpus, "Unsteady CUDA_FLOW")
     solve(solver, cfg, 0, "SU2_CUDA_GPUS")
+    solve(solver, dict(periodic_box(), MUSCL_FLOW="YES", NUM_METHOD_GRAD="GREEN_GAUSS"),
+          args.gpus, "CUDA_FLOW MARKER_PERIODIC")
     print(f"PASS  extended CUDA flow regression with {args.gpus} GPU(s)")
 
 

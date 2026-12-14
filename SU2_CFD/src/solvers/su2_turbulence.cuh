@@ -219,8 +219,9 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
     double q = 0;
     for (int d = 0; d < D; ++d) q -= 0.5 * (v.state[i].vel[d] + far.vel[d]) * face.normal[d];
     for (int k = 0; k < K; ++k) {
-      double ghost = face.kind == Boundary::Outlet ? yi[k] : o.scalarInf[k];
-      if (face.kind == Boundary::Inlet) {
+      double ghost = (face.kind == Boundary::Outlet || face.kind == Boundary::SupersonicOutlet) ?
+                     yi[k] : o.scalarInf[k];
+      if (face.kind == Boundary::Inlet || face.kind == Boundary::SupersonicInlet) {
         if constexpr (K == 1) {
           ghost = face.turb[0] * o.mu / far.rho;
         } else {
@@ -247,9 +248,10 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
 }
 
 template <int K, int D>
-__global__ void applyTurbulence(unsigned points, View<D> v, const double* x, double* y) {
-  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= points || v.krylov->done) return;
+__global__ void applyTurbulence(unsigned points, View<D> v, const double* x, double* y, const unsigned* rows = nullptr) {
+  const size_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= points || v.krylov->done) return;
+  const size_t i = rows ? rows[row] : row;
   double result[K]{};
   multiplyAdd<K>(v.diagonal + i * K * K, x + i * K, 1.0, result);
   for (size_t a = v.row[i]; a < v.row[i + 1]; ++a) {

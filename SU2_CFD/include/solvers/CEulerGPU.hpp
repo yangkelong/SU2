@@ -21,7 +21,7 @@ struct Edge {
   double normal[3];
 };
 
-enum class Boundary { Far, Slip, HeatFlux, Temperature, HeatTransfer, Inlet, Outlet };
+enum class Boundary { Far, Slip, HeatFlux, Temperature, HeatTransfer, Inlet, Outlet, SupersonicInlet, SupersonicOutlet, Periodic };
 
 struct Face {
   Boundary kind;
@@ -30,7 +30,7 @@ struct Face {
   double value, temperature, direction[3], turb[2], area, normalDistance;
   unsigned node;
   int monitor;
-  bool wall, noSlip, massFlow;
+  bool wall, noSlip, massFlow, passive;
   double spacing;
   double normal[3], unit[3], coord[3], arm[3];
 };
@@ -52,7 +52,7 @@ struct Options {
   unsigned nodes, stencil, devices, dualOrder;
   bool physicalStep;
   double physicalDt;
-  bool viscous, inc, sa, sst, sst2003, accurateTurb, muscl, vanAlbada;
+  bool viscous, inc, sa, sst, sst2003, accurateTurb, muscl, vanAlbada, periodic;
   bool turbReducer, musclTurb, venkat, venkatTurb;
   double musclKappa, turbKappa, limiterEps;
   double mu, gas, pr, prt, betaFactor, scalarCfl, diffusion, maxTurb;

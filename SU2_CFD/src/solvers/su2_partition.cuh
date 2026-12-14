@@ -7,7 +7,8 @@
 #pragma once
 
 /*--- K = 0 transfers primitives, K = -1 transfers updated turbulence
- * and thermodynamics, K > 0 transfers a block Krylov direction. ---*/
+ * and thermodynamics, K > 0 transfers a block Krylov direction.
+ * Periodic faces also exchange raw rows (-2) and solved states (-3). ---*/
 template <int D>
 struct Halo {
   State<D> state;
@@ -24,6 +25,25 @@ __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> 
     for (int k = 0; k < K; ++k) {
       if constexpr (Pack) values[i * K + k] = v.localZ[j * K + k];
       else v.localZ[j * K + k] = values[i * K + k];
+    }
+  } else if constexpr (K == -2 || K == -3) {
+    constexpr int N = D + 2;
+    const unsigned width = K == -3 ? N : N + 1 + (v.diagonal ? N * N : 0);
+    auto* values = reinterpret_cast<double*>(buffer) + i * width;
+    double* field = K == -3 ? v.solution : v.residual;
+    for (int k = 0; k < N; ++k) {
+      if constexpr (Pack) values[k] = field[j * N + k];
+      else field[j * N + k] = values[k];
+    }
+    if constexpr (K == -2) {
+      if constexpr (Pack) values[N] = v.dt[j];
+      else v.dt[j] = values[N];
+      if (v.diagonal) {
+        for (int k = 0; k < N * N; ++k) {
+          if constexpr (Pack) values[N + 1 + k] = v.diagonal[j * N * N + k];
+          else v.diagonal[j * N * N + k] = values[N + 1 + k];
+        }
+      }
     }
   } else if constexpr (K == 0) {
     auto* states = reinterpret_cast<State<D>*>(buffer);
@@ -105,6 +125,17 @@ __global__ void combinePartitions(Options o, const Report* reports, const Loads*
   }
 }
 
+/*--- Sum in the same order on all devices, even for non-associative
+ * floating-point addition. This keeps all termination decisions identical. ---*/
+__global__ void sumScalars(unsigned count, unsigned devices, unsigned self, const double* inbox, double* field) {
+  const unsigned k = threadIdx.x;
+  if (k >= count) return;
+  double sum = 0;
+  for (unsigned q = 0; q < devices; ++q)
+    sum += q == self ? field[k] : inbox[q * KrylovData::maxSteps + k];
+  field[k] = sum;
+}
+
 template <int D>
 class PartitionedEuler final : public DeviceEuler {
   static constexpr int N = D + 2;
@@ -112,14 +143,24 @@ class PartitionedEuler final : public DeviceEuler {
   Options global;
   std::vector<std::unique_ptr<Solver>> partitions;
   struct Exchange {
-    unsigned source, dest, count;
+    unsigned source, dest, count, adjacent;
     unsigned *send, *receive;
     Halo<D> *outgoing, *incoming;
   };
   std::vector<Exchange> transfers;
   Report* reports;
   ScalarReport* stats = nullptr;
-  double *rhs = nullptr, *increment = nullptr;
+  static constexpr unsigned pitch = KrylovData::maxSteps;
+  struct Link {
+    cudaStream_t comm{};
+    cudaEvent_t ready{}, sent{}, consumed{}, reduced{};
+    std::vector<unsigned> enabled;
+    double* inbox = nullptr;
+    unsigned* rows = nullptr;
+    unsigned inner = 0, firstRing = 0;
+  };
+  std::vector<Link> links;
+  unsigned phase = 0;
   Loads* loads;
   double* sensors = nullptr;
   int originalDevice = 0;
@@ -166,12 +207,14 @@ class PartitionedEuler final : public DeviceEuler {
         Face face = mesh.faces[a];
         face.node = i;
         if (i >= o.points) face.monitor = -1;
-        if (face.kind == Boundary::Temperature && i < o.points) face.neighbor = index(face.neighbor);
+        if (i < o.points && (face.kind == Boundary::Temperature || face.kind == Boundary::Periodic))
+          face.neighbor = index(face.neighbor);
         local.faces.push_back(face);
       }
       local.boundary.push_back(local.faces.size());
       if (i + 1 == o.points) {
         o.edges = local.edges.size();
+        links[p].firstRing = ids.size();
         if (o.viscous || o.muscl) o.stencil = ids.size();
       }
     }
@@ -192,21 +235,36 @@ class PartitionedEuler final : public DeviceEuler {
       std::copy_n(solution + j * N, N, state.data() + i * N);
     }
     partitions.emplace_back(std::make_unique<Solver>(local, o, state.data()));
-  }
-
-  void synchronize() const {
-    for (unsigned p = 0; p < global.devices; ++p) {
-      gpuErrChk(cudaSetDevice(p));
-      gpuErrChk(cudaStreamSynchronize(partitions[p]->stream));
+    auto& link = links[p];
+    auto& part = *partitions.back();
+    gpuErrChk(cudaStreamCreateWithFlags(&link.comm, cudaStreamNonBlocking));
+    for (auto* e : {&link.ready, &link.sent, &link.consumed, &link.reduced})
+      gpuErrChk(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+    if (o.steps) {
+      std::vector<unsigned> interior, boundary;
+      for (unsigned i = 0; i < o.points; ++i) {
+        bool remote = false;
+        for (unsigned a = local.row[i]; a < local.row[i + 1]; ++a) {
+          const auto& e = local.edges[abs(local.incident[a]) - 1];
+          remote |= e.left >= o.points || e.right >= o.points;
+        }
+        (remote ? boundary : interior).push_back(i);
+      }
+      link.inner = interior.size();
+      interior.insert(interior.end(), boundary.begin(), boundary.end());
+      link.rows = part.upload(interior);
+      link.inbox = part.template allocate<double>(2 * o.devices * pitch);
     }
   }
 
   void combine() {
+    each([&](unsigned p, Solver& part) { gpuErrChk(cudaEventRecord(links[p].ready, part.stream)); });
     gpuErrChk(cudaSetDevice(0));
     auto& root = *partitions[0];
     const auto stream = root.stream;
     for (unsigned p = 0; p < global.devices; ++p) {
       const auto& part = *partitions[p];
+      if (p) gpuErrChk(cudaStreamWaitEvent(stream, links[p].ready, 0));
       const size_t width = global.monitors + 1;
       gpuErrChk(cudaMemcpyPeerAsync(reports + p, 0, part.v.report, p, sizeof(Report), stream));
       gpuErrChk(cudaMemcpyPeerAsync(loads + p * root.loadCount, 0, part.loads, p, root.loadCount * sizeof(Loads), stream));
@@ -222,8 +280,27 @@ class PartitionedEuler final : public DeviceEuler {
   }
 
  public:
-  PartitionedEuler(const Mesh& mesh, Options o, const double* solution) : global(o) {
+  PartitionedEuler(const Mesh& mesh, Options o, const double* solution) : global(o), links(o.devices) {
     gpuErrChk(cudaGetDevice(&originalDevice));
+    /*--- Enable direct copies when available. CUDA can still stage copies
+     * between devices that do not support peer mappings. ---*/
+    for (unsigned p = 0; p < o.devices; ++p) {
+      gpuErrChk(cudaSetDevice(p));
+      for (unsigned q = 0; q < o.devices; ++q) {
+        if (p == q) continue;
+        int accessible = 0;
+        gpuErrChk(cudaDeviceCanAccessPeer(&accessible, p, q));
+        if (!accessible) continue;
+        const auto result = cudaDeviceEnablePeerAccess(q, 0);
+        if (result == cudaSuccess) {
+          links[p].enabled.push_back(q);
+        } else if (result == cudaErrorPeerAccessAlreadyEnabled || result == cudaErrorTooManyPeers) {
+          cudaGetLastError();
+        } else {
+          gpuErrChk(result);
+        }
+      }
+    }
     std::vector<std::vector<unsigned>> ids(o.devices);
     for (unsigned p = 0; p < o.devices; ++p) partition(p, mesh, solution, ids[p]);
     for (unsigned dest = 0; dest < o.devices; ++dest) {
@@ -242,12 +319,16 @@ class PartitionedEuler final : public DeviceEuler {
         x.source = src;
         x.dest = dest;
         x.count = send[src].size();
+        const auto& recv = receive[src];
+        x.adjacent = std::lower_bound(recv.begin(), recv.end(), links[dest].firstRing) - recv.begin();
         gpuErrChk(cudaSetDevice(src));
+        const size_t bytes = o.periodic && o.steps ? (N * N + N + 1) * sizeof(double) : sizeof(Halo<D>);
+        const size_t capacity = (bytes * x.count + sizeof(Halo<D>) - 1) / sizeof(Halo<D>);
         x.send = sender.upload(send[src]);
-        x.outgoing = sender.template allocate<Halo<D>>(x.count);
+        x.outgoing = sender.template allocate<Halo<D>>(capacity);
         gpuErrChk(cudaSetDevice(dest));
         x.receive = dst.upload(receive[src]);
-        x.incoming = dst.template allocate<Halo<D>>(x.count);
+        x.incoming = dst.template allocate<Halo<D>>(capacity);
         transfers.push_back(x);
       }
     }
@@ -255,13 +336,6 @@ class PartitionedEuler final : public DeviceEuler {
     auto& root = *partitions[0];
     reports = root.template allocate<Report>(o.devices);
     if (o.scalars) stats = root.template allocate<ScalarReport>(o.devices);
-    if (o.steps) {
-      const size_t size = size_t(o.points) * N;
-      rhs = root.template allocate<double>(size);
-      increment = root.template allocate<double>(size);
-      root.basis = root.template allocate<double>(size * (o.steps + 1));
-      root.directions = root.template allocate<double>(size * o.steps);
-    }
     loads = root.template allocate<Loads>(o.devices * root.loadCount);
     if (o.viscous) sensors = root.template allocate<double>(size_t(o.devices) * (o.monitors + 1));
     gpuErrChk(cudaSetDevice(originalDevice));
@@ -270,6 +344,10 @@ class PartitionedEuler final : public DeviceEuler {
   ~PartitionedEuler() override {
     for (unsigned p = 0; p < global.devices; ++p) {
       gpuErrChk(cudaSetDevice(p));
+      auto& link = links[p];
+      gpuErrChk(cudaStreamDestroy(link.comm));
+      for (auto e : {link.ready, link.sent, link.consumed, link.reduced}) gpuErrChk(cudaEventDestroy(e));
+      for (auto peer : link.enabled) gpuErrChk(cudaDeviceDisablePeerAccess(peer));
       partitions[p].reset();
     }
     gpuErrChk(cudaSetDevice(originalDevice));
@@ -284,82 +362,148 @@ class PartitionedEuler final : public DeviceEuler {
     }
   }
 
-  template <int K>
-  void exchange() {
-    constexpr size_t bytes = K > 0 ? sizeof(double) * static_cast<unsigned>(K) : K == 0 ? sizeof(State<D>) : sizeof(Halo<D>);
-    for (const auto& x : transfers) {
-      const auto& src = *partitions[x.source];
-      gpuErrChk(cudaSetDevice(x.source));
-      exchangeFields<K, true><<<blocks(x.count), threads, 0, src.stream>>>(x.count, x.send, src.v, x.outgoing);
-    }
-    /*--- No partition can overwrite an outgoing buffer before every receiver
-     * finishes. Each phase is ordered within the destination's stream. ---*/
-    synchronize();
-    for (const auto& x : transfers) {
-      auto& dst = *partitions[x.dest];
-      gpuErrChk(cudaSetDevice(x.dest));
-      gpuErrChk(cudaMemcpyPeerAsync(x.incoming, x.dest, x.outgoing, x.source, x.count * bytes, dst.stream));
-      exchangeFields<K, false><<<blocks(x.count), threads, 0, dst.stream>>>(x.count, x.receive, dst.v, x.incoming);
-    }
-  }
-
-  /*--- One global FGMRES recurrence, with distributed diagonal inverses
-   * and matrix rows. The first device owns the basis and all dot products.
-   * Gathering z and A*z preserves SU2's global stopping criterion. ---*/
-  template <int K>
-  void solve() {
-    auto& root = *partitions[0];
-    synchronize();
-    gpuErrChk(cudaSetDevice(0));
-    for (unsigned p = 0; p < global.devices; ++p) {
-      const auto& local = *partitions[p];
-      const double* b = K == N ? local.v.residual : local.v.scalarRes;
-      gpuErrChk(cudaMemcpyPeerAsync(rhs + size_t(begin(p)) * K, 0, b, p,
-                                     size_t(local.o.points) * K * sizeof(double), root.stream));
-    }
-    auto apply = [&](const double* x, double* z, double* w) {
-      gpuErrChk(cudaStreamSynchronize(root.stream));
-      each([&](unsigned p, Solver& local) {
-        auto& v = local.v;
-        const unsigned count = local.o.points;
-        if (p) gpuErrChk(cudaMemcpyPeerAsync(v.krylov, p, root.v.krylov, 0, sizeof(KrylovData), local.stream));
-        gpuErrChk(cudaMemcpyPeerAsync(v.increment, p, x + size_t(begin(p)) * K, 0,
-                                       size_t(count) * K * sizeof(double), local.stream));
-        precondition<K><<<blocks(count), threads, 0, local.stream>>>(count, v, v.increment, v.localZ);
-      });
-      exchange<K>();
-      each([&](unsigned p, Solver& local) {
-        auto& v = local.v;
-        const unsigned count = local.o.points;
-        if constexpr (K == N) {
-          applyMatrix<<<blocks(count), threads, 0, local.stream>>>(count, v, v.localZ, v.localW);
-        } else {
-          applyTurbulence<K><<<blocks(count), threads, 0, local.stream>>>(count, v, v.localZ, v.localW);
-        }
-        const size_t offset = size_t(begin(p)) * K, bytes = size_t(count) * K * sizeof(double);
-        gpuErrChk(cudaMemcpyPeerAsync(z + offset, 0, v.localZ, p, bytes, local.stream));
-        gpuErrChk(cudaMemcpyPeerAsync(w + offset, 0, v.localW, p, bytes, local.stream));
-      });
-      synchronize();
-      gpuErrChk(cudaSetDevice(0));
-    };
-    solveFGMRES(size_t(global.points) * K, global.steps, global.tolerance, rhs, increment,
-                root.basis, root.directions, root.v.krylov, root.stream, apply);
-    gpuErrChk(cudaStreamSynchronize(root.stream));
+  /*--- All streams contributing to a reduction are recorded before any
+   * waits are submitted. Alternating mailboxes prevent a fast sender from
+   * overwriting a slot until every peer has consumed its previous values. ---*/
+  template <class Field>
+  void sum(unsigned count, Field field) {
+    const unsigned slot = phase++ % 2;
     each([&](unsigned p, Solver& local) {
-      gpuErrChk(cudaMemcpyPeerAsync(local.v.increment, p, increment + size_t(begin(p)) * K, 0,
-                                     size_t(local.o.points) * K * sizeof(double), local.stream));
-      if (p) gpuErrChk(cudaMemcpyPeerAsync(local.v.krylov, p, root.v.krylov, 0, sizeof(KrylovData), local.stream));
+      auto* data = field(local.v.krylov);
+      for (unsigned q = 0; q < global.devices; ++q) {
+        if (q == p) continue;
+        double* inbox = links[q].inbox + (slot * global.devices + p) * pitch;
+        gpuErrChk(cudaMemcpyPeerAsync(inbox, q, data, p, count * sizeof(double), local.stream));
+      }
+      gpuErrChk(cudaEventRecord(links[p].reduced, local.stream));
+    });
+    each([&](unsigned p, Solver& local) {
+      for (unsigned q = 0; q < global.devices; ++q) {
+        if (q != p) gpuErrChk(cudaStreamWaitEvent(local.stream, links[q].reduced, 0));
+      }
+      const double* inbox = links[p].inbox + slot * global.devices * pitch;
+      sumScalars<<<1, 32, 0, local.stream>>>(count, global.devices, p, inbox, field(local.v.krylov));
     });
   }
 
   template <int K>
-  void updateScalars() {
-    if (global.steps) {
-      solve<K>();
+  void multiply(Solver& local, unsigned count, const unsigned* rows, unsigned column) {
+    if (!count) return;
+    auto& v = local.v;
+    double* w = local.basis + size_t(column + 1) * local.o.points * K;
+    if constexpr (K == N) {
+      applyMatrix<<<blocks(count), threads, 0, local.stream>>>(count, v, v.localZ, w, rows);
     } else {
-      synchronize();  // Finish reading the preceding flow halo before reusing its buffers.
+      applyTurbulence<K><<<blocks(count), threads, 0, local.stream>>>(count, v, v.localZ, w, rows);
     }
+  }
+
+  /*--- Krylov directions only need immediate neighbors. Pack and send
+   * on a separate stream while the compute stream processes interior rows.
+   * The receiver releases its buffer as soon as unpacking completes. ---*/
+  template <int K>
+  void exchange(unsigned column = 0) {
+    size_t bytes = sizeof(Halo<D>);
+    if constexpr (K > 0) bytes = K * sizeof(double);
+    if constexpr (K == 0) bytes = sizeof(State<D>);
+    if constexpr (K == -2) bytes = (N + 1 + (global.steps ? N * N : 0)) * sizeof(double);
+    if constexpr (K == -3) bytes = N * sizeof(double);
+    each([&](unsigned p, Solver& local) {
+      auto& link = links[p];
+      gpuErrChk(cudaEventRecord(link.ready, local.stream));
+      gpuErrChk(cudaStreamWaitEvent(link.comm, link.ready, 0));
+      for (const auto& x : transfers) {
+        if (x.source != p) continue;
+        const unsigned count = K > 0 ? x.adjacent : x.count;
+        if (!count) continue;
+        exchangeFields<K, true><<<blocks(count), threads, 0, link.comm>>>(count, x.send, local.v, x.outgoing);
+        gpuErrChk(cudaStreamWaitEvent(link.comm, links[x.dest].consumed, 0));
+        gpuErrChk(cudaMemcpyPeerAsync(x.incoming, x.dest, x.outgoing, p, count * bytes, link.comm));
+      }
+      gpuErrChk(cudaEventRecord(link.sent, link.comm));
+      if constexpr (K > 0) multiply<K>(local, link.inner, link.rows, column);
+    });
+    each([&](unsigned p, Solver& local) {
+      auto& link = links[p];
+      for (const auto& x : transfers) {
+        if (x.dest != p) continue;
+        const unsigned count = K > 0 ? x.adjacent : x.count;
+        if (!count) continue;
+        gpuErrChk(cudaStreamWaitEvent(local.stream, links[x.source].sent, 0));
+        exchangeFields<K, false><<<blocks(count), threads, 0, local.stream>>>(count, x.receive, local.v, x.incoming);
+      }
+      gpuErrChk(cudaEventRecord(link.consumed, local.stream));
+      /*--- Incoming data can arrive before this device finishes packing
+       * for a different peer. Do not modify owned rows until sends finish. ---*/
+      gpuErrChk(cudaStreamWaitEvent(local.stream, link.sent, 0));
+      if constexpr (K > 0) multiply<K>(local, local.o.points - link.inner, link.rows + link.inner, column);
+    });
+  }
+
+  /*--- Column vectors are partition-local. Only the norm and the active
+   * projection coefficients are summed, in device order on every rank.
+   * The small Hessenberg problem is replicated, including early stopping. ---*/
+  template <int K>
+  void solve() {
+    constexpr unsigned t = fgmres::threads;
+    auto vectors = [&](auto action) {
+      each([&](unsigned p, Solver& local) {
+        const size_t size = size_t(local.o.points) * K;
+        const unsigned grid = std::min<size_t>(1024, (size + t - 1) / t);
+        action(local, size, grid, local.v.krylov, local.stream);
+      });
+    };
+    auto rhs = [](const Solver& local) { return K == N ? local.v.residual : local.v.scalarRes; };
+    vectors([&](Solver& local, size_t size, unsigned grid, KrylovData* data, cudaStream_t stream) {
+      gpuErrChk(cudaMemsetAsync(data, 0, sizeof(*data), stream));
+      gpuErrChk(cudaMemsetAsync(local.v.increment, 0, size * sizeof(double), stream));
+      fgmres::dot<<<grid, t, 0, stream>>>(size, rhs(local), rhs(local), &data->norm0, data);
+    });
+    sum(1, [](KrylovData* data) { return &data->norm0; });
+    vectors([&](Solver& local, size_t size, unsigned grid, KrylovData* data, cudaStream_t stream) {
+      fgmres::initialize<<<1, 1, 0, stream>>>(global.tolerance, data);
+      fgmres::normalize<<<grid, t, 0, stream>>>(size, rhs(local), local.basis, data);
+    });
+    for (unsigned i = 0; i < global.steps; ++i) {
+      each([&](unsigned, Solver& local) {
+        auto& v = local.v;
+        const unsigned points = local.o.points;
+        const size_t offset = size_t(i) * points * K;
+        v.localZ = local.directions + offset;
+        precondition<K><<<blocks(points), threads, 0, local.stream>>>(points, v, local.basis + offset, v.localZ);
+      });
+      exchange<K>(i);
+      const unsigned passes = i < 5 ? 1 : 2;
+      for (unsigned pass = 0; pass < passes; ++pass) {
+        auto field = [=](KrylovData* data) { return pass ? data->correction : data->h[i]; };
+        vectors([&](Solver& local, size_t size, unsigned grid, KrylovData* data, cudaStream_t stream) {
+          double* w = local.basis + (i + 1) * size;
+          fgmres::dot<<<dim3(grid, i + 1), t, 0, stream>>>(size, local.basis, w, field(data), data);
+        });
+        sum(i + 1, field);
+        vectors([&](Solver& local, size_t size, unsigned grid, KrylovData* data, cudaStream_t stream) {
+          double* w = local.basis + (i + 1) * size;
+          fgmres::project<<<grid, t, 0, stream>>>(size, i, local.basis, w, field(data), pass + 1 == passes, data);
+        });
+      }
+      sum(1, [=](KrylovData* data) { return &data->h[i][i + 1]; });
+      vectors([&](Solver& local, size_t size, unsigned grid, KrylovData* data, cudaStream_t stream) {
+        fgmres::finishColumn<<<1, 1, 0, stream>>>(i, global.steps, global.tolerance, data);
+        double* w = local.basis + (i + 1) * size;
+        if (i + 1 < global.steps) fgmres::normalize<<<grid, t, 0, stream>>>(size, w, w, data);
+      });
+    }
+    vectors([](Solver& local, size_t size, unsigned grid, KrylovData* data, cudaStream_t stream) {
+      fgmres::backsolve<<<1, 1, 0, stream>>>(data);
+      fgmres::update<<<grid, t, 0, stream>>>(size, local.directions, local.v.increment, data);
+    });
+    gpuErrChk(cudaPeekAtLastError());
+  }
+
+
+  template <int K>
+  void updateScalars() {
+    if (global.steps) solve<K>();
     each([](unsigned, Solver& part) {
       const auto grid = blocks(part.o.points);
       updateTurbulence<K><<<grid, threads, 0, part.stream>>>(part.o, part.v);
@@ -383,15 +527,31 @@ class PartitionedEuler final : public DeviceEuler {
  public:
   void Step(Report& report, Loads* output, ScalarReport* extra, double* buffet) override {
     each([](unsigned, Solver& part) { gpuErrChk(cudaGraphLaunch(part.stepGraph, part.stream)); });
+    if (global.periodic) {
+      exchange<-2>();
+      each([](unsigned, Solver& part) {
+        if (part.o.steps) {
+          part.template periodicRows<true>();
+        } else {
+          part.template periodicRows<false>();
+          part.template advanceFlow<false>();
+        }
+      });
+    }
     if (global.steps) {
       solve<N>();
       each([](unsigned, Solver& part) { part.template advanceFlow<true>(); });
+    }
+    if (global.periodic && global.steps) {
+      exchange<-3>();
+      each([](unsigned, Solver& part) {
+        if (part.o.faces) copyPeriodicState<<<blocks(part.o.faces), threads, 0, part.stream>>>(part.o, part.v);
+      });
     }
     exchange<0>();
     each([](unsigned, Solver& part) { part.finishIteration(); });
     if (global.sa) updateScalars<1>();
     if (global.sst) updateScalars<2>();
-    synchronize();
     combine();
     partitions[0]->readSummary(report, output, extra, buffet);
     gpuErrChk(cudaSetDevice(originalDevice));
