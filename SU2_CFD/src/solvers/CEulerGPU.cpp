@@ -140,6 +140,11 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   }
   if (o.devices > 1 && (inc || config->GetKind_Species_Model() != SPECIES_MODEL::NONE))
     SU2_MPI::Error("Multi-GPU CUDA_FLOW requires compressible EULER, NAVIER_STOKES or RANS without species.", CURRENT_FUNCTION);
+  if (o.devices > 1) {
+    if (const char* mode = std::getenv("SU2_CUDA_PARTITION"))
+      if (std::string(mode) != "LINEAR" && std::string(mode) != "GRAPH")
+        SU2_MPI::Error("SU2_CUDA_PARTITION must be GRAPH or LINEAR.", CURRENT_FUNCTION);
+  }
   const auto marching = config->GetTime_Marching();
   o.physicalStep = marching == TIME_MARCHING::TIME_STEPPING;
   o.dualOrder = marching == TIME_MARCHING::DT_STEPPING_1ST ? 1 : marching == TIME_MARCHING::DT_STEPPING_2ND ? 2 : 0;
@@ -181,7 +186,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     if (!(o.mu > 0 && o.pr > 0 && o.prt > 0 && o.gas > 0))
       SU2_MPI::Error("CUDA_FLOW requires positive transport coefficients.", CURRENT_FUNCTION);
   }
-  if (viscous || o.muscl) mesh.coord.resize(size_t(o.points) * dim);
+  if (viscous || o.muscl || o.devices > 1) mesh.coord.resize(size_t(o.points) * dim);
   if (turb || config->GetKind_Species_Model() == SPECIES_MODEL::SPECIES_TRANSPORT) {
     aux = solvers[turb ? TURB_SOL : SPECIES_SOL];
     o.scalars = aux->GetnVar();
@@ -231,7 +236,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   mesh.row.resize(o.points + 1);
   mesh.incident.reserve(2ul * o.edges);
   for (unsigned i = 0; i < o.points; ++i) {
-    if (viscous || o.muscl) std::copy_n(geometry->nodes->GetCoord(i), dim, mesh.coord.data() + size_t(i) * dim);
+    if (!mesh.coord.empty()) std::copy_n(geometry->nodes->GetCoord(i), dim, mesh.coord.data() + size_t(i) * dim);
     if (turb) {
       mesh.distance[i] = geometry->nodes->GetWall_Distance(i);
       if (o.sst) mesh.blend[i] = aux->GetNodes()->GetF1blending(i);

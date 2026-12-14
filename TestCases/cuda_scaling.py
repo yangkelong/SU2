@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure CPU / single-GPU / two-GPU scaling using only SU2 FlowIterTime(s)."""
+"""Measure CPU / single-GPU / multi-GPU scaling using only SU2 FlowIterTime(s)."""
 
 import argparse
 import csv
@@ -25,7 +25,9 @@ def measure(directory, exe, cfg, devices, threads):
         subprocess.run([str(exe), "-t", str(threads), "run.cfg"], cwd=directory, env=env,
                        stdout=stream, stderr=subprocess.STDOUT, timeout=600, check=True)
     output = log.read_text()
-    if ("CUDA resident" in output) != bool(devices) or ("CUDA partitions: 2" in output) != (devices == 2):
+    expected = [f"CUDA partitions: {devices}"] if devices > 1 else []
+    actual = [line.strip() for line in output.splitlines() if line.strip().startswith("CUDA partitions:")]
+    if ("CUDA resident" in output) != bool(devices) or actual != expected:
         raise RuntimeError(f"Unexpected backend in {log}")
     with (directory / "history.csv").open(newline="") as stream:
         reader = csv.reader(stream, skipinitialspace=True)
@@ -55,6 +57,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("solver", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--gpus", nargs="+", type=int, default=[1, 2],
+                        help="GPU counts to test, e.g. 1 2 4")
+    parser.add_argument("--partition", choices=["GRAPH", "LINEAR"], default="GRAPH")
     parser.add_argument("--baseline", type=Path, help="also time a prior two-GPU implementation")
     parser.add_argument("--model", choices=["euler", "rans_sst"], default="euler")
     parser.add_argument("--mesh", nargs=3, type=int, default=[65, 49, 33])
@@ -64,11 +69,16 @@ def main():
     args = parser.parse_args()
     if min(args.steps, args.repeat, args.threads) < 1:
         parser.error("steps, repeat and threads must be positive")
+    if min(args.mesh) < 2 or min(args.gpus) < 1 or max(args.gpus) > min(64, math.prod(args.mesh)):
+        parser.error("invalid box size or device count")
+    if len(set(args.gpus)) != len(args.gpus) or 1 not in args.gpus:
+        parser.error("provide distinct GPU counts including 1 for the efficiency baseline")
+    os.environ["SU2_CUDA_PARTITION"] = args.partition
     cfg = options(args.model + "_box")
     cfg.update(ITER=args.steps, MESH_BOX_SIZE=tuple(args.mesh), LINEAR_SOLVER_ITER=8, OUTPUT_PRECISION=15,
                HISTORY_OUTPUT="(ITER,FLOW_ITER_TIME,RMS_RES,AERO_COEFF,LINSOL)", OUTPUT_FILES="(NONE)")
     exe = args.solver.resolve()
-    cases = [("cpu", exe, 0), ("gpu1", exe, 1), ("gpu2", exe, 2)]
+    cases = [("cpu", exe, 0)] + [(f"gpu{n}", exe, n) for n in args.gpus]
     if args.baseline:
         cases.append(("old2", args.baseline.resolve(), 2))
     results = {label: [] for label, _, _ in cases}
@@ -84,9 +94,19 @@ def main():
     times = {label: median(runs) for label, runs in results.items()}
     print(f"{args.model}, {math.prod(args.mesh)} nodes, {args.steps} steps, {args.threads} threads")
     print("Median seconds", times)
-    for a, b in [("cpu", "gpu1"), ("cpu", "gpu2"), ("gpu1", "gpu2"), ("old2", "gpu2")]:
-        if a in times:
-            print(f"{a}/{b} {times[a]/times[b]:.3f}x")
+    with (args.directory / "scaling.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["model", "points", "steps", "threads", "gpus", "partition_policy",
+                         "cpu_s", "gpu_s", "cpu_speedup", "gpu_speedup", "efficiency_pct"])
+        for n in args.gpus:
+            seconds = times[f"gpu{n}"]
+            cpu, speedup = times["cpu"] / seconds, times["gpu1"] / seconds
+            efficiency = 100 * speedup / n
+            writer.writerow([args.model, math.prod(args.mesh), args.steps, args.threads, n, args.partition,
+                             times["cpu"], seconds, cpu, speedup, efficiency])
+            print(f"{n} GPU(s)  CPU speedup {cpu:.3f}x  GPU speedup {speedup:.3f}x  efficiency {efficiency:.2f}%")
+    if "old2" in times and "gpu2" in times:
+        print(f"old2/gpu2 {times['old2']/times['gpu2']:.3f}x")
 
 
 if __name__ == "__main__":

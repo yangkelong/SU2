@@ -6,22 +6,16 @@
  */
 #pragma once
 
-/*--- K = 0 transfers primitives, K = -1 transfers updated turbulence
- * and thermodynamics, K > 0 transfers a block Krylov direction.
+/*--- K = 0 transfers the conservative state, K = -1 transfers turbulence
+ * variables and eddy viscosity, K > 0 transfers a block Krylov direction.
  * Periodic faces also exchange raw rows (-2) and solved states (-3). ---*/
-template <int D>
-struct Halo {
-  State<D> state;
-  double scalar[2], eddy;
-};
-
 template <int K, bool Pack, int D>
-__global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> v, Halo<D>* buffer) {
+__global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> v, double* buffer, Options o) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   const size_t j = indices[i];
   if constexpr (K > 0) {
-    auto* values = reinterpret_cast<double*>(buffer);
+    auto* values = buffer;
     for (int k = 0; k < K; ++k) {
       if constexpr (Pack) values[i * K + k] = v.localZ[j * K + k];
       else v.localZ[j * K + k] = values[i * K + k];
@@ -29,7 +23,7 @@ __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> 
   } else if constexpr (K == -2 || K == -3) {
     constexpr int N = D + 2;
     const unsigned width = K == -3 ? N : N + 1 + (v.diagonal ? N * N : 0);
-    auto* values = reinterpret_cast<double*>(buffer) + i * width;
+    auto* values = buffer + i * width;
     double* field = K == -3 ? v.solution : v.residual;
     for (int k = 0; k < N; ++k) {
       if constexpr (Pack) values[k] = field[j * N + k];
@@ -45,22 +39,24 @@ __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> 
         }
       }
     }
-  } else if constexpr (K == 0) {
-    auto* states = reinterpret_cast<State<D>*>(buffer);
-    if constexpr (Pack) states[i] = v.state[j];
-    else v.state[j] = states[i];
   } else {
-    const int n = v.blend ? 2 : 1;
-    if constexpr (Pack) {
-      Halo<D> x{};
-      x.state = v.state[j];
-      for (int k = 0; k < n; ++k) x.scalar[k] = v.scalar[j * n + k];
-      x.eddy = v.eddy[j];
-      buffer[i] = x;
-    } else {
-      v.state[j] = buffer[i].state;
-      for (int k = 0; k < n; ++k) v.scalar[j * n + k] = buffer[i].scalar[k];
-      v.eddy[j] = buffer[i].eddy;
+    // Both rings already have storage for the conservative state. Rebuild
+    // primitives at the receiver, including the new k after an SST update.
+    constexpr int N = D + 2;
+    double* field = K == 0 ? v.solution + j * N : v.scalar + j * o.scalars;
+    const unsigned count = K == 0 ? N : o.scalars;
+    auto* values = buffer + i * (K == 0 ? N : count + 1);
+    for (unsigned k = 0; k < count; ++k) {
+      if constexpr (Pack) values[k] = field[k];
+      else field[k] = values[k];
+    }
+    if constexpr (K == -1) {
+      if constexpr (Pack) values[count] = v.eddy[j];
+      else v.eddy[j] = values[count];
+    }
+    if constexpr (!Pack) {
+      if (K == 0 || o.sst)
+        primitive(v.solution + j * N, o, v.state[j], v.report, o.sst ? v.scalar[2 * j] : 0);
     }
   }
 }
@@ -141,11 +137,12 @@ class PartitionedEuler final : public DeviceEuler {
   static constexpr int N = D + 2;
   using Solver = ResidentEuler<D>;
   Options global;
+  std::vector<unsigned> order;  // partition position -> original SU2 point
   std::vector<std::unique_ptr<Solver>> partitions;
   struct Exchange {
     unsigned source, dest, count, adjacent;
     unsigned *send, *receive;
-    Halo<D> *outgoing, *incoming;
+    double *outgoing, *incoming;
   };
   std::vector<Exchange> transfers;
   Report* reports;
@@ -167,7 +164,7 @@ class PartitionedEuler final : public DeviceEuler {
 
   unsigned begin(unsigned p) const { return size_t(global.points) * p / global.devices; }
 
-  /*--- Build contiguous owned ranges in SU2's local ordering. Only the
+  /*--- Gather owned nodes before appending ghosts. Only the
    * owner advances a node. A cut edge is evaluated by each incident owner.
    * Second-ring ghosts provide the first-ring gradient and limiter stencil. ---*/
   void partition(unsigned p, const Mesh& mesh, const double* solution, std::vector<unsigned>& ids) {
@@ -175,6 +172,12 @@ class PartitionedEuler final : public DeviceEuler {
     Options o = global;
     o.points = begin(p + 1) - begin(p);
     Mesh local;
+    const size_t reserve = size_t(global.edges) / global.devices * 11 / 10;
+    local.edges.reserve(reserve);
+    local.incident.reserve(2 * reserve);
+    local.row.reserve(o.points + 1);
+    local.boundary.reserve(o.points + 1);
+    ids.reserve(o.points + o.points / 8);
     std::vector<int> edgeMap(global.edges, -1);
     std::vector<unsigned> pointMap(global.points, std::numeric_limits<unsigned>::max());
     auto index = [&](unsigned i) {
@@ -184,7 +187,7 @@ class PartitionedEuler final : public DeviceEuler {
       }
       return pointMap[i];
     };
-    for (unsigned i = begin(p); i < begin(p + 1); ++i) index(i);
+    for (unsigned i = begin(p); i < begin(p + 1); ++i) index(order[i]);
     local.row.push_back(0);
     local.boundary.push_back(0);
     o.stencil = o.points;
@@ -230,7 +233,7 @@ class PartitionedEuler final : public DeviceEuler {
         if (o.sst) local.blend.push_back(mesh.blend[j]);
         for (unsigned k = 0; k < o.scalars; ++k) local.scalar.push_back(mesh.scalar[j * o.scalars + k]);
       }
-      if (!mesh.coord.empty())
+      if (o.viscous || o.muscl)
         local.coord.insert(local.coord.end(), &mesh.coord[j * D], &mesh.coord[j * D] + D);
       std::copy_n(solution + j * N, N, state.data() + i * N);
     }
@@ -301,13 +304,19 @@ class PartitionedEuler final : public DeviceEuler {
         }
       }
     }
+    const auto* mode = std::getenv("SU2_CUDA_PARTITION");
+    const bool useGraph = !mode || std::string(mode) == "GRAPH";
+    graph::Cost before, after;
+    order = graph::Bisection<D>(mesh, o.devices).run(useGraph, before, after);
+    std::vector<unsigned> position(o.points);
+    for (unsigned i = 0; i < o.points; ++i) position[order[i]] = i;
     std::vector<std::vector<unsigned>> ids(o.devices);
     for (unsigned p = 0; p < o.devices; ++p) partition(p, mesh, solution, ids[p]);
     for (unsigned dest = 0; dest < o.devices; ++dest) {
       auto& dst = *partitions[dest];
       std::vector<std::vector<unsigned>> send(o.devices), receive(o.devices);
       for (unsigned j = dst.o.points; j < ids[dest].size(); ++j) {
-        const size_t i = ids[dest][j];
+        const size_t i = position[ids[dest][j]];
         const unsigned src = ((i + 1) * o.devices - 1) / o.points;
         send[src].push_back(i - begin(src));
         receive[src].push_back(j);
@@ -322,16 +331,25 @@ class PartitionedEuler final : public DeviceEuler {
         const auto& recv = receive[src];
         x.adjacent = std::lower_bound(recv.begin(), recv.end(), links[dest].firstRing) - recv.begin();
         gpuErrChk(cudaSetDevice(src));
-        const size_t bytes = o.periodic && o.steps ? (N * N + N + 1) * sizeof(double) : sizeof(Halo<D>);
-        const size_t capacity = (bytes * x.count + sizeof(Halo<D>) - 1) / sizeof(Halo<D>);
+        const size_t width = o.periodic ? N + 1 + (o.steps ? N * N : 0) : N;
+        const size_t capacity = width * x.count;
         x.send = sender.upload(send[src]);
-        x.outgoing = sender.template allocate<Halo<D>>(capacity);
+        x.outgoing = sender.template allocate<double>(capacity);
         gpuErrChk(cudaSetDevice(dest));
         x.receive = dst.upload(receive[src]);
-        x.incoming = dst.template allocate<Halo<D>>(capacity);
+        x.incoming = dst.template allocate<double>(capacity);
         transfers.push_back(x);
       }
     }
+    size_t ghosts = 0, adjacent = 0;
+    for (const auto& x : transfers) {
+      ghosts += x.count;
+      adjacent += x.adjacent;
+    }
+    std::cout << "CUDA partition " << (after < before ? "GRAPH" : "LINEAR")
+              << ", cut edges " << before.cuts << " -> " << after.cuts
+              << ", first-ring ghosts " << before.ghosts << " -> " << adjacent
+              << ", total ghosts " << ghosts << ", directed links " << transfers.size() << std::endl;
     gpuErrChk(cudaSetDevice(0));
     auto& root = *partitions[0];
     reports = root.template allocate<Report>(o.devices);
@@ -403,9 +421,9 @@ class PartitionedEuler final : public DeviceEuler {
    * The receiver releases its buffer as soon as unpacking completes. ---*/
   template <int K>
   void exchange(unsigned column = 0) {
-    size_t bytes = sizeof(Halo<D>);
+    size_t bytes = (global.scalars + 1) * sizeof(double);
     if constexpr (K > 0) bytes = K * sizeof(double);
-    if constexpr (K == 0) bytes = sizeof(State<D>);
+    if constexpr (K == 0) bytes = N * sizeof(double);
     if constexpr (K == -2) bytes = (N + 1 + (global.steps ? N * N : 0)) * sizeof(double);
     if constexpr (K == -3) bytes = N * sizeof(double);
     each([&](unsigned p, Solver& local) {
@@ -416,7 +434,7 @@ class PartitionedEuler final : public DeviceEuler {
         if (x.source != p) continue;
         const unsigned count = K > 0 ? x.adjacent : x.count;
         if (!count) continue;
-        exchangeFields<K, true><<<blocks(count), threads, 0, link.comm>>>(count, x.send, local.v, x.outgoing);
+        exchangeFields<K, true><<<blocks(count), threads, 0, link.comm>>>(count, x.send, local.v, x.outgoing, local.o);
         gpuErrChk(cudaStreamWaitEvent(link.comm, links[x.dest].consumed, 0));
         gpuErrChk(cudaMemcpyPeerAsync(x.incoming, x.dest, x.outgoing, p, count * bytes, link.comm));
       }
@@ -430,7 +448,7 @@ class PartitionedEuler final : public DeviceEuler {
         const unsigned count = K > 0 ? x.adjacent : x.count;
         if (!count) continue;
         gpuErrChk(cudaStreamWaitEvent(local.stream, links[x.source].sent, 0));
-        exchangeFields<K, false><<<blocks(count), threads, 0, local.stream>>>(count, x.receive, local.v, x.incoming);
+        exchangeFields<K, false><<<blocks(count), threads, 0, local.stream>>>(count, x.receive, local.v, x.incoming, local.o);
       }
       gpuErrChk(cudaEventRecord(link.consumed, local.stream));
       /*--- Incoming data can arrive before this device finishes packing
@@ -554,6 +572,9 @@ class PartitionedEuler final : public DeviceEuler {
     if (global.sst) updateScalars<2>();
     combine();
     partitions[0]->readSummary(report, output, extra, buffet);
+    for (int k = 0; k < N; ++k) report.location[k] = order[report.location[k]];
+    if (extra)
+      for (unsigned k = 0; k < global.scalars; ++k) extra->location[k] = order[extra->location[k]];
     gpuErrChk(cudaSetDevice(originalDevice));
   }
 
@@ -566,13 +587,27 @@ class PartitionedEuler final : public DeviceEuler {
   }
 
   void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes, double* eddy) const override {
+    // Restore SU2 ordering only when output is requested. Reuse a single
+    // partition-sized host buffer, with no scatter on the iteration path.
+    const size_t stride = (size_t(global.points) + global.devices - 1) / global.devices;
+    const auto ns = global.scalars;
+    std::vector<double> state(stride * N), res(stride * N), time(stride);
+    std::vector<double> turb(stride * ns), turbRes(stride * ns), mu(eddy ? stride : 0);
     for (unsigned p = 0; p < global.devices; ++p) {
       gpuErrChk(cudaSetDevice(p));
+      partitions[p]->Download(state.data(), res.data(), time.data(), turb.data(), turbRes.data(), mu.data());
       const size_t first = begin(p);
-      partitions[p]->Download(solution + first * N, residual + first * N, dt + first,
-                              scalar ? scalar + first * global.scalars : nullptr,
-                              scalarRes ? scalarRes + first * global.scalars : nullptr,
-                              eddy ? eddy + first : nullptr);
+      for (size_t i = 0; i < partitions[p]->o.points; ++i) {
+        const size_t j = order[first + i];
+        std::copy_n(state.data() + i * N, N, solution + j * N);
+        std::copy_n(res.data() + i * N, N, residual + j * N);
+        dt[j] = time[i];
+        if (ns) {
+          std::copy_n(turb.data() + i * ns, ns, scalar + j * ns);
+          std::copy_n(turbRes.data() + i * ns, ns, scalarRes + j * ns);
+        }
+        if (eddy) eddy[j] = mu[i];
+      }
     }
     gpuErrChk(cudaSetDevice(originalDevice));
   }

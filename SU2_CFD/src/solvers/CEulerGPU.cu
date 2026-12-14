@@ -6,7 +6,11 @@
  */
 
 #include "../../include/solvers/CEulerGPU.hpp"
+#include "su2_graph_partition.hpp"
 #include <algorithm>
+#include <iostream>
+#include <cstdlib>
+#include <string>
 #include <limits>
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
