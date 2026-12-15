@@ -10195,11 +10195,12 @@ std::unique_ptr<CADTElemClass> CPhysicalGeometry::ComputeViscousWallADT(const CC
   vector<unsigned short> VTK_TypeElem;
   vector<unsigned short> markerIDs;
 
-  /* Loop over the boundary markers. */
-
+  // A single-zone Euler case has slip walls only. Include those for
+  // WALL_DISTANCE without adding slip walls to other zones' viscous ADTs.
+  const bool slipWalls = config->GetnZone() == 1 && config->GetKind_Solver() == MAIN_SOLVER::EULER &&
+                         config->GetKind_SlopeLimit_Flow() == LIMITER::WALL_DISTANCE;
   for (unsigned short iMarker = 0; iMarker < config->GetnMarker_All(); ++iMarker) {
-    /* Check for a viscous wall. */
-    if (config->GetViscous_Wall(iMarker)) {
+    if (slipWalls ? config->GetSolid_Wall(iMarker) : config->GetViscous_Wall(iMarker)) {
       /* Loop over the surface elements of this marker. */
       for (unsigned long iElem = 0; iElem < nElem_Bound[iMarker]; iElem++) {
         /* Set the flag of the mesh points on this surface to true. */

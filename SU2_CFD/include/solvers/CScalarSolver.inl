@@ -147,7 +147,9 @@ void CScalarSolver<VariableType>::CommonPreprocessing(CGeometry *geometry, const
     case WEIGHTED_LEAST_SQUARES: SetSolution_Gradient_LS(geometry, config, -1); break;
   }
 
-  if (limiter && muscl) SetSolution_Limiter(geometry, config);
+  // Van Albada is evaluated during scalar edge reconstruction in numerics/util.hpp.
+  if (limiter && muscl && config->GetKind_SlopeLimit() != LIMITER::VAN_ALBADA_EDGE)
+    SetSolution_Limiter(geometry, config);
 }
 
 template <class VariableType>

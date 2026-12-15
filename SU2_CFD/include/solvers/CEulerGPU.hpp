@@ -44,11 +44,19 @@ struct Mesh {
   std::vector<Face> faces;
   std::vector<unsigned> row, boundary;
   std::vector<int> incident;
-  std::vector<double> volume, coord, distance, scalar, eddy, blend;
+  std::vector<double> volume, coord, distance, sharp, scalar, eddy, blend;
 };
 
 enum class Gradient { GreenGauss, LeastSquares, Weighted };
 enum class FluxScheme { Roe, Ausm, AusmUp, Hllc, Sw, Msw, Jst, JstKe };
+
+struct Limiter {
+  enum class Kind { None, VanAlbada, Venkat, Wang, Barth, R3, R4, R5, Sharp, Wall };
+  Kind kind;
+  double epsilon;
+
+  bool pointwise() const { return kind != Kind::None && kind != Kind::VanAlbada; }
+};
 
 struct Options {
   Gradient gradient, reconstruction;
@@ -61,9 +69,11 @@ struct Options {
   unsigned nodes, stencil, devices, dualOrder;
   bool physicalStep;
   double physicalDt;
-  bool viscous, inc, sa, sst, sst2003, accurateTurb, muscl, vanAlbada, periodic;
-  bool turbReducer, musclTurb, venkat, venkatTurb;
-  double musclKappa, turbKappa, limiterEps;
+  bool viscous, inc, sa, sst, sst2003, accurateTurb, muscl, periodic;
+  bool turbReducer, musclTurb, limitCutoff;
+  Limiter flowLimiter, turbLimiter;
+  double musclKappa, turbKappa, venkatCoeff, distanceScale;
+  bool wang() const { return flowLimiter.kind == Limiter::Kind::Wang || turbLimiter.kind == Limiter::Kind::Wang; }
   double mu, gas, pr, prt, betaFactor, scalarCfl, diffusion, maxTurb;
   double scalarInf[8], buffetK, buffetLambda, areaRef;
   double gamma, kappa, entropy, cfl, dtMax, maxUpdate, tolerance, epsilon;
@@ -90,7 +100,7 @@ struct Loads {
 class DeviceEuler {
  public:
   virtual ~DeviceEuler() = default;
-  virtual void Step(Report& report, Loads* loads, ScalarReport* extra, double* buffet) = 0;
+  virtual void Step(Report& report, Loads* loads, ScalarReport* extra, double* buffet, bool pastLimit) = 0;
   virtual void EndTimeStep() = 0;
   virtual void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes, double* eddy) const = 0;
 };

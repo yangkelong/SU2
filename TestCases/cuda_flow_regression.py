@@ -27,7 +27,7 @@ def read_csv(path, index, count):
     return rows
 
 
-def run(solver, scheme, cuda, box=False, muscl=False, reject=False, limit=5, tolerance=1e-12):
+def run(solver, scheme, cuda, box=False, muscl=False, limit=5, tolerance=1e-12, limiter=None):
     mode = "YES" if cuda else "NO"
     options = {
         "SOLVER": "EULER",
@@ -35,7 +35,7 @@ def run(solver, scheme, cuda, box=False, muscl=False, reject=False, limit=5, tol
         "CONV_NUM_METHOD_FLOW": "ROE",
         "MUSCL_FLOW": "YES" if muscl else "NO",
         "NUM_METHOD_GRAD": "GREEN_GAUSS",
-        "SLOPE_LIMITER_FLOW": "VENKATAKRISHNAN_WANG" if reject else ("NONE" if box else "VAN_ALBADA_EDGE"),
+        "SLOPE_LIMITER_FLOW": limiter or ("NONE" if box else "VAN_ALBADA_EDGE"),
         "MGLEVEL": 0,
         "CFL_NUMBER": 0.4,
         "CFL_ADAPT": "NO",
@@ -80,11 +80,6 @@ def run(solver, scheme, cuda, box=False, muscl=False, reject=False, limit=5, tol
         (work / "run.cfg").write_text("\n".join(lines) + "\n")
         result = subprocess.run([str(solver), "-t", "1", "run.cfg"], cwd=work, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
-        if reject:
-            if result.returncode == 0 or "CUDA_FLOW MUSCL requires" not in result.stdout:
-                raise RuntimeError(f"Expected CUDA_FLOW to reject unsupported limiter\n{result.stdout}")
-            print("PASS  CUDA_FLOW rejects unsupported MUSCL limiter")
-            return
         if result.returncode or ("CUDA resident Euler" in result.stdout) != cuda:
             raise RuntimeError(f"{scheme} CUDA_FLOW={mode} failed or used the wrong backend\n{result.stdout}")
 
@@ -224,7 +219,11 @@ def main():
         compare(cpu, gpu, HISTORY + (("rms[RhoW]", "LinSolRes") if box else ()))
         compare(ref, actual, list(ref[0]))
         print(f"PASS  {scheme} MUSCL {3 if box else 2}D")
-    run(solver, "EULER_EXPLICIT", cuda=True, muscl=True, reject=True)
+    cpu, ref = run(solver, "EULER_EXPLICIT", cuda=False, muscl=True, limiter="VENKATAKRISHNAN_WANG")
+    gpu, actual = run(solver, "EULER_EXPLICIT", cuda=True, muscl=True, limiter="VENKATAKRISHNAN_WANG")
+    compare(cpu, gpu, HISTORY)
+    compare(ref, actual, CONSERVATIVE)
+    print("PASS  MUSCL with global Wang limiter")
     check_transport(solver)
 
 

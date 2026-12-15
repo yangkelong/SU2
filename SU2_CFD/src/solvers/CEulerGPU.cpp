@@ -29,6 +29,27 @@ su2gpu::Gradient gradientMethod(unsigned short method) {
 }
 
 using su2gpu::FluxScheme;
+using su2gpu::Limiter;
+
+Limiter makeLimiter(LIMITER type, double length) {
+  using Kind = Limiter::Kind;
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double eps3 = std::max(length * length * length, eps);
+  switch (type) {
+    case LIMITER::NONE: return {Kind::None, 0.0};
+    case LIMITER::VAN_ALBADA_EDGE: return {Kind::VanAlbada, 0.0};
+    case LIMITER::VENKATAKRISHNAN: return {Kind::Venkat, eps3};
+    case LIMITER::VENKATAKRISHNAN_WANG: return {Kind::Wang, eps};
+    case LIMITER::BARTH_JESPERSEN: return {Kind::Barth, eps};
+    case LIMITER::NISHIKAWA_R3: return {Kind::R3, std::max(std::pow(length, 4), eps)};
+    case LIMITER::NISHIKAWA_R4: return {Kind::R4, std::max(std::pow(length, 5), eps)};
+    case LIMITER::NISHIKAWA_R5: return {Kind::R5, std::max(std::pow(length, 6), eps)};
+    case LIMITER::SHARP_EDGES: return {Kind::Sharp, eps3};
+    case LIMITER::WALL_DISTANCE: return {Kind::Wall, eps3};
+  }
+  SU2_MPI::Error("Unknown CUDA_FLOW MUSCL limiter.", CURRENT_FUNCTION);
+  return {};
+}
 
 FluxScheme fluxScheme(const CConfig* c) {
   if (c->GetKind_ConvNumScheme_Flow() == SPACE_CENTERED) {
@@ -86,13 +107,8 @@ void CheckOptions(const CConfig* c) {
       c->GetMUSCLRamp() || c->GetKind_RoeLowDiss() != NO_ROELOWDISS ||
       c->Low_Mach_Preconditioning() || c->Low_Mach_Correction())
     SU2_MPI::Error("CUDA_FLOW requires FDS for INC_EULER and no MUSCL ramp, low-dissipation Roe or low-Mach options.", CURRENT_FUNCTION);
-  const auto limiter = c->GetKind_SlopeLimit_Flow();
-  if (c->GetMUSCL_Flow() && (inc || centered ||
-                             (limiter != LIMITER::NONE && limiter != LIMITER::VAN_ALBADA_EDGE &&
-                              limiter != LIMITER::VENKATAKRISHNAN) ||
-                             (limiter == LIMITER::VENKATAKRISHNAN && c->GetLimiterIter() < c->GetnInner_Iter() - 1)))
-    SU2_MPI::Error("CUDA_FLOW MUSCL requires compressible upwind flow and NONE, VENKATAKRISHNAN "
-                   "or VAN_ALBADA_EDGE without limiter freezing.", CURRENT_FUNCTION);
+  if (c->GetMUSCL_Flow() && (inc || centered))
+    SU2_MPI::Error("CUDA_FLOW MUSCL requires compressible upwind flow.", CURRENT_FUNCTION);
   if (inc) {
     if (c->GetKind_DensityModel() != INC_DENSITYMODEL::CONSTANT || c->GetEnergy_Equation() ||
         c->GetKind_Incomp_System() != INCOMP_SYSTEM::DENSITY_BASED)
@@ -162,10 +178,11 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   o.accurateTurb = config->GetUse_Accurate_Turb_Jacobians();
   o.muscl = config->GetMUSCL_Flow();
   o.musclKappa = config->GetMUSCL_Kappa_Flow();
-  o.venkat = o.muscl && config->GetKind_SlopeLimit_Flow() == LIMITER::VENKATAKRISHNAN;
-  const double length = fabs(config->GetRefElemLength() * config->GetVenkat_LimiterCoeff());
-  o.limiterEps = std::max(length * length * length, std::numeric_limits<double>::epsilon());
-  o.vanAlbada = config->GetKind_SlopeLimit_Flow() == LIMITER::VAN_ALBADA_EDGE;
+  o.venkatCoeff = config->GetVenkat_LimiterCoeff();
+  const double length = fabs(config->GetRefElemLength() * o.venkatCoeff);
+  o.distanceScale = config->GetAdjSharp_LimiterCoeff() * length;
+  o.flowLimiter = makeLimiter(o.muscl ? config->GetKind_SlopeLimit_Flow() : LIMITER::NONE, length);
+  o.limitCutoff = config->GetnInner_Iter() > 0 && config->GetLimiterIter() < config->GetnInner_Iter() - 1;
   o.viscous = viscous = turb || config->GetKind_Solver() == MAIN_SOLVER::NAVIER_STOKES;
   o.nodes = o.stencil = o.points = geometry->GetnPoint();
   o.edges = geometry->GetnEdge();
@@ -248,11 +265,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       o.musclTurb = config->GetMUSCL();
       o.turbKappa = config->GetMUSCL_Kappa();
       config->SetGlobalParam(config->GetKind_Solver(), RUNTIME_FLOW_SYS);
-      const auto limit = config->GetKind_SlopeLimit_Turb();
-      o.venkatTurb = o.musclTurb && limit == LIMITER::VENKATAKRISHNAN;
-      if (o.musclTurb && ((limit != LIMITER::NONE && !o.venkatTurb) ||
-                          (o.venkatTurb && config->GetLimiterIter() < config->GetnInner_Iter() - 1)))
-        SU2_MPI::Error("CUDA_FLOW MUSCL_TURB requires NONE or VENKATAKRISHNAN throughout.", CURRENT_FUNCTION);
+      o.turbLimiter = makeLimiter(o.musclTurb ? config->GetKind_SlopeLimit_Turb() : LIMITER::NONE, length);
       o.scalarCfl = config->GetCFLRedCoeff_Turb();
       if (!(o.scalarCfl > 0)) SU2_MPI::Error("CUDA_FLOW requires positive CFL_REDUCTION_TURB.", CURRENT_FUNCTION);
       o.maxTurb = o.sa ? config->GetMaxUpdateFractionSA() : config->GetMaxUpdateFractionSST();
@@ -262,7 +275,6 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
         if (!(o.scalarInf[0] > 0 && o.scalarInf[1] > 0 && std::isfinite(o.scalarInf[1])))
           SU2_MPI::Error("CUDA_FLOW SST requires positive freestream k and omega.", CURRENT_FUNCTION);
       }
-      mesh.distance.resize(o.points);
       mesh.eddy.resize(o.points);
       if (o.sst) mesh.blend.resize(o.points);
       eddy.resize(o.points);
@@ -286,14 +298,18 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     std::copy_n(geometry->edges->GetNormal(e), dim, edge.normal);
   }
   mesh.volume.resize(o.points);
+  auto uses = [&](Limiter::Kind kind) { return o.flowLimiter.kind == kind || o.turbLimiter.kind == kind; };
+  if (turb || uses(Limiter::Kind::Wall)) mesh.distance.resize(o.points);
+  if (uses(Limiter::Kind::Sharp)) mesh.sharp.resize(o.points);
   if (o.scheme == FluxScheme::Msw || o.scheme == FluxScheme::Jst || o.scheme == FluxScheme::JstKe)
     mesh.physical.resize(o.points);
   mesh.row.resize(o.points + 1);
   mesh.incident.reserve(2ul * o.edges);
   for (unsigned i = 0; i < o.points; ++i) {
     if (!mesh.coord.empty()) std::copy_n(geometry->nodes->GetCoord(i), dim, mesh.coord.data() + size_t(i) * dim);
+    if (!mesh.distance.empty()) mesh.distance[i] = geometry->nodes->GetWall_Distance(i);
+    if (!mesh.sharp.empty()) mesh.sharp[i] = geometry->nodes->GetSharpEdge_Distance(i);
     if (turb) {
-      mesh.distance[i] = geometry->nodes->GetWall_Distance(i);
       if (o.sst) mesh.blend[i] = aux->GetNodes()->GetF1blending(i);
       mesh.eddy[i] = aux->GetNodes()->GetmuT(i);
     }
@@ -528,7 +544,8 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
 void CEulerGPU::Step() {
   su2gpu::Report r{};
   su2gpu::ScalarReport extra{};
-  device->Step(r, loads.data(), aux ? &extra : nullptr, viscous ? buffet.data() : nullptr);
+  device->Step(r, loads.data(), aux ? &extra : nullptr, viscous ? buffet.data() : nullptr,
+               config->GetInnerIter() > config->GetLimiterIter());
   if (r.failed)
     SU2_MPI::Error("CUDA_FLOW encountered an invalid state, residual or linear solve. Check the mesh and reduce CFL.",
                    CURRENT_FUNCTION);

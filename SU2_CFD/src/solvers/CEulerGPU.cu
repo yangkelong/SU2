@@ -45,8 +45,8 @@ struct View {
   const double* volume;
   State<D> *state, *far;
   double *beta, *coord, *grad, *viscRadius, *traction, *buffet, *rawResidual;
-  double *distance, *scalar, *scalarRes, *eddy, *blend, *limiter;
-  unsigned char* firstOrder;
+  double *distance, *sharp, *ranges, *scalar, *scalarRes, *eddy, *blend, *limiter;
+  unsigned char *firstOrder, *pastLimit;
   ScalarReport* stats;
   unsigned char* afterFirst;
   double* localZ;
@@ -108,7 +108,10 @@ __device__ void primitive(const double* u, Options o, State<D>& s, Report* repor
     s.vel[d] = u[d + 1] / s.rho;
     speed2 += s.vel[d] * s.vel[d];
   }
-  s.p = (gamma - 1.0) * (u[D + 1] - s.rho * (0.5 * speed2 + tke));
+  // Follow CIdealGas::SetTDState_rhoe. Roundoff in nearly uniform pressure
+  // and enthalpy can be amplified by limiters using machine epsilon.
+  const double energy = u[D + 1] / s.rho - (0.5 * speed2 + tke);
+  s.p = ((gamma - 1.0) * s.rho) * energy;
   s.h = (u[D + 1] + s.p) / s.rho;
   s.a = sqrt(gamma * s.p / s.rho);
   if (!(s.rho > 0 && s.p > 0 && isfinite(s.a) && isfinite(s.h))) atomicExch(&report->failed, 1);
@@ -524,7 +527,7 @@ class ResidentEuler final : public DeviceEuler {
   static constexpr int N = D + 2;
   Options o;
   View<D> v{};
-  double *mainFactors = nullptr, *reconFactors = nullptr;
+  double *mainFactors = nullptr, *reconFactors = nullptr, *rangeScratch = nullptr;
   std::vector<void*> allocations;
   double *basis = nullptr, *directions = nullptr;
   Partial* partial;
@@ -581,6 +584,20 @@ class ResidentEuler final : public DeviceEuler {
     if (v.recon != v.grad) compute(o.reconstruction, reconFactors, v.recon);
   }
 
+  unsigned fieldCount() const { return D + 1 + o.scalars + o.reconVars; }
+  unsigned rangeBlocks() const { return std::min(512u, blocks(o.points)); }
+
+  void localRanges() {
+    const auto n = rangeBlocks();
+    limiterRanges<false><<<dim3(n, fieldCount()), threads, 0, stream>>>(o, v, o.points, rangeScratch);
+    limiterRanges<true><<<dim3(1, fieldCount()), threads, 0, stream>>>(o, v, n, rangeScratch);
+  }
+
+  void launchStep(bool pastLimit) {
+    if (v.pastLimit) gpuErrChk(cudaMemsetAsync(v.pastLimit, pastLimit, 1, stream));
+    gpuErrChk(cudaGraphLaunch(stepGraph, stream));
+  }
+
   template <bool Turb>
   void limit() {
     const auto grid = blocks(o.stencil);
@@ -590,7 +607,7 @@ class ResidentEuler final : public DeviceEuler {
 
   template <int K>
   void turbulence(unsigned grid) {
-    if (o.venkatTurb) limit<true>();
+    if (o.turbLimiter.pointwise()) limit<true>();
     assembleTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
     if (o.devices > 1) return;
     if (o.periodic) {
@@ -631,7 +648,9 @@ class ResidentEuler final : public DeviceEuler {
   void iterate() {
     const unsigned grid = blocks(o.points);
     if (o.inc) betaMaximum<<<1, threads, 0, stream>>>(o, v);
-    if (o.venkat) limit<false>();
+    // Flow and scalar fields are both still at the start of this sweep.
+    if (o.wang() && o.devices == 1) localRanges();
+    if (o.flowLimiter.pointwise()) limit<false>();
     switch (o.scheme) {
       case FluxScheme::Roe: launchFlux<Implicit, FluxScheme::Roe>(); break;
       case FluxScheme::Ausm: launchFlux<Implicit, FluxScheme::Ausm>(); break;
@@ -735,6 +754,8 @@ class ResidentEuler final : public DeviceEuler {
       v.beta = allocate<double>(1);
       v.rawResidual = allocate<double>(size);
     }
+    v.distance = upload(mesh.distance);
+    v.sharp = upload(mesh.sharp);
     if (o.muscl) v.firstOrder = allocate<unsigned char>(o.edges);
     if (o.viscous || o.muscl) {
       v.coord = upload(mesh.coord);
@@ -742,7 +763,12 @@ class ResidentEuler final : public DeviceEuler {
       v.grad = allocate<double>(rows * D);
       v.recon = o.gradient == o.reconstruction ? v.grad : allocate<double>(rows * D);
       v.periodicNode = upload(mesh.periodicNode);
-      if (o.venkat || o.venkatTurb) v.limiter = allocate<double>(rows);
+      if (o.flowLimiter.pointwise() || o.turbLimiter.pointwise()) v.limiter = allocate<double>(rows);
+      if (o.limitCutoff) v.pastLimit = allocate<unsigned char>(1);
+      if (o.wang()) {
+        v.ranges = allocate<double>(2 * fieldCount());
+        rangeScratch = allocate<double>(2 * fieldCount() * rangeBlocks());
+      }
     }
     if (o.viscous) {
       v.viscRadius = allocate<double>(o.edges);
@@ -752,7 +778,6 @@ class ResidentEuler final : public DeviceEuler {
       v.far = allocate<State<D>>(o.faces);
       v.scalar = upload(mesh.scalar);
       v.scalarRes = allocate<double>(mesh.scalar.size());
-      v.distance = upload(mesh.distance);
       v.eddy = upload(mesh.eddy);
       v.blend = upload(mesh.blend);
       v.stats = allocate<ScalarReport>(1);
@@ -812,9 +837,9 @@ class ResidentEuler final : public DeviceEuler {
     }
   }
 
-  void Step(Report& report, Loads* output, ScalarReport* extra, double* buffet) override {
+  void Step(Report& report, Loads* output, ScalarReport* extra, double* buffet, bool pastLimit) override {
     /*--- A failure is terminal. Keep its flag across kernels, including initialization. ---*/
-    gpuErrChk(cudaGraphLaunch(stepGraph, stream));
+    launchStep(pastLimit);
     readSummary(report, output, extra, buffet);
   }
 

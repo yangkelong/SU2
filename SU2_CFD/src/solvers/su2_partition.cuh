@@ -137,13 +137,19 @@ __global__ void combinePartitions(Options o, const Report* reports, const Loads*
 
 /*--- Sum in the same order on all devices, even for non-associative
  * floating-point addition. This keeps all termination decisions identical. ---*/
-__global__ void sumScalars(unsigned count, unsigned devices, unsigned self, const double* inbox, double* field) {
+template <bool Ranges>
+__global__ void reducePeerScalars(unsigned count, unsigned devices, unsigned self, const double* inbox, double* field) {
   const unsigned k = threadIdx.x;
   if (k >= count) return;
-  double sum = 0;
-  for (unsigned q = 0; q < devices; ++q)
-    sum += q == self ? field[k] : inbox[q * KrylovData::maxSteps + k];
-  field[k] = sum;
+  double value = Ranges ? field[k] : 0.0;
+  for (unsigned q = 0; q < devices; ++q) {
+    const double x = q == self ? field[k] : inbox[q * KrylovData::maxSteps + k];
+    if constexpr (Ranges)
+      value = k % 2 ? fmax(value, x) : fmin(value, x);
+    else
+      value += x;
+  }
+  field[k] = value;
 }
 
 template <int D>
@@ -252,8 +258,9 @@ class PartitionedEuler final : public DeviceEuler {
       local.volume.push_back(mesh.volume[j]);
       if (!mesh.physical.empty()) local.physical.push_back(mesh.physical[j]);
       if (o.periodic) local.periodicNode.push_back(mesh.periodicNode[j]);
+      if (!mesh.distance.empty()) local.distance.push_back(mesh.distance[j]);
+      if (!mesh.sharp.empty()) local.sharp.push_back(mesh.sharp[j]);
       if (o.scalars) {
-        local.distance.push_back(mesh.distance[j]);
         local.eddy.push_back(mesh.eddy[j]);
         if (o.sst) local.blend.push_back(mesh.blend[j]);
         for (unsigned k = 0; k < o.scalars; ++k) local.scalar.push_back(mesh.scalar[j * o.scalars + k]);
@@ -281,8 +288,8 @@ class PartitionedEuler final : public DeviceEuler {
       link.inner = interior.size();
       interior.insert(interior.end(), boundary.begin(), boundary.end());
       link.rows = part.upload(interior);
-      link.inbox = part.template allocate<double>(2 * o.devices * pitch);
     }
+    if (o.steps || o.wang()) link.inbox = part.template allocate<double>(2 * o.devices * pitch);
   }
 
   void combine() {
@@ -424,11 +431,11 @@ class PartitionedEuler final : public DeviceEuler {
   /*--- All streams contributing to a reduction are recorded before any
    * waits are submitted. Alternating mailboxes prevent a fast sender from
    * overwriting a slot until every peer has consumed its previous values. ---*/
-  template <class Field>
-  void sum(unsigned count, Field field) {
+  template <bool Ranges, class Field>
+  void reducePeers(unsigned count, Field field) {
     const unsigned slot = phase++ % 2;
     each([&](unsigned p, Solver& local) {
-      auto* data = field(local.v.krylov);
+      auto* data = field(local);
       for (unsigned q = 0; q < global.devices; ++q) {
         if (q == p) continue;
         double* inbox = links[q].inbox + (slot * global.devices + p) * pitch;
@@ -441,8 +448,13 @@ class PartitionedEuler final : public DeviceEuler {
         if (q != p) gpuErrChk(cudaStreamWaitEvent(local.stream, links[q].reduced, 0));
       }
       const double* inbox = links[p].inbox + slot * global.devices * pitch;
-      sumScalars<<<1, 32, 0, local.stream>>>(count, global.devices, p, inbox, field(local.v.krylov));
+      reducePeerScalars<Ranges><<<1, pitch, 0, local.stream>>>(count, global.devices, p, inbox, field(local));
     });
+  }
+
+  template <class Field>
+  void sum(unsigned count, Field field) {
+    reducePeers<false>(count, [&](Solver& part) { return field(part.v.krylov); });
   }
 
   template <int K>
@@ -598,8 +610,14 @@ class PartitionedEuler final : public DeviceEuler {
   }
 
  public:
-  void Step(Report& report, Loads* output, ScalarReport* extra, double* buffet) override {
-    each([](unsigned, Solver& part) { gpuErrChk(cudaGraphLaunch(part.stepGraph, part.stream)); });
+  void Step(Report& report, Loads* output, ScalarReport* extra, double* buffet, bool pastLimit) override {
+    if (global.wang() && !pastLimit) {
+      // Flow primitives plus at most two turbulence variables. No halo duplicates.
+      static_assert(2 * (D + 6) <= pitch);
+      each([](unsigned, Solver& part) { part.localRanges(); });
+      reducePeers<true>(2 * partitions[0]->fieldCount(), [](Solver& part) { return part.v.ranges; });
+    }
+    each([&](unsigned, Solver& part) { part.launchStep(pastLimit); });
     if (global.periodic) {
       exchange<-2>();
       each([](unsigned, Solver& part) {

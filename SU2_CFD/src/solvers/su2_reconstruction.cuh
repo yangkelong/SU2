@@ -6,9 +6,78 @@
  */
 #pragma once
 
-__device__ inline double venkat(double proj, double delta, double eps) {
+// Wang uses the global range of each individual primitive or turbulence variable.
+// First reduce owned points into block ranges, then reduce the block ranges.
+template <bool Final, int D>
+__global__ void limiterRanges(Options o, View<D> v, unsigned count, double* partial) {
+  // Multi-device reductions are dispatched outside the graph, before launchStep.
+  if (o.devices == 1 && v.pastLimit && *v.pastLimit) return;
+  const unsigned t = threadIdx.x, row = blockIdx.y;
+  double lo = INFINITY, hi = -INFINITY;
+  for (size_t i = blockIdx.x * blockDim.x + t; i < count; i += gridDim.x * blockDim.x) {
+    if constexpr (Final) {
+      const size_t k = 2 * (row * count + i);
+      lo = fmin(lo, partial[k]);
+      hi = fmax(hi, partial[k + 1]);
+    } else {
+      const double value = property(o, v, i, row);
+      lo = fmin(lo, value);
+      hi = fmax(hi, value);
+    }
+  }
+  __shared__ double minima[threads], maxima[threads];
+  minima[t] = lo;
+  maxima[t] = hi;
+  for (unsigned stride = threads / 2; stride; stride >>= 1) {
+    __syncthreads();
+    if (t < stride) {
+      minima[t] = fmin(minima[t], minima[t + stride]);
+      maxima[t] = fmax(maxima[t], maxima[t + stride]);
+    }
+  }
+  if (t == 0) {
+    double* pair = (Final ? v.ranges : partial) + 2 * (row * gridDim.x + blockIdx.x);
+    pair[0] = minima[0];
+    pair[1] = maxima[0];
+  }
+}
+
+// Mirror CLimiterDetails, including the signed cubic term of Nishikawa R4.
+__device__ inline double limiterValue(Limiter::Kind kind, double proj, double delta, double eps) {
+  using Kind = Limiter::Kind;
+  if (kind == Kind::R3 || kind == Kind::R4 || kind == Kind::R5) {
+    const double p = fabs(delta), m = fabs(proj);
+    if (p > 2.0 * m) return 1.0;
+    double power = p * p, weight = 4.0 * m * m;
+    if (kind == Kind::R4) {
+      power *= delta;
+      weight = 2.0 * m * (p * p - 2.0 * m * (p - 2.0 * m));
+    } else if (kind == Kind::R5) {
+      power *= power;
+      weight *= 2.0 * (p * p - 2.0 * m * (p - m));
+    }
+    const double y = p * fabs(power) + eps;
+    return (y + p * weight) / (y + m * (power + weight));
+  }
   const double y = delta * (delta + proj) + eps;
-  return (y + delta * proj) / (y + 2 * proj * proj);
+  return (y + delta * proj) / (y + 2.0 * proj * proj);
+}
+
+template <int D>
+__device__ inline double limiterFactor(Limiter::Kind kind, const Options& o, const View<D>& v, size_t i) {
+  if (kind != Limiter::Kind::Sharp && kind != Limiter::Kind::Wall) return 1.0;
+  const double distance = kind == Limiter::Kind::Wall ? v.distance[i] : v.sharp[i];
+  if (distance <= 0.0 || o.distanceScale <= 0.0) return 0.0;
+  const double x = distance / o.distanceScale - 1.0;
+  if (x >= 1.0) return 1.0;
+  constexpr double pi = 3.14159265358979323846;
+  return 0.5 * (1.0 + x + sin(pi * x) / pi);
+}
+
+// Use the same ordering as LimiterHelpers::umusclProjection on the CPU.
+__device__ inline double musclProjection(double gradient, double jump, double kappa) {
+  const double center = 0.5 * jump;
+  return (1.0 - kappa) * (gradient - center) + (1.0 + kappa) * center;
 }
 
 // Include values on the partner half of the periodic stencil. For rotations
@@ -46,7 +115,7 @@ __device__ void donorExtrema(const Options& o, const View<D>& v, const Face& fac
       }
       projection += slope * (v.coord[j * D + d] - v.coord[i * D + d]);
     }
-    const double inc = 0.5 * ((1 - o.musclKappa) * projection + o.musclKappa * (x - donor));
+    const double inc = 0.5 * musclProjection(projection, x - donor, o.musclKappa);
     pmin = fmin(pmin, inc);
     pmax = fmax(pmax, inc);
   }
@@ -55,7 +124,7 @@ __device__ void donorExtrema(const Options& o, const View<D>& v, const Face& fac
 template <int D, bool Turb>
 __global__ void matchLimiters(Options o, View<D> v) {
   const size_t a = blockIdx.x * blockDim.x + threadIdx.x;
-  if (a >= o.faces) return;
+  if (a >= o.faces || (v.pastLimit && *v.pastLimit)) return;
   const auto& f = v.faces[a];
   if (f.kind != Boundary::Periodic || f.node >= f.neighbor) return;
   const int width = D + 1 + o.scalars + o.reconVars;
@@ -72,7 +141,9 @@ __global__ void matchLimiters(Options o, View<D> v) {
 template <int D, bool Turb>
 __global__ void limitSlopes(Options o, View<D> v) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= o.stencil) return;
+  if (i >= o.stencil || (v.pastLimit && *v.pastLimit)) return;
+  const auto limiter = Turb ? o.turbLimiter : o.flowLimiter;
+  const double factor = limiterFactor(limiter.kind, o, v, i);
   const int width = D + 1 + o.scalars + o.reconVars;
   const double kappa = Turb ? o.turbKappa : o.musclKappa;
   for (int row = 0; row < width; ++row) {
@@ -88,7 +159,7 @@ __global__ void limitSlopes(Options o, View<D> v) {
       double grad = 0;
       for (int d = 0; d < D; ++d) grad += g[d] * (v.coord[j * D + d] - v.coord[i * D + d]);
       const double delta = property(o, v, j, row) - center;
-      const double proj = 0.5 * ((1 - kappa) * grad + kappa * delta);
+      const double proj = 0.5 * musclProjection(grad, delta, kappa);
       lo = fmin(lo, delta);
       hi = fmax(hi, delta);
       pmin = fmin(pmin, proj);
@@ -99,7 +170,13 @@ __global__ void limitSlopes(Options o, View<D> v) {
         if (v.faces[a].kind == Boundary::Periodic)
           donorExtrema<D, Turb>(o, v, v.faces[a], row, center, lo, hi, pmin, pmax);
     }
-    v.limiter[i * width + row] = fmin(venkat(pmin, lo, o.limiterEps), venkat(pmax, hi, o.limiterEps));
+    double eps = limiter.epsilon;
+    if (limiter.kind == Limiter::Kind::Wang) {
+      const double scaled = o.venkatCoeff * (v.ranges[2 * row + 1] - v.ranges[2 * row]);
+      eps = fmax(eps, scaled * scaled);
+    }
+    v.limiter[i * width + row] = factor * fmin(limiterValue(limiter.kind, pmin, lo, eps),
+                                              limiterValue(limiter.kind, pmax, hi, eps));
   }
 }
 
@@ -112,15 +189,24 @@ __device__ double faceValue(Options o, View<D> v, size_t i, size_t j, int row, d
   double proj = 0;
   for (int d = 0; d < D; ++d) proj += g[d] * (v.coord[j * D + d] - v.coord[i * D + d]);
   const double val = property(o, v, i, row), jump = property(o, v, j, row) - val;
-  proj = (1 - kappa) * proj + kappa * jump;
-  if (limit && o.reconVars == 3) {
-    proj *= jump * (proj + jump) / (proj * proj + jump * jump + o.epsilon);
-  } else if (limit) {
-    const double scale = jump * jump + 1e-6;
-    proj *= (scale + proj * jump) / (proj * proj + scale);
-  }
+  proj = musclProjection(proj, jump, kappa);
   const bool scalar = row > D && row <= D + o.scalars;
-  if (scalar ? o.venkatTurb : o.venkat) proj *= v.limiter[i * width + row];
+  auto kind = scalar ? o.turbLimiter.kind : o.flowLimiter.kind;
+  // After LIMITER_ITER flow uses its frozen point factors. The CPU scalar
+  // edge solver switches the transported variable to unlimited reconstruction.
+  if (scalar && v.pastLimit && *v.pastLimit) kind = Limiter::Kind::None;
+  if (kind == Limiter::Kind::VanAlbada) {
+    if (scalar || limit) {
+      if (!scalar && o.reconVars == 3) {
+        proj *= jump * (proj + jump) / (proj * proj + jump * jump + o.epsilon);
+      } else {
+        const double scale = jump * jump + 1e-6;
+        proj *= (scale + proj * jump) / (proj * proj + scale);
+      }
+    }
+  } else if (kind != Limiter::Kind::None) {
+    proj *= v.limiter[i * width + row];
+  }
   return val + 0.5 * proj;
 }
 
@@ -130,17 +216,17 @@ __device__ State<D> extrapolate(Options o, View<D> v, size_t i, size_t j) {
   State<D> s = base;
   if (o.reconVars == 3) {
     const int pressure = D + 1 + o.scalars;
-    for (int d = 0; d < D; ++d) s.vel[d] = faceValue(o, v, i, j, d, o.musclKappa, o.vanAlbada);
-    s.p = faceValue(o, v, i, j, pressure, o.musclKappa, o.vanAlbada);
-    s.rho = faceValue(o, v, i, j, pressure + 1, o.musclKappa, o.vanAlbada);
-    s.h = faceValue(o, v, i, j, pressure + 2, o.musclKappa, o.vanAlbada);
+    for (int d = 0; d < D; ++d) s.vel[d] = faceValue(o, v, i, j, d, o.musclKappa, true);
+    s.p = faceValue(o, v, i, j, pressure, o.musclKappa, true);
+    s.rho = faceValue(o, v, i, j, pressure + 1, o.musclKappa, true);
+    s.h = faceValue(o, v, i, j, pressure + 2, o.musclKappa, true);
     return s;
   }
   const int width = D + 2 + o.scalars;
   for (int k = 0; k < D + 2; ++k) {
     const int row = k == D + 1 ? width - 1 : k;
     const double val = property(o, v, i, row);
-    const double next = faceValue(o, v, i, j, row, o.musclKappa, o.vanAlbada);
+    const double next = faceValue(o, v, i, j, row, o.musclKappa, true);
     if (k < D) {
       s.vel[k] = next;
       s.h += 0.5 * (next * next - val * val);
