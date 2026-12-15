@@ -449,11 +449,22 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
 
     /*--- Measure each solve directly. The previous output and the current monitor
      * must not affect this interval. The GPU step synchronizes its stream. ---*/
+#if defined(SU2_CUDA_FLOW) && defined(HAVE_MPI)
+    // Exclude skew from monitoring and output before measuring the slowest rank.
+    if (gpu && timeFlow && SU2_MPI::GetSize() > 1) MPI_Barrier(SU2_MPI::GetComm());
+#endif
     const auto stepStart = timeFlow ? SU2_MPI::Wtime() : 0.0;
 #ifdef SU2_CUDA_FLOW
     if (gpu) {
       gpu->Step();
-      if (timeFlow) output->SetFlowIterationTime(SU2_MPI::Wtime() - stepStart);
+      if (timeFlow) {
+        double elapsed = SU2_MPI::Wtime() - stepStart;
+#ifdef HAVE_MPI
+        if (SU2_MPI::GetSize() > 1)
+          MPI_Allreduce(MPI_IN_PLACE, &elapsed, 1, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
+#endif
+        output->SetFlowIterationTime(elapsed);
+      }
     } else
 #endif
     {

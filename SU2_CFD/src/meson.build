@@ -207,16 +207,30 @@ if get_option('enable-normal')
     dependencies_default += cantera_dep
   endif
   cuda_flow_src = []
+  cuda_flow_args = []
+  cuda_flow_deps = []
+  nccl_root = get_option('cuda-nccl-root')
+  if nccl_root != ''
+    if not mpi or not get_option('enable-cuda') or get_option('enable-singleprec') or get_option('enable-mixedprec')
+      error('cuda-nccl-root requires MPI and double-precision CUDA flow')
+    endif
+    cuda_flow_args += ['-I' + nccl_root / 'include', '-DSU2_CUDA_NCCL']
+    cuda_flow_deps += [meson.get_compiler('cpp').find_library('nccl', dirs : [nccl_root / 'lib', nccl_root / 'lib64'])]
+  endif
   if get_option('enable-cuda') and not get_option('enable-singleprec') and not get_option('enable-mixedprec')
+    if mpi
+      cuda_flow_args += ['-DSU2_CUDA_MPI', '-DMPICH_SKIP_MPICXX', '-DOMPI_SKIP_MPICXX']
+    endif
     cuda_flow_src = files('solvers/CEulerGPU.cpp', 'solvers/CEulerGPU.cu')
   endif
   su2_cfd_lib = static_library('SU2core',
                                su2_cfd_src, cuda_flow_src,
+                               cuda_args: cuda_flow_args,
                                install : false,
 		               dependencies : dependencies_default,
 		               cpp_args:  [default_warning_flags, su2_cpp_args])
   su2_cfd_dep = declare_dependency(link_with: su2_cfd_lib,
-                                   dependencies: get_option('enable-cantera') ? [cantera_dep] : [],
+                                   dependencies: cuda_flow_deps + (get_option('enable-cantera') ? [cantera_dep] : []),
                                    include_directories: su2_cfd_include)
   su2_cfd = executable('SU2_CFD',
                        'SU2_CFD.cpp',

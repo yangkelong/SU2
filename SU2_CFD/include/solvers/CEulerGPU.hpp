@@ -38,7 +38,13 @@ struct Face {
 
 /*--- Signed edge indices are one-based, positive at the left node. Boundary
  * faces are grouped by node, preserving SU2's marker order at corners. ---*/
+struct PeerRows {
+  std::vector<unsigned> send, recv, sendEnd, recvEnd;
+};
+
 struct Mesh {
+  std::vector<PeerRows> peers;
+  std::vector<unsigned> offsets;
   std::vector<unsigned char> periodicNode, physical;
   std::vector<Edge> edges;
   std::vector<Face> faces;
@@ -72,6 +78,7 @@ struct Options {
   unsigned reconVars;  // extra pressure, and for non-SIMD schemes density and enthalpy
   double mach, mswAlpha, jst2, jst4, jstFix, jstStretch;
   unsigned points, edges, faces, monitors, steps, scalars, periodicPairs;
+  int mpiComm, mpiRank;
   unsigned window;
   bool ilu, adaptive;
   unsigned historyLength;
@@ -136,6 +143,7 @@ class CEulerGPU {
   std::unique_ptr<su2gpu::DeviceEuler> device;
   std::vector<su2gpu::Loads> loads;
   std::vector<int> monitoring;
+  unsigned rowStart = 0;
   std::vector<double> dt, eddy, buffet, dissipation, cfl, flowTurb;
 
  public:

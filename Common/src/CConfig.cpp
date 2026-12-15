@@ -3735,14 +3735,10 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
     }
   }
 
-  /*--- The solver vectors stay on the device but the halo exchange is host-side, so more than
-   * one rank would use stale halos. Use OpenMP for the host parts instead. ---*/
-  if (Enable_Cuda && size > 1) {
-    SU2_MPI::Error("ENABLE_CUDA= YES is not supported with more than one MPI rank,\n"
-                   "       the halo exchange only happens on the host.\n"
-                   "       Use a single rank with OpenMP threads, e.g. 'SU2_CFD -t <threads> config.cfg'.",
-                   CURRENT_FUNCTION);
-  }
+  /* The host-assembled GPU linear solver still uses host halo buffers.
+   * Only resident flow exchanges device fields between MPI ranks. */
+  if (Enable_Cuda && size > 1 && !CudaFlow)
+    SU2_MPI::Error("Multi-rank CUDA requires CUDA_FLOW= YES.", CURRENT_FUNCTION);
 
   /*--- Validate the runtime only for an explicit CUDA request. A CUDA build
    * must still run CPU cases on hosts without a GPU or a driver. ---*/
@@ -3756,6 +3752,28 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                      "       Check the NVIDIA driver and CUDA_VISIBLE_DEVICES or set ENABLE_CUDA= NO.",
                      CURRENT_FUNCTION);
     }
+#ifdef HAVE_MPI
+    if (CudaFlow && size > 1) {
+      MPI_Comm node;
+      MPI_Comm_split_type(SU2_MPI::GetComm(), MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &node);
+      int local = 0, ranks = 0;
+      MPI_Comm_rank(node, &local);
+      MPI_Comm_size(node, &ranks);
+      // Schedulers may already have exposed exactly one device per process.
+      const int ordinal = count == 1 ? 0 : local;
+      cudaDeviceProp prop{};
+      if (ordinal >= count || cudaSetDevice(ordinal) != cudaSuccess ||
+          cudaGetDeviceProperties(&prop, ordinal) != cudaSuccess)
+        SU2_MPI::Error("CUDA_FLOW needs one available GPU per node-local rank.", CURRENT_FUNCTION);
+      const auto id = prop.uuid;
+      vector<cudaUUID_t> devices(ranks);
+      MPI_Allgather(&id, sizeof(id), MPI_BYTE, devices.data(), sizeof(id), MPI_BYTE, node);
+      MPI_Comm_free(&node);
+      for (int p = 0; p < local; ++p)
+        if (std::memcmp(&id, &devices[p], sizeof(id)) == 0)
+          SU2_MPI::Error("CUDA_FLOW detected two local MPI ranks on the same GPU.", CURRENT_FUNCTION);
+    }
+#endif
 #elif defined(HAVE_CUDA)
     SU2_MPI::Error("ENABLE_CUDA= YES is not available with forward differentiation.", CURRENT_FUNCTION);
 #else

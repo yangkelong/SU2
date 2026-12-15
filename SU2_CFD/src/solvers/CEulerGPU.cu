@@ -15,6 +15,13 @@
 #include <limits>
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
+#ifdef SU2_CUDA_MPI
+#include <mpi.h>
+#ifdef SU2_CUDA_NCCL
+#include <nccl.h>
+#endif
+#endif
+
 namespace su2gpu {
 template <int D>
 struct State {
@@ -528,10 +535,12 @@ __global__ void advance(Options o, View<D> v) {
 }
 
 template <int D> class PartitionedEuler;
+class MpiTransport;
 
 template <int D>
 class ResidentEuler final : public DeviceEuler {
   friend class PartitionedEuler<D>;
+  friend class MpiTransport;
   static constexpr int N = D + 2;
   Options o;
   View<D> v{};
@@ -1040,7 +1049,7 @@ std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Opt
   if (o.devices > 1) {
     int count = 0;
     gpuErrChk(cudaGetDeviceCount(&count));
-    if (o.devices > static_cast<unsigned>(count)) return nullptr;
+    if (mesh.peers.empty() && o.devices > static_cast<unsigned>(count)) return nullptr;
     if (dim == 2) return std::make_unique<PartitionedEuler<2>>(mesh, o, solution);
     return std::make_unique<PartitionedEuler<3>>(mesh, o, solution);
   }

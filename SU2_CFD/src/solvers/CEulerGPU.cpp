@@ -17,6 +17,10 @@
 #include <limits>
 #include <numeric>
 
+#ifdef HAVE_MPI
+#include "su2_mpi_mesh.hpp"
+#endif
+
 namespace {
 su2gpu::Gradient gradientMethod(unsigned short method) {
   switch (method) {
@@ -195,10 +199,10 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   CheckOptions(config);
   config->SetGlobalParam(config->GetKind_Solver(), RUNTIME_FLOW_SYS);
   const unsigned dim = geometry->GetnDim();
-  if ((dim != 2 && dim != 3) || geometry->GetnPoint() != geometry->GetnPointDomain() ||
+  if ((dim != 2 && dim != 3) || !geometry->GetnPointDomain() || geometry->GetGlobal_nPointDomain() >= UINT_MAX ||
       !geometry->GetnPoint() || !geometry->GetnEdge() || geometry->GetnPoint() >= UINT_MAX ||
       geometry->GetnEdge() > INT_MAX)
-    SU2_MPI::Error("CUDA_FLOW requires a nonempty 2D/3D mesh without halos and with 32-bit indices.", CURRENT_FUNCTION);
+    SU2_MPI::Error("CUDA_FLOW requires a nonempty 2D/3D mesh with 32-bit indices.", CURRENT_FUNCTION);
 
   su2gpu::Options o{};
   o.periodic = config->GetnMarker_Periodic() != 0;
@@ -217,7 +221,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   o.flowLimiter = makeLimiter(o.muscl ? config->GetKind_SlopeLimit_Flow() : LIMITER::NONE, length);
   o.limitCutoff = config->GetnInner_Iter() > 0 && config->GetLimiterIter() < config->GetnInner_Iter() - 1;
   o.viscous = viscous = turb || config->GetKind_Solver() == MAIN_SOLVER::NAVIER_STOKES;
-  o.nodes = o.stencil = o.points = geometry->GetnPoint();
+  o.nodes = o.stencil = o.points = geometry->GetnPointDomain();
   o.edges = geometry->GetnEdge();
   o.monitors = config->GetnMarker_Monitoring();
   o.steps = config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT ? config->GetLinear_Solver_Iter() : 0;
@@ -232,6 +236,14 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       SU2_MPI::Error("SU2_CUDA_GPUS must be 1 to 64 and no larger than the mesh.", CURRENT_FUNCTION);
     o.devices = static_cast<unsigned>(n);
   }
+  const bool distributed = SU2_MPI::GetSize() > 1;
+#ifdef HAVE_MPI
+  su2gpu::MpiMesh partition(geometry);
+  if (distributed) {
+    if (o.devices > 1) SU2_MPI::Error("Use SU2_CUDA_GPUS=1 per MPI rank.", CURRENT_FUNCTION);
+    o.devices = SU2_MPI::GetSize();
+  }
+#endif
   if (o.devices > 1 && (inc || config->GetKind_Species_Model() != SPECIES_MODEL::NONE))
     SU2_MPI::Error("Multi-GPU CUDA_FLOW requires compressible EULER, NAVIER_STOKES or RANS without species.", CURRENT_FUNCTION);
   if (o.devices > 1) {
@@ -354,13 +366,20 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   if (o.muscl || o.musclTurb) o.reconstruction = gradientMethod(config->GetKind_Gradient_Method_Recon());
   o.gradient = viscous ? gradientMethod(config->GetKind_Gradient_Method()) : o.reconstruction;
   if (!o.muscl && !o.musclTurb) o.reconstruction = o.gradient;
-  mesh.edges.resize(o.edges);
+  // Pure ghost edges do not contribute to owned rows. The opposite owner
+  // supplies complete off-rank stencils after packing boundary data.
+  std::vector<unsigned> edgeId(o.edges);
+  mesh.edges.reserve(o.edges);
   for (unsigned e = 0; e < o.edges; ++e) {
-    auto& edge = mesh.edges[e];
+    if (geometry->edges->GetNode(e, 0) >= o.points && geometry->edges->GetNode(e, 1) >= o.points) continue;
+    edgeId[e] = mesh.edges.size();
+    mesh.edges.emplace_back();
+    auto& edge = mesh.edges.back();
     edge.left = geometry->edges->GetNode(e, 0);
     edge.right = geometry->edges->GetNode(e, 1);
     std::copy_n(geometry->edges->GetNormal(e), dim, edge.normal);
   }
+  o.edges = mesh.edges.size();
   mesh.volume.resize(o.points);
   if (o.periodic) mesh.fullVolume.resize(o.points);
   auto uses = [&](Limiter::Kind kind) { return o.flowLimiter.kind == kind || o.turbLimiter.kind == kind; };
@@ -386,11 +405,26 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     if (o.periodic) mesh.fullVolume[i] = mesh.volume[i] + geometry->nodes->GetPeriodicVolume(i);
     if (!(mesh.volume[i] > 0)) SU2_MPI::Error("CUDA_FLOW requires positive control volumes.", CURRENT_FUNCTION);
     for (unsigned j = 0; j < geometry->nodes->GetnPoint(i); ++j) {
-      const int e = geometry->nodes->GetEdge(i, j);
+      const int e = edgeId[geometry->nodes->GetEdge(i, j)];
       mesh.incident.push_back(mesh.edges[e].left == i ? e + 1 : -(e + 1));
     }
     mesh.row[i + 1] = mesh.incident.size();
   }
+
+#ifdef HAVE_MPI
+  if (distributed && turb) {
+    // CTurbSolver selects a different nonconservative diffusion Jacobian
+    // when natural coloring wastes the last chunk. Do that test on the
+    // whole graph as in a one-thread reference, never per local subdomain.
+    // Every undirected edge contributes two owned incident entries globally.
+    unsigned long long degreeSum = mesh.incident.size();
+    MPI_Allreduce(MPI_IN_PLACE, &degreeSum, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, SU2_MPI::GetComm());
+    const auto edges = degreeSum / 2;
+    const auto group = config->GetEdgeColoringGroupSize();
+    const auto padded = group * ((edges + group - 1) / group);
+    o.turbReducer = double(edges) / padded < COLORING_EFF_THRESH;
+  }
+#endif
 
   monitoring.assign(geometry->GetnMarker(), -1);
   std::vector<std::vector<unsigned>> periodicAt(o.periodic ? o.points : 0);
@@ -398,6 +432,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   mesh.boundary.resize(o.points + 1);
   for (unsigned m = 0; m < geometry->GetnMarker(); ++m) {
     const auto kind = config->GetMarker_All_KindBC(m);
+    if (kind == SEND_RECEIVE && distributed) continue;
     const auto& tag = config->GetMarker_All_TagBound(m);
     const bool periodic = kind == PERIODIC_BOUNDARY;
     if (periodic) {
@@ -453,6 +488,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       auto* vertex = geometry->vertex[m][v];
       su2gpu::Face face{};
       face.node = vertex->GetNode();
+      if (face.node >= o.points) continue;
       face.monitor = monitoring[m];
       face.wall = solid || kind == SYMMETRY_PLANE;
       face.noSlip = noSlip;
@@ -466,12 +502,14 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
         const long donorMarker = vertex->GetDonorMarker();
         const long donorVertex = vertex->GetDonorVertex();
         const int periodicIndex = config->GetMarker_All_PerBound(m) - 1;
-        if (donor < 0 || static_cast<unsigned long>(donor) >= o.points || donor == static_cast<long>(face.node) ||
-            vertex->GetDonorProcessor() != SU2_MPI::GetRank() || periodicIndex < 0 ||
-            periodicIndex >= static_cast<int>(2 * o.periodicPairs) ||
+        const bool remote = vertex->GetDonorProcessor() != SU2_MPI::GetRank();
+        if (donor < 0 || periodicIndex < 0 || periodicIndex >= static_cast<int>(2 * o.periodicPairs) ||
+            vertex->GetDonorProcessor() < 0 || vertex->GetDonorProcessor() >= SU2_MPI::GetSize())
+          SU2_MPI::Error("Invalid periodic donor or pair.", CURRENT_FUNCTION);
+        if (!remote && (static_cast<unsigned long>(donor) >= o.points || donor == static_cast<long>(face.node) ||
             donorMarker < 0 || donorMarker == m || static_cast<unsigned long>(donorMarker) >= geometry->GetnMarker() ||
             config->GetMarker_All_KindBC(static_cast<unsigned short>(donorMarker)) != PERIODIC_BOUNDARY || donorVertex < 0 ||
-            static_cast<unsigned long>(donorVertex) >= geometry->GetnVertex(static_cast<unsigned short>(donorMarker)))
+            static_cast<unsigned long>(donorVertex) >= geometry->GetnVertex(static_cast<unsigned short>(donorMarker))))
           SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires local one-to-one donor pairs.", CURRENT_FUNCTION);
         // SU2 lists all first markers, then the corresponding second markers.
         face.pair = periodicIndex % o.periodicPairs;
@@ -479,16 +517,17 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
             periodicAt[face.node].end())
           SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC permits only one face per pair at a corner.", CURRENT_FUNCTION);
         periodicAt[face.node].push_back(face.pair);
-        if (config->GetMarker_All_PerBound(static_cast<unsigned short>(donorMarker)) - 1 !=
-            static_cast<int>((periodicIndex + o.periodicPairs) % (2 * o.periodicPairs)))
-          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC donor belongs to a different pair.", CURRENT_FUNCTION);
-        const auto* match = geometry->vertex[donorMarker][donorVertex];
-        if (match->GetNode() != static_cast<unsigned long>(donor) || match->GetDonorPoint() != static_cast<long>(face.node) ||
-            match->GetDonorProcessor() != SU2_MPI::GetRank() || match->GetDonorMarker() != static_cast<long>(m) ||
-            match->GetDonorVertex() != static_cast<long>(v))
-          SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires reciprocal donor pairs.", CURRENT_FUNCTION);
-        auto storeRotation = [&](const auto& periodicTag, double* matrix) {
-          const auto* periodicAngles = config->GetPeriodicRotAngles(periodicTag);
+        if (!remote) {
+          if (config->GetMarker_All_PerBound(static_cast<unsigned short>(donorMarker)) - 1 !=
+              static_cast<int>((periodicIndex + o.periodicPairs) % (2 * o.periodicPairs)))
+            SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC donor belongs to a different pair.", CURRENT_FUNCTION);
+          const auto* match = geometry->vertex[donorMarker][donorVertex];
+          if (match->GetNode() != static_cast<unsigned long>(donor) || match->GetDonorPoint() != static_cast<long>(face.node) ||
+              match->GetDonorProcessor() != SU2_MPI::GetRank() || match->GetDonorMarker() != static_cast<long>(m) ||
+              match->GetDonorVertex() != static_cast<long>(v))
+            SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires reciprocal donor pairs.", CURRENT_FUNCTION);
+        }
+        auto storeRotation = [&](const double* periodicAngles, double* matrix) {
           if (dim == 2) {
             double rotation[2][2];
             GeometryToolbox::RotationMatrix(periodicAngles[2], rotation);
@@ -501,24 +540,26 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
               for (unsigned col = 0; col < 3; ++col) matrix[row * 3 + col] = rotation[row][col];
           }
         };
-        storeRotation(tag, face.rotation);
-        storeRotation(config->GetMarker_All_TagBound(donorMarker), face.donorRotation);
+        const auto* angles = config->GetPeriodicRotAngles(tag);
+        storeRotation(angles, face.rotation);
+        const double inverse[] = {-angles[0], -angles[1], -angles[2]};
+        storeRotation(inverse, face.donorRotation);
         face.rotating = GeometryToolbox::HasRotation(config->GetPeriodicRotAngles(tag));
         const auto* center = config->GetPeriodicRotCenter(tag);
         const auto* translation = config->GetPeriodicTranslation(tag);
-        const auto* donorCoord = geometry->nodes->GetCoord(donor);
-        double distance2 = 0;
+        const auto* donorCoord = remote ? nullptr : geometry->nodes->GetCoord(donor);
+        double distance2 = 0, expected[3]{};
         for (unsigned d = 0; d < dim; ++d) {
           if (!std::isfinite(translation[d]))
             SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires finite translation.", CURRENT_FUNCTION);
-          double delta;
-          if (face.rotating) {
-            delta = center[d] + translation[d] - donorCoord[d];
-            for (unsigned k = 0; k < dim; ++k) delta += face.rotation[d * 3 + k] * (face.coord[k] - center[k]);
-          } else {
-            delta = donorCoord[d] - face.coord[d] - translation[d];
+          expected[d] = translation[d] + (face.rotating ? center[d] : face.coord[d]);
+          if (face.rotating)
+            for (unsigned k = 0; k < dim; ++k)
+              expected[d] += face.rotation[d * 3 + k] * (face.coord[k] - center[k]);
+          if (!remote) {
+            const double delta = expected[d] - donorCoord[d];
+            distance2 += delta * delta;
           }
-          distance2 += delta * delta;
         }
         if (!(distance2 <= 1e-12))
           SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC donor coordinates do not match the periodic transform.",
@@ -526,6 +567,9 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
         mesh.periodicNode[face.node] = true;
         face.passive = static_cast<unsigned>(periodicIndex) < o.periodicPairs;
         face.neighbor = static_cast<unsigned>(donor);
+#ifdef HAVE_MPI
+        if (remote) face.neighbor = partition.donor(vertex->GetDonorProcessor(), donor, face, expected);
+#endif
       }
       if (kind == HEAT_FLUX) {
         face.kind = B::HeatFlux;
@@ -609,13 +653,24 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
 
   loads.resize((o.monitors + 1) * (viscous ? 3 : 1));
   dt.resize(o.points);
-  device = su2gpu::MakeEuler(dim, mesh, o, flow.GetNodes()->GetSolution().data());
+  const double* initial = flow.GetNodes()->GetSolution().data();
+#ifdef HAVE_MPI
+  std::vector<double> state;
+  if (distributed) {
+    partition.extend(o, mesh, dim, initial, state);
+    initial = state.data();
+    rowStart = mesh.offsets[o.mpiRank];
+  }
+#endif
+  device = su2gpu::MakeEuler(dim, mesh, o, initial);
   if (!device) SU2_MPI::Error("Insufficient visible CUDA devices or unsupported partition.", CURRENT_FUNCTION);
-  if (o.devices > 1) std::cout << "CUDA partitions: " << o.devices << std::endl;
+  if (SU2_MPI::GetRank() != MASTER_NODE) return;
+  if (distributed) std::cout << "CUDA MPI partitions: " << o.devices << std::endl;
+  else if (o.devices > 1) std::cout << "CUDA partitions: " << o.devices << std::endl;
   const char* model = inc ? "INC_EULER" : o.sst ? "RANS-SST" : o.sa ? "RANS-SA" :
                       aux ? "NAVIER_STOKES+SPECIES" : viscous ? "NAVIER_STOKES" : "Euler";
   const char* const fluxNames[] = {"ROE", "AUSM", "AUSMPLUSUP", "HLLC", "SW", "MSW", "JST", "JST_KE"};
-  std::cout << "CUDA resident " << model << " (" << dim << "D, " << o.points << " points, " << o.edges << " edges, "
+  std::cout << "CUDA resident " << model << " (" << dim << "D, " << geometry->GetGlobal_nPointDomain() << " points, " << o.edges << (distributed ? " rank-0 edges, " : " edges, ")
             << (inc ? "FDS" : fluxNames[static_cast<unsigned>(o.scheme)]) << ", "
             << (o.steps ? (restarted ? "implicit RESTARTED_FGMRES" : "implicit FGMRES") : "explicit");
   if (o.steps) {
@@ -635,21 +690,26 @@ void CEulerGPU::Step() {
   if (r.failed)
     SU2_MPI::Error("CUDA_FLOW encountered an invalid state, residual or linear solve. Check the mesh and reduce CFL.",
                    CURRENT_FUNCTION);
-  for (unsigned v = 0; v < geometry->GetnDim() + 2u; ++v) {
-    flow.Residual_RMS[v] = r.rms[v];
-    flow.Residual_Max[v] = r.maximum[v];
-    flow.Point_Max[v] = geometry->nodes->GetGlobalIndex(r.location[v]);
-    for (unsigned d = 0; d < geometry->GetnDim(); ++d)
-      flow.Point_Max_Coord(v, d) = geometry->nodes->GetCoord(r.location[v], d);
+  // Translate the winning rank-contiguous indices to original mesh IDs.
+  double maxima[13][4]{};
+  const unsigned nf = geometry->GetnDim() + 2, nt = aux ? aux->GetnVar() : 0;
+  for (unsigned k = 0; k < nf + nt; ++k) {
+    const unsigned i = (k < nf ? r.location[k] : extra.location[k-nf]) - rowStart;
+    if (i >= geometry->GetnPointDomain()) continue;
+    maxima[k][0] = geometry->nodes->GetGlobalIndex(i);
+    for (unsigned d = 0; d < geometry->GetnDim(); ++d) maxima[k][d+1] = geometry->nodes->GetCoord(i,d);
   }
-  if (aux) {
-    for (unsigned k = 0; k < aux->GetnVar(); ++k) {
-      aux->Residual_RMS[k] = extra.rms[k];
-      aux->Residual_Max[k] = extra.maximum[k];
-      aux->Point_Max[k] = geometry->nodes->GetGlobalIndex(extra.location[k]);
-      for (unsigned d = 0; d < geometry->GetnDim(); ++d)
-        aux->Point_Max_Coord(k, d) = geometry->nodes->GetCoord(extra.location[k], d);
-    }
+#ifdef HAVE_MPI
+  if (SU2_MPI::GetSize() > 1)
+    MPI_Allreduce(MPI_IN_PLACE, maxima, 4 * (nf + nt), MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
+#endif
+  for (unsigned k = 0; k < nf + nt; ++k) {
+    auto& solver = k < nf ? flow : *aux;
+    const unsigned v = k < nf ? k : k - nf;
+    solver.Residual_RMS[v] = k < nf ? r.rms[v] : extra.rms[v];
+    solver.Residual_Max[v] = k < nf ? r.maximum[v] : extra.maximum[v];
+    solver.Point_Max[v] = static_cast<unsigned long>(maxima[k][0]);
+    for (unsigned d = 0; d < geometry->GetnDim(); ++d) solver.Point_Max_Coord(v,d) = maxima[k][d+1];
   }
   /*--- SetTime_Step reports the raw minimum before overriding the local
    * CFL with UNST_CFL_NUMBER (zero for fixed dt) and the maximum with dt. ---*/
@@ -659,7 +719,7 @@ void CEulerGPU::Step() {
   if (config->GetCFL_Adapt()) {
     flow.Min_CFL_Local = r.cfl.minimum;
     flow.Max_CFL_Local = r.cfl.maximum;
-    flow.Avg_CFL_Local = r.cfl.sum / geometry->GetnPointDomain();
+    flow.Avg_CFL_Local = r.cfl.sum / geometry->GetGlobal_nPointDomain();
   } else {
     flow.SetCFL_Local_Stats(config->GetCFL(MESH_0));
   }
@@ -757,6 +817,12 @@ void CEulerGPU::PrepareOutput(CSolver** solvers, bool final) {
   }
   for (unsigned i = 0; i < dt.size(); ++i) nodes->SetDelta_Time(i, dt[i]);
   /*--- Refresh derived fields for SU2's existing output writers only. ---*/
+  if (SU2_MPI::GetSize() > 1) {
+    for (auto* solver : {&flow, aux}) if (solver) {
+      solver->InitiateComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+      solver->CompleteComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+    }
+  }
   flow.Preprocessing(geometry, solvers, config, MESH_0, NO_RK_ITER, RUNTIME_FLOW_SYS, true);
   if (turb) {
     auto* t = aux->GetNodes();

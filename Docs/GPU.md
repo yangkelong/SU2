@@ -2,7 +2,7 @@
 
 查阅 [GPU 功能覆盖与限制](GPU_Coverage.md)，可按物理模型、数值方法和边界条件核对配置组合。
 
-本分支以 SU2 8.6.0（`6c0e5c5c72`）为基线。GPU 路径覆盖定常可压缩和不可压缩无黏流、可压缩层流、SA 和 SST 湍流及被动组分输运。可压缩 Euler、层流与 RANS 还支持单进程多卡和固定步长非定常推进。每步从原始变量、通量、边界条件到更新流场、归约残差和计算气动力均在 GPU 上完成。初始网格处理和文件读写使用 SU2 的主机代码。外层收敛与输出调度继续使用原有监控器，根据 GPU 返回的统计量判断。
+本分支以 SU2 8.6.0（`6c0e5c5c72`）为基线。GPU 路径覆盖定常可压缩和不可压缩无黏流、可压缩层流、SA 和 SST 湍流及被动组分输运。可压缩 Euler、层流与 RANS 还支持单进程多卡、MPI 一进程一卡和固定步长非定常推进。每步从原始变量、通量、边界条件到更新流场、归约残差和计算气动力均在 GPU 上完成。初始网格处理和文件读写使用 SU2 的主机代码。外层收敛与输出调度继续使用原有监控器，根据 GPU 返回的统计量判断。
 
 | 配置组合 | 计算位置 | 适用场景 |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 
 ### 已实现的物理模型与数值方法
 
-所有路径使用双精度、单进程、单区、固定二维或三维网格，求直接问题。离散采用节点中心有限体积、局部伪时间步，支持固定或自适应 CFL，要求 `MGLEVEL= 0`。压缩流采用标准空气或理想气体。以下算例均为独立配置，建议每个配置单独使用一个输出目录。
+所有路径使用双精度、单区、固定二维或三维网格，求直接问题。离散采用节点中心有限体积、局部伪时间步，支持固定或自适应 CFL，要求 `MGLEVEL= 0`。压缩流采用标准空气或理想气体。以下算例均为独立配置，建议每个配置单独使用一个输出目录。
 
 | 物理模型 | GPU 上的离散与推进 | 边界和示例 |
 | --- | --- | --- |
@@ -149,9 +149,32 @@ taskset -c 32-39 python3 TestCases/cuda_scaling.py build-gpu/SU2_CFD/src/SU2_CFD
 
 [非定常 SST 示例](../QuickStart/rans_sst_unsteady_cuda.cfg)运行 5 个物理步，每步最多 4 次隐式伪迭代。BDF1 采用一层历史，BDF2 使用两层历史，与 SU2 CPU 相同，起始两层取相同初值。历史量驻留显存，仅在物理步完成后滚动。为兼容 SU2 时间平均及输出，一个物理步结束时回传一次全场，伪迭代仅回传统计量。非定常计算建议设置 `HISTORY_WRT_FREQ_INNER= 1`，按 `Time_Iter` 汇总该步的 `FlowIterTime(s)`。
 
+### MPI 一进程一卡
+
+在支持 MPI 的双精度 CUDA 构建中，可压缩 Euler、层流、SA 和 SST 可用一个本地 MPI 进程管理一张 GPU。进程通过节点内序号选卡，若调度器只暴露一张卡则使用逻辑设备 0。启动时按 UUID 拒绝本节点内的重复分配。每个进程使用一个主机线程，通信库可能创建辅助线程。以下示例中的 CPU 和 GPU 编号应按节点拓扑调整。
+
+```bash
+./meson.py setup build-mpi --buildtype=release -Dwith-mpi=enabled \
+  -Denable-cuda=true -Dcuda-arch=sm_120 -Dwith-omp=true \
+  -Dcuda-nccl-root=/opt/nccl
+ninja -C build-mpi SU2_CFD/src/SU2_CFD
+export CUDA_DEVICE_ORDER=PCI_BUS_ID OMP_NUM_THREADS=1 SU2_CUDA_GPUS=1
+export SU2_CUDA_COMM=NCCL
+mpiexec -n 2 python3 TestCases/su2_gpu_rank.py --cpus 0,1 --gpus 0,1 -- \
+  "$PWD/build-mpi/SU2_CFD/src/SU2_CFD" -t 1 QuickStart/euler_box_cuda.cfg
+```
+
+已有调度器绑核时可直接用 `mpiexec -n N SU2_CFD -t 1 run.cfg`。启动器中的 GPU 编号指当前可见列表中的位置。日志应逐进程显示 PCI 地址、拥有点数、邻点数及通信方式。使用和编译时相同的 MPI 实现。自定义 MPI 构建需保证 nvcc 也能找到对应的 mpi.h 和 MPI 库。
+
+- 网格沿用 SU2 的 MPI 分区。启动时按所属进程和行号请求必要的邻点、二层重构数据及周期匹配信息。各进程仅更新拥有的行。跨区矩阵乘法先算内部行，再算依赖邻域的行。ILU(0) 只分解分区内子矩阵，Krylov 点积和停止判断覆盖全局。
+- 可选 NCCL 安装前缀含 `include/nccl.h` 和 `lib/libnccl.so` 或 `lib64/libnccl.so`。启用后默认通过 NCCL 交换设备场与进行归约。省略该构建选项或指定 `SU2_CUDA_COMM=HOST` 时使用 MPI 和主机中转缓冲区，无需 CUDA-aware MPI。网格预处理、少量监控数据和输出仍使用主机。
+- `SU2_CUDA_PARTITION` 只控制下节的单进程分区。MPI 模式下让 `SU2_CUDA_GPUS` 保持 1 或不设置。多节点未验证。CPU 组装的混合线性求解路径、不可压缩和组分输运仍限单进程。
+- 正确性回归使用 `python3 TestCases/cuda_mpi_regression.py /path/to/mpi/SU2_CFD --serial /path/to/original/SU2_CFD --mpiexec mpiexec.mpich --gpus 1 2 4 6 --extended`。在同一节点比较 CPU、原单进程 GPU 和 MPI 的非计时历史列及按坐标匹配的重启场。分区 ILU 的线性步数可变，单独核对线性收敛容差。
+- 选择 `HISTORY_OUTPUT=(ITER,FLOW_ITER_TIME,RMS_RES)` 可记录每步最慢进程的求解时间。计时前同步，区间包含 GPU 计算和求解内通信，排除初始化、监控与写文件。强扩展统计应使用各步 `FlowIterTime(s)` 的和。
+
 ### 单进程多卡
 
-默认使用首张可见卡。设置环境变量 `SU2_CUDA_GPUS` 选择数量，设备顺序由 `CUDA_VISIBLE_DEVICES` 决定。仅适用于同一主机上的可压缩 Euler、层流及 SA、SST，支持上述显式、隐式、定常和非定常组合。保持一个进程，不能通过增加 MPI 进程数启用。
+默认使用首张可见卡。设置环境变量 `SU2_CUDA_GPUS` 选择数量，设备顺序由 `CUDA_VISIBLE_DEVICES` 决定。仅适用于同一主机上的可压缩 Euler、层流及 SA、SST，支持上述显式、隐式、定常和非定常组合。下述模式保持单进程。
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
@@ -454,7 +477,7 @@ ENABLE_CUDA= YES
 
 #### 使用边界
 
-- 当前只支持单个 MPI 进程使用 GPU。多进程的 halo 交换仍操作主机副本，已有保护会拒绝多进程 CUDA 运行。多卡不能通过增加 `mpirun -np` 直接启用。
+- CPU 组装、GPU 求解线性系统的混合路径仍限单进程。可压缩常驻求解支持 MPI 一进程一卡。
 - GPU 矩阵乘法要求方形块，设备预条件要求 `nVar² ≤ 1024`。不求解隐式线性系统的显式流动算例不会从这条路径获益。
 - 基线还实现了 LU-SGS 和部分量化路径。此次验收范围是双精度 FGMRES、Jacobi 和 ILU。前向自动微分不支持，反向自动微分、混合精度、直接解法、其他物理模型和多区耦合未验收。
 - GPU ILU 使用多色迭代分解和分层三角求解，`LINEAR_SOLVER_ILU_GPU_SWEEPS` 默认 2。CPU 与 GPU 的 ILU 中间残差可不同，应按相同收敛阈值判断最终物理量与总耗时。

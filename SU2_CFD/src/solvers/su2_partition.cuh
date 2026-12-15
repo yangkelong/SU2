@@ -1,6 +1,6 @@
 /*!
  * \file su2_partition.cuh
- * \brief Single-process, multi-device domain decomposition for compressible flow.
+ * \brief Single-process and MPI multi-device domain decomposition for compressible flow.
  * Copyright 2012-2026, SU2 Contributors (cf. AUTHORS.md)
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
@@ -83,7 +83,8 @@ __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> 
  * ratios only once, after summing all wall and pressure contributions. ---*/
 template <int D>
 __global__ void combinePartitions(Options o, const Report* reports, const Loads* parts, const double* sensors,
-                                  Report* report, Loads* loads, double* buffet, const ScalarReport* stats, ScalarReport* extra) {
+                                  Report* report, Loads* loads, double* buffet, const ScalarReport* stats, ScalarReport* extra,
+                                  const unsigned* offsets = nullptr) {
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned width = o.monitors + 1, count = width * (o.viscous ? 3 : 1);
   if (i >= count) return;
@@ -108,8 +109,8 @@ __global__ void combinePartitions(Options o, const Report* reports, const Loads*
   ScalarReport scalar{};
   for (unsigned p = 0; p < o.devices; ++p) {
     const auto& a = reports[p];
-    const unsigned begin = size_t(o.points) * p / o.devices;
-    const unsigned end = size_t(o.points) * (p + 1) / o.devices;
+    const unsigned begin = offsets ? offsets[p] : size_t(o.points) * p / o.devices;
+    const unsigned end = offsets ? offsets[p+1] : size_t(o.points) * (p + 1) / o.devices;
     r.dtMin = fmin(r.dtMin, a.dtMin);
     r.dtMax = fmax(r.dtMax, a.dtMax);
     r.failed |= a.failed;
@@ -142,12 +143,13 @@ __global__ void combinePartitions(Options o, const Report* reports, const Loads*
 /*--- Sum in the same order on all devices, even for non-associative
  * floating-point addition. This keeps all termination decisions identical. ---*/
 template <bool Ranges>
-__global__ void reducePeerScalars(unsigned count, unsigned devices, unsigned self, const double* inbox, double* field) {
+__global__ void reducePeerScalars(unsigned count, unsigned devices, unsigned self, const double* inbox, double* field,
+                                   unsigned stride = KrylovData::maxSteps) {
   const unsigned k = threadIdx.x;
   if (k >= count) return;
   double value = Ranges ? field[k] : 0.0;
   for (unsigned q = 0; q < devices; ++q) {
-    const double x = q == self ? field[k] : inbox[q * KrylovData::maxSteps + k];
+    const double x = q == self ? field[k] : inbox[q * stride + k];
     if constexpr (Ranges)
       value = k % 2 ? fmax(value, x) : fmin(value, x);
     else
@@ -156,11 +158,18 @@ __global__ void reducePeerScalars(unsigned count, unsigned devices, unsigned sel
   field[k] = value;
 }
 
+#ifdef SU2_CUDA_MPI
+#include "su2_mpi_transport.cuh"
+#endif
+
 template <int D>
 class PartitionedEuler final : public DeviceEuler {
   static constexpr int N = D + 2;
   using Solver = ResidentEuler<D>;
   Options global;
+#ifdef SU2_CUDA_MPI
+  std::unique_ptr<MpiTransport> mpi;
+#endif
   std::vector<unsigned> order;  // partition position -> original SU2 point
   std::vector<std::unique_ptr<Solver>> partitions;
   struct Exchange {
@@ -300,6 +309,27 @@ class PartitionedEuler final : public DeviceEuler {
   }
 
   void combine() {
+#ifdef SU2_CUDA_MPI
+    if (mpi) {
+      auto& part = *partitions.front();
+      auto& v = part.v;
+      auto stream = part.stream;
+      mpi->gather(v.report,reports,1,stream);
+      mpi->gather(part.loads,loads,part.loadCount,stream);
+      if (global.scalars) mpi->gather(v.stats,stats,1,stream);
+      if (global.viscous) mpi->gather(v.buffet,sensors,global.monitors+1,stream);
+      combinePartitions<D><<<blocks(part.loadCount),threads,0,stream>>>(
+          global,reports,loads,sensors,v.report,part.loads,v.buffet,stats,v.stats,mpi->offsets);
+      finishLoads<D><<<blocks(part.loadCount),threads,0,stream>>>(global,part.loads);
+      if (global.adaptive) {
+        decideCfl<D><<<1,1,0,stream>>>(global,v.report,v.stats,v.adapt);
+        part.updateCfl();
+        mpi->gather(v.report,reports,1,stream);
+        combineCfl<<<1,1,0,stream>>>(global.devices,reports,v.report);
+      }
+      return;
+    }
+#endif
     each([&](unsigned p, Solver& part) { gpuErrChk(cudaEventRecord(links[p].ready, part.stream)); });
     gpuErrChk(cudaSetDevice(0));
     auto& root = *partitions[0];
@@ -343,6 +373,19 @@ class PartitionedEuler final : public DeviceEuler {
  public:
   PartitionedEuler(const Mesh& mesh, Options o, const double* solution) : global(o), links(o.devices) {
     gpuErrChk(cudaGetDevice(&originalDevice));
+#ifdef SU2_CUDA_MPI
+    if (!mesh.peers.empty()) {
+      global.points = mesh.offsets.back();
+      partitions.emplace_back(std::make_unique<Solver>(mesh, o, solution));
+      auto& part = *partitions.front();
+      mpi = std::make_unique<MpiTransport>(o,mesh,part,N);
+      reports = part.template allocate<Report>(o.devices);
+      if (o.scalars) stats = part.template allocate<ScalarReport>(o.devices);
+      loads = part.template allocate<Loads>(o.devices * part.loadCount);
+      if (o.viscous) sensors = part.template allocate<double>(size_t(o.devices) * (o.monitors+1));
+      return;
+    }
+#endif
     /*--- Enable direct copies when available. CUDA can still stage copies
      * between devices that do not support peer mappings. ---*/
     for (unsigned p = 0; p < o.devices; ++p) {
@@ -448,6 +491,12 @@ class PartitionedEuler final : public DeviceEuler {
   }
 
   ~PartitionedEuler() override {
+#ifdef SU2_CUDA_MPI
+    if (mpi) {
+      mpi.reset();
+      return;
+    }
+#endif
     for (unsigned p = 0; p < global.devices; ++p) {
       gpuErrChk(cudaSetDevice(p));
       auto& link = links[p];
@@ -462,6 +511,12 @@ class PartitionedEuler final : public DeviceEuler {
  private:
   template <class Action>
   void each(Action action) const {
+#ifdef SU2_CUDA_MPI
+    if (mpi) {
+      action(0,*partitions.front());
+      return;
+    }
+#endif
     for (unsigned p = 0; p < global.devices; ++p) {
       gpuErrChk(cudaSetDevice(p));
       action(p, *partitions[p]);
@@ -473,6 +528,19 @@ class PartitionedEuler final : public DeviceEuler {
    * overwriting a slot until every peer has consumed its previous values. ---*/
   template <bool Ranges, class Field>
   void reducePeers(unsigned count, Field field) {
+#ifdef SU2_CUDA_MPI
+    if (mpi) {
+      auto& part = *partitions.front();
+      double* data = field(part);
+      if constexpr (Ranges) {
+        mpi->gather(data,mpi->ranges,count,part.stream);
+        reducePeerScalars<true><<<1,count,0,part.stream>>>(count,global.devices,global.mpiRank,mpi->ranges,data,count);
+      } else {
+        mpi->sum(data,count,part.stream);
+      }
+      return;
+    }
+#endif
     const unsigned slot = phase++ % 2;
     each([&](unsigned p, Solver& local) {
       auto* data = field(local);
@@ -516,6 +584,16 @@ class PartitionedEuler final : public DeviceEuler {
     if constexpr (K == -3) bytes = N * sizeof(double);
     if constexpr (K == -6) bytes = sizeof(double);
     if constexpr (K == -4) bytes = global.scalars * (1 + (global.steps ? global.scalars : 0)) * sizeof(double);
+#ifdef SU2_CUDA_MPI
+    if (mpi) {
+      auto& local = *partitions.front();
+      mpi->exchange<K>(local.v, local.o, local.stream, pair, bytes / sizeof(double), [&] {
+        if constexpr (K > 0) multiply<K>(local,mpi->inner,mpi->rows,column);
+      });
+      if constexpr (K > 0) multiply<K>(local,local.o.points-mpi->inner,mpi->rows+mpi->inner,column);
+      return;
+    }
+#endif
     each([&](unsigned p, Solver& local) {
       auto& link = links[p];
       gpuErrChk(cudaEventRecord(link.ready, local.stream));
@@ -672,6 +750,9 @@ class PartitionedEuler final : public DeviceEuler {
     if (global.sst) updateScalars<2>();
     combine();
     partitions[0]->readSummary(report, output, extra, buffet);
+#ifdef SU2_CUDA_MPI
+    if (mpi) return;
+#endif
     for (int k = 0; k < N; ++k) report.location[k] = order[report.location[k]];
     if (extra)
       for (unsigned k = 0; k < global.scalars; ++k) extra->location[k] = order[extra->location[k]];
@@ -679,6 +760,9 @@ class PartitionedEuler final : public DeviceEuler {
   }
 
   void EndTimeStep() override {
+#ifdef SU2_CUDA_MPI
+    if (mpi) return partitions.front()->EndTimeStep();
+#endif
     for (unsigned p = 0; p < global.devices; ++p) {
       gpuErrChk(cudaSetDevice(p));
       partitions[p]->EndTimeStep();
@@ -688,6 +772,9 @@ class PartitionedEuler final : public DeviceEuler {
 
   void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes,
                 double* eddy, double* dissipation, double* cfl, double* flowTurb) const override {
+#ifdef SU2_CUDA_MPI
+    if (mpi) return partitions.front()->Download(solution,residual,dt,scalar,scalarRes,eddy,dissipation,cfl,flowTurb);
+#endif
     // Restore SU2 ordering only when output is requested. Reuse a single
     // partition-sized host buffer, with no scatter on the iteration path.
     const size_t stride = (size_t(global.points) + global.devices - 1) / global.devices;
