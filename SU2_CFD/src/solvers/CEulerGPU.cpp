@@ -30,6 +30,19 @@ su2gpu::Gradient gradientMethod(unsigned short method) {
 
 using su2gpu::FluxScheme;
 using su2gpu::Limiter;
+using su2gpu::RoeDissipation;
+
+RoeDissipation roeDissipation(const CConfig* c) {
+  switch (c->GetKind_RoeLowDiss()) {
+    case NO_ROELOWDISS: return RoeDissipation::Standard;
+    case FD: return RoeDissipation::FD;
+    case NTS: return RoeDissipation::NTS;
+    case FD_DUCROS: return RoeDissipation::FDDucros;
+    case NTS_DUCROS: return RoeDissipation::NTSDucros;
+  }
+  SU2_MPI::Error("Unknown CUDA_FLOW ROE_LOW_DISSIPATION option.", CURRENT_FUNCTION);
+  return RoeDissipation::Standard;
+}
 
 Limiter makeLimiter(LIMITER type, double length) {
   using Kind = Limiter::Kind;
@@ -104,9 +117,14 @@ void CheckOptions(const CConfig* c) {
   if ((inc || c->GetKind_Species_Model() != SPECIES_MODEL::NONE) && scheme != EULER_EXPLICIT)
     SU2_MPI::Error("CUDA_FLOW requires explicit Euler for INC_EULER and species.", CURRENT_FUNCTION);
   if ((inc && (c->GetKind_ConvNumScheme_Flow() != SPACE_UPWIND || c->GetKind_Upwind_Flow() != UPWIND::FDS)) ||
-      c->GetMUSCLRamp() || c->GetKind_RoeLowDiss() != NO_ROELOWDISS ||
-      c->Low_Mach_Preconditioning() || c->Low_Mach_Correction())
-    SU2_MPI::Error("CUDA_FLOW requires FDS for INC_EULER and no MUSCL ramp, low-dissipation Roe or low-Mach options.", CURRENT_FUNCTION);
+      c->GetMUSCLRamp())
+    SU2_MPI::Error("CUDA_FLOW requires FDS for INC_EULER and no MUSCL ramp.", CURRENT_FUNCTION);
+  if (c->Low_Mach_Preconditioning() && (inc || scheme != EULER_IMPLICIT))
+    SU2_MPI::Error("CUDA_FLOW LOW_MACH_PREC requires compressible EULER_IMPLICIT.", CURRENT_FUNCTION);
+  if (c->Low_Mach_Correction() && (inc || centered || !c->GetMUSCL_Flow()))
+    SU2_MPI::Error("CUDA_FLOW LOW_MACH_CORR requires compressible upwind MUSCL_FLOW=YES.", CURRENT_FUNCTION);
+  if (c->GetKind_RoeLowDiss() != NO_ROELOWDISS && (!visc || flux != FluxScheme::Roe))
+    SU2_MPI::Error("CUDA_FLOW ROE_LOW_DISSIPATION requires NAVIER_STOKES or RANS with ROE.", CURRENT_FUNCTION);
   if (c->GetMUSCL_Flow() && (inc || centered))
     SU2_MPI::Error("CUDA_FLOW MUSCL requires compressible upwind flow.", CURRENT_FUNCTION);
   if (inc) {
@@ -213,6 +231,21 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   o.gamma = config->GetGamma();
   o.scheme = inc ? FluxScheme::Roe : fluxScheme(config);
   o.mach = config->GetMach();
+  o.lowMachCorrection = config->Low_Mach_Correction();
+  o.lowMachPreconditioner = config->Low_Mach_Preconditioning();
+  o.betaMax = config->GetmaxTurkelBeta();
+  o.dissipation = roeDissipation(config);
+  if (o.dissipation != RoeDissipation::Standard) {
+    for (unsigned f = 0; f < config->GetnVolumeOutput(); ++f)
+      o.outputDissipation |= config->GetVolumeOutput_Field(f) == "ROE_DISSIPATION";
+    if (o.outputDissipation) dissipation.resize(o.points);
+  }
+  o.desConstant = config->GetConst_DES();
+  if (o.dissipation == RoeDissipation::NTS || o.dissipation == RoeDissipation::NTSDucros) {
+    if (!(config->GetRefLength() > 0 && o.desConstant > 0))
+      SU2_MPI::Error("CUDA_FLOW NTS requires positive reference length and DES constant.", CURRENT_FUNCTION);
+    o.invTimeScale = config->GetModVel_FreeStream() / config->GetRefLength();
+  }
   o.mswAlpha = config->GetMSW_Alpha();
   o.jst2 = config->GetKappa_2nd_Flow();
   o.jst4 = config->GetKappa_4th_Flow();
@@ -285,7 +318,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     }
   }
   // SIMD Roe/MSW derive density and enthalpy from temperature, pressure and velocity.
-  const bool simd = o.scheme == FluxScheme::Roe || o.scheme == FluxScheme::Msw;
+  const bool simd = !o.lowMachCorrection && (o.scheme == FluxScheme::Roe || o.scheme == FluxScheme::Msw);
   o.reconVars = o.muscl ? (simd ? 1u : 3u) : 0u;
   if (o.muscl || o.musclTurb) o.reconstruction = gradientMethod(config->GetKind_Gradient_Method_Recon());
   o.gradient = viscous ? gradientMethod(config->GetKind_Gradient_Method()) : o.reconstruction;
@@ -299,7 +332,9 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   }
   mesh.volume.resize(o.points);
   auto uses = [&](Limiter::Kind kind) { return o.flowLimiter.kind == kind || o.turbLimiter.kind == kind; };
-  if (turb || uses(Limiter::Kind::Wall)) mesh.distance.resize(o.points);
+  if (turb || uses(Limiter::Kind::Wall) || o.dissipation == RoeDissipation::FD ||
+      o.dissipation == RoeDissipation::FDDucros) mesh.distance.resize(o.points);
+  if (o.dissipation == RoeDissipation::NTS || o.ducros()) mesh.maxLength.resize(o.points);
   if (uses(Limiter::Kind::Sharp)) mesh.sharp.resize(o.points);
   if (o.scheme == FluxScheme::Msw || o.scheme == FluxScheme::Jst || o.scheme == FluxScheme::JstKe)
     mesh.physical.resize(o.points);
@@ -308,6 +343,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   for (unsigned i = 0; i < o.points; ++i) {
     if (!mesh.coord.empty()) std::copy_n(geometry->nodes->GetCoord(i), dim, mesh.coord.data() + size_t(i) * dim);
     if (!mesh.distance.empty()) mesh.distance[i] = geometry->nodes->GetWall_Distance(i);
+    if (!mesh.maxLength.empty()) mesh.maxLength[i] = geometry->nodes->GetMaxLength(i);
     if (!mesh.sharp.empty()) mesh.sharp[i] = geometry->nodes->GetSharpEdge_Distance(i);
     if (turb) {
       if (o.sst) mesh.blend[i] = aux->GetNodes()->GetF1blending(i);
@@ -341,8 +377,9 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       if (config->GetMarker_All_Monitoring(m))
         SU2_MPI::Error("CUDA_FLOW does not support monitored periodic markers.", CURRENT_FUNCTION);
     }
-    const bool solid = viscous ? (kind == HEAT_FLUX || kind == ISOTHERMAL || kind == HEAT_TRANSFER)
-                               : kind == EULER_WALL;
+    const bool noSlip = viscous && (kind == HEAT_FLUX || kind == ISOTHERMAL || kind == HEAT_TRANSFER);
+    const bool solid = noSlip || kind == EULER_WALL;
+    o.slip |= kind == EULER_WALL || kind == SYMMETRY_PLANE;
     const bool supersonicInlet = kind == SUPERSONIC_INLET;
     const bool supersonicOutlet = kind == SUPERSONIC_OUTLET;
     const bool open = kind == INLET_FLOW || kind == OUTLET_FLOW || supersonicInlet || supersonicOutlet;
@@ -351,9 +388,9 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
                   config->GetKind_Inlet() != INLET_TYPE::MASS_FLOW)))
       SU2_MPI::Error("CUDA_FLOW supports compressible TOTAL_CONDITIONS, MASS_FLOW and supersonic inlets and "
                      "pressure or supersonic outlets without species or inlet files.", CURRENT_FUNCTION);
-    if (!solid && !open && kind != FAR_FIELD && !periodic && (viscous || kind != SYMMETRY_PLANE))
+    if (!solid && !open && kind != FAR_FIELD && !periodic && kind != SYMMETRY_PLANE)
       SU2_MPI::Error("Unsupported CUDA_FLOW boundary. See Docs/GPU.md.", CURRENT_FUNCTION);
-    if (viscous && solid) {
+    if (noSlip) {
       if (config->GetMarker_All_PyCustom(m) || config->GetWallRoughnessProperties(tag).first != WALL_TYPE::SMOOTH)
         SU2_MPI::Error("CUDA_FLOW requires smooth stationary walls with prescribed thermal data.", CURRENT_FUNCTION);
       if (aux && !turb) {
@@ -384,7 +421,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       face.node = vertex->GetNode();
       face.monitor = monitoring[m];
       face.wall = solid || kind == SYMMETRY_PLANE;
-      face.noSlip = viscous && solid;
+      face.noSlip = noSlip;
       std::copy_n(vertex->GetNormal(), dim, face.normal);
       std::copy_n(geometry->nodes->GetCoord(face.node), dim, face.coord);
       using B = su2gpu::Boundary;
@@ -642,7 +679,7 @@ void CEulerGPU::PrepareOutput(CSolver** solvers, bool final) {
   auto* nodes = flow.GetNodes();
   device->Download(nodes->GetSolution().data(), &flow.LinSysRes[0], dt.data(),
                    aux ? aux->GetNodes()->GetSolution().data() : nullptr, aux ? &aux->LinSysRes[0] : nullptr,
-                   turb ? eddy.data() : nullptr);
+                   turb ? eddy.data() : nullptr, dissipation.empty() ? nullptr : dissipation.data());
   if (aux) {
     const double ratio = !turb ? config->GetCFLRedCoeff_Species() :
                          config->GetTimeIter() ? 1.0 : config->GetCFLRedCoeff_Turb();
@@ -655,6 +692,8 @@ void CEulerGPU::PrepareOutput(CSolver** solvers, bool final) {
   /*--- Refresh derived fields for SU2's existing output writers only. ---*/
   flow.Preprocessing(geometry, solvers, config, MESH_0, NO_RK_ITER, RUNTIME_FLOW_SYS, true);
   if (viscous) {
+    // Host preprocessing has no access to the previous sweep's gradients.
+    for (size_t i = 0; i < dissipation.size(); ++i) nodes->SetRoe_Dissipation(i, dissipation[i]);
     flow.Pressure_Forces(geometry, config);
     flow.Friction_Forces(geometry, config);
     return;

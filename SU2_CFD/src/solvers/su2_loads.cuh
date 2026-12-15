@@ -22,7 +22,7 @@ __global__ void sumLoads(Options o, const Face* faces, const State<D>* states, L
   /*--- Group 0 is total, group 1 is pressure and group 2 is viscous. ---*/
   loads += blockIdx.y * (o.monitors + 1);
   const double pressure = blockIdx.y == 2 ? 0.0 : -(states[face.node].p - o.pInf) / o.forceRef;
-  const double* shear = traction && blockIdx.y != 1 ? traction + size_t(index) * D : nullptr;
+  const double* shear = traction && face.noSlip && blockIdx.y != 1 ? traction + size_t(index) * D : nullptr;
   const double fx = pressure * face.normal[0] + (shear ? shear[0] : 0.0);
   const double fy = pressure * face.normal[1] + (shear ? shear[1] : 0.0);
 

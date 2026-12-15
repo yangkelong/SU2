@@ -160,13 +160,13 @@ __device__ inline void swFlux(const State<D>& l, const State<D>& r, const double
   if constexpr (Modified) {
     const double dp = fmax(sensorL, sensorR) - o.mswAlpha * 0.06;
     const double sign = dp > 0.0 ? 1.0 : -1.0;
-    w = fallback ? 0.0 : 0.25 * (1.0 - sign * (1.0 - exp(-100.0 * fabs(dp))));
+    w = fallback && !o.lowMachCorrection ? 0.0 : 0.25 * (1.0 - sign * (1.0 - exp(-100.0 * fabs(dp))));
   }
   const double onemw = 1.0 - w;
   SWSplitState<D> left, right;
   left.rho = onemw * l.rho + w * r.rho;
   right.rho = onemw * r.rho + w * l.rho;
-  if constexpr (Modified && Interior) {
+  if (Modified && Interior && !o.lowMachCorrection) {
     // CPU SIMD MSW averages temperatures before taking the square root.
     const double tl = l.p / l.rho, tr = r.p / r.rho;
     left.a = sqrt(o.gamma * (onemw * tl + w * tr));

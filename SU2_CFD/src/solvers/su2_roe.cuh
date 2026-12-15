@@ -83,8 +83,9 @@ struct RoeWaves {
  * Add the result to the left residual and subtract it from the right residual. ---*/
 template <int Dim>
 __device__ inline void roe(const State<Dim>& left, const State<Dim>& right, const double* normal, double gamma,
-                           double kappa, double entropyFix, double* flux) {
-  const RoeWaves<Dim> waves(left, right, normal, gamma, kappa, entropyFix);
+                           double kappa, double entropyFix, double* flux, double weight = 1.0) {
+  RoeWaves<Dim> waves(left, right, normal, gamma, kappa, entropyFix);
+  waves.scale *= weight;
   double jump[Dim + 2], diss[Dim + 2];
   double massL = 0.0, massR = 0.0;
   jump[0] = right.rho - left.rho;
@@ -139,11 +140,16 @@ __device__ inline void inviscidJacobian(const State<Dim>& state, const double* n
  * the characteristic exterior state fixed. Both paths scale dissipation by 1-kappa. ---*/
 template <int Dim>
 __device__ inline void roeJacobian(const State<Dim>& left, const State<Dim>& right, const double* normal,
-                                   double gamma, double kappa, double entropyFix, double* jacLeft, double* jacRight) {
+                                   double gamma, double kappa, double entropyFix, double* jacLeft, double* jacRight,
+                                   double weight = 1.0, bool scalarScheme = false) {
   constexpr int N = Dim + 2;
-  const RoeWaves<Dim> waves(left, right, normal, gamma, kappa, entropyFix);
-  inviscidJacobian(left, normal, gamma, jacRight ? kappa : 0.5, jacLeft);
-  if (jacRight) inviscidJacobian(right, normal, gamma, kappa, jacRight);
+  RoeWaves<Dim> waves(left, right, normal, gamma, kappa, entropyFix);
+  // LOW_MACH_CORR selects scalar CUpwRoe_Flow on the CPU. Only the SIMD
+  // scheme also scales the approximate Jacobian by the sensor.
+  if (!scalarScheme) waves.scale *= weight;
+  const double central = jacRight && !scalarScheme ? kappa : 0.5;
+  inviscidJacobian(left, normal, gamma, central, jacLeft);
+  if (jacRight) inviscidJacobian(right, normal, gamma, central, jacRight);
   #pragma unroll
   for (int col = 0; col < N; ++col) {
     double basis[N] = {}, diss[N];

@@ -44,11 +44,13 @@ struct Mesh {
   std::vector<Face> faces;
   std::vector<unsigned> row, boundary;
   std::vector<int> incident;
-  std::vector<double> volume, coord, distance, sharp, scalar, eddy, blend;
+  std::vector<double> volume, coord, distance, sharp, maxLength, scalar, eddy, blend;
 };
 
 enum class Gradient { GreenGauss, LeastSquares, Weighted };
 enum class FluxScheme { Roe, Ausm, AusmUp, Hllc, Sw, Msw, Jst, JstKe };
+
+enum class RoeDissipation { Standard, FD, NTS, FDDucros, NTSDucros };
 
 struct Limiter {
   enum class Kind { None, VanAlbada, Venkat, Wang, Barth, R3, R4, R5, Sharp, Wall };
@@ -61,6 +63,12 @@ struct Limiter {
 struct Options {
   Gradient gradient, reconstruction;
   FluxScheme scheme;
+  RoeDissipation dissipation;
+  bool lowMachCorrection, lowMachPreconditioner, slip, outputDissipation;
+  double betaMax, desConstant, invTimeScale;
+  bool ducros() const {
+    return dissipation == RoeDissipation::FDDucros || dissipation == RoeDissipation::NTSDucros;
+  }
   unsigned reconVars;  // extra pressure, and for non-SIMD schemes density and enthalpy
   double mach, mswAlpha, jst2, jst4, jstFix, jstStretch;
   unsigned points, edges, faces, monitors, steps, scalars;
@@ -102,7 +110,8 @@ class DeviceEuler {
   virtual ~DeviceEuler() = default;
   virtual void Step(Report& report, Loads* loads, ScalarReport* extra, double* buffet, bool pastLimit) = 0;
   virtual void EndTimeStep() = 0;
-  virtual void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes, double* eddy) const = 0;
+  virtual void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes,
+                        double* eddy, double* dissipation) const = 0;
 };
 
 std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Options& options, const double* solution);
@@ -118,7 +127,7 @@ class CEulerGPU {
   std::unique_ptr<su2gpu::DeviceEuler> device;
   std::vector<su2gpu::Loads> loads;
   std::vector<int> monitoring;
-  std::vector<double> dt, eddy, buffet;
+  std::vector<double> dt, eddy, buffet, dissipation;
 
  public:
   CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config);

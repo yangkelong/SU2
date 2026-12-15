@@ -9,7 +9,8 @@
 /*--- K = 0 transfers the conservative state, K = -1 transfers turbulence
  * variables and eddy viscosity, K > 0 transfers a block Krylov direction.
  * Periodic faces exchange flow rows (-2), solved states (-3), turbulence
- * rows (-4) and solved turbulence variables (-5) only for paired points. ---*/
+ * rows (-4) and solved turbulence variables (-5) only for paired points.
+ * K = -6 sends only the Ducros maximum to immediate neighbors. ---*/
 template <int K, bool Pack, int D>
 __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> v, double* buffer, Options o) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -21,6 +22,9 @@ __global__ void exchangeFields(unsigned count, const unsigned* indices, View<D> 
       if constexpr (Pack) values[i * K + k] = v.localZ[j * K + k];
       else v.localZ[j * K + k] = values[i * K + k];
     }
+  } else if constexpr (K == -6) {
+    if constexpr (Pack) buffer[i] = v.sensor[j];
+    else v.sensor[j] = buffer[i];
   } else if constexpr (K == -4) {
     const auto n = o.scalars;
     auto* values = buffer + i * (n + (o.steps ? n * n : 0));
@@ -260,6 +264,7 @@ class PartitionedEuler final : public DeviceEuler {
       if (o.periodic) local.periodicNode.push_back(mesh.periodicNode[j]);
       if (!mesh.distance.empty()) local.distance.push_back(mesh.distance[j]);
       if (!mesh.sharp.empty()) local.sharp.push_back(mesh.sharp[j]);
+      if (!mesh.maxLength.empty()) local.maxLength.push_back(mesh.maxLength[j]);
       if (o.scalars) {
         local.eddy.push_back(mesh.eddy[j]);
         if (o.sst) local.blend.push_back(mesh.blend[j]);
@@ -479,6 +484,7 @@ class PartitionedEuler final : public DeviceEuler {
     if constexpr (K == 0) bytes = N * sizeof(double);
     if constexpr (K == -2) bytes = (N + 1 + (global.steps ? N * N : 0)) * sizeof(double);
     if constexpr (K == -3) bytes = N * sizeof(double);
+    if constexpr (K == -6) bytes = sizeof(double);
     if constexpr (K == -4) bytes = global.scalars * (1 + (global.steps ? global.scalars : 0)) * sizeof(double);
     each([&](unsigned p, Solver& local) {
       auto& link = links[p];
@@ -486,7 +492,7 @@ class PartitionedEuler final : public DeviceEuler {
       gpuErrChk(cudaStreamWaitEvent(link.comm, link.ready, 0));
       for (const auto& x : transfers) {
         if (x.source != p) continue;
-        const unsigned count = K > 0 ? x.adjacent : K <= -2 ? x.paired : x.count;
+        const unsigned count = (K > 0 || K == -6) ? x.adjacent : K <= -2 ? x.paired : x.count;
         if (!count) continue;
         exchangeFields<K, true><<<blocks(count), threads, 0, link.comm>>>(count, x.send, local.v, x.outgoing, local.o);
         gpuErrChk(cudaStreamWaitEvent(link.comm, links[x.dest].consumed, 0));
@@ -499,7 +505,7 @@ class PartitionedEuler final : public DeviceEuler {
       auto& link = links[p];
       for (const auto& x : transfers) {
         if (x.dest != p) continue;
-        const unsigned count = K > 0 ? x.adjacent : K <= -2 ? x.paired : x.count;
+        const unsigned count = (K > 0 || K == -6) ? x.adjacent : K <= -2 ? x.paired : x.count;
         if (!count) continue;
         gpuErrChk(cudaStreamWaitEvent(local.stream, links[x.source].sent, 0));
         exchangeFields<K, false><<<blocks(count), threads, 0, local.stream>>>(count, x.receive, local.v, x.incoming, local.o);
@@ -611,6 +617,10 @@ class PartitionedEuler final : public DeviceEuler {
 
  public:
   void Step(Report& report, Loads* output, ScalarReport* extra, double* buffet, bool pastLimit) override {
+    if (global.ducros()) {
+      each([](unsigned, Solver& part) { part.prepareDissipation(); });
+      exchange<-6>();
+    }
     if (global.wang() && !pastLimit) {
       // Flow primitives plus at most two turbulence variables. No halo duplicates.
       static_assert(2 * (D + 6) <= pitch);
@@ -659,16 +669,18 @@ class PartitionedEuler final : public DeviceEuler {
     gpuErrChk(cudaSetDevice(originalDevice));
   }
 
-  void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes, double* eddy) const override {
+  void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes,
+                double* eddy, double* dissipation) const override {
     // Restore SU2 ordering only when output is requested. Reuse a single
     // partition-sized host buffer, with no scatter on the iteration path.
     const size_t stride = (size_t(global.points) + global.devices - 1) / global.devices;
     const auto ns = global.scalars;
     std::vector<double> state(stride * N), res(stride * N), time(stride);
     std::vector<double> turb(stride * ns), turbRes(stride * ns), mu(eddy ? stride : 0);
+    std::vector<double> sensor(dissipation ? stride : 0);
     for (unsigned p = 0; p < global.devices; ++p) {
       gpuErrChk(cudaSetDevice(p));
-      partitions[p]->Download(state.data(), res.data(), time.data(), turb.data(), turbRes.data(), mu.data());
+      partitions[p]->Download(state.data(), res.data(), time.data(), turb.data(), turbRes.data(), mu.data(), sensor.data());
       const size_t first = begin(p);
       for (size_t i = 0; i < partitions[p]->o.points; ++i) {
         const size_t j = order[first + i];
@@ -680,6 +692,7 @@ class PartitionedEuler final : public DeviceEuler {
           std::copy_n(turbRes.data() + i * ns, ns, scalarRes + j * ns);
         }
         if (eddy) eddy[j] = mu[i];
+        if (dissipation) dissipation[j] = sensor[i];
       }
     }
     gpuErrChk(cudaSetDevice(originalDevice));

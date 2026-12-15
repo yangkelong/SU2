@@ -4558,7 +4558,11 @@ void CGeometry::ComputeWallDistance(const CConfig* const* config_container, CGeo
       // A zero-filled distance would suppress reconstruction throughout the mesh.
       const bool wallLimiter = (kindSolver == MAIN_SOLVER::EULER || kindSolver == MAIN_SOLVER::NAVIER_STOKES) &&
                                config_container[iZone]->GetKind_SlopeLimit_Flow() == LIMITER::WALL_DISTANCE;
-      if (wallLimiter || kindSolver == MAIN_SOLVER::RANS || kindSolver == MAIN_SOLVER::INC_RANS ||
+      // The FD shielding function also needs a distance in laminar Navier-Stokes.
+      const auto diss = config_container[iZone]->GetKind_RoeLowDiss();
+      const bool fd = kindSolver == MAIN_SOLVER::NAVIER_STOKES &&
+                      config_container[iZone]->GetKind_Upwind_Flow() == UPWIND::ROE && (diss == FD || diss == FD_DUCROS);
+      if (fd || wallLimiter || kindSolver == MAIN_SOLVER::RANS || kindSolver == MAIN_SOLVER::INC_RANS ||
           kindSolver == MAIN_SOLVER::DISC_ADJ_RANS || kindSolver == MAIN_SOLVER::DISC_ADJ_INC_RANS ||
           kindSolver == MAIN_SOLVER::FEM_LES || kindSolver == MAIN_SOLVER::FEM_RANS) {
         wallDistanceNeeded[iZone] = true;

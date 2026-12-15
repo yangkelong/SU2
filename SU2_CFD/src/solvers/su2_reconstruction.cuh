@@ -244,8 +244,9 @@ __device__ State<D> extrapolate(Options o, View<D> v, size_t i, size_t j) {
 template <int D>
 __device__ bool reconstruct(Options o, View<D> v, size_t e, State<D>& l, State<D>& r) {
   const auto& edge = v.edges[e];
-  const auto a = extrapolate(o, v, edge.left, edge.right);
-  const auto b = extrapolate(o, v, edge.right, edge.left);
+  auto a = extrapolate(o, v, edge.left, edge.right);
+  auto b = extrapolate(o, v, edge.right, edge.left);
+  if (o.lowMachCorrection && a.p > 0 && a.rho > 0 && b.p > 0 && b.rho > 0) correctLowMach(o, a, b);
   const double ratio = sqrt(fabs(b.rho / a.rho));
   double speed2 = 0;
   for (int d = 0; d < D; ++d) {

@@ -92,7 +92,7 @@ __global__ void gradients(Options o, View<D> v, int active) {
 }
 
 template <int D>
-__global__ void correctWallGradients(Options o, View<D> v) {
+__global__ void correctWallGradients(Options o, View<D> v, int active) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.stencil) return;
   const int width = D + 1 + o.scalars + o.reconVars;
@@ -100,7 +100,7 @@ __global__ void correctWallGradients(Options o, View<D> v) {
    * velocity, and remove mixed normal/tangent velocity derivatives. ---*/
   auto* g = v.grad + i * width * D;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
-    if (!v.faces[a].wall) continue;
+    if (v.faces[a].kind != Boundary::Slip) continue;
     const auto* n = v.faces[a].unit;
     double gn[D]{}, ng[D]{}, ngn = 0;
     for (int k = 0; k < D; ++k) {
@@ -113,7 +113,7 @@ __global__ void correctWallGradients(Options o, View<D> v) {
     for (int k = 0; k < D; ++k)
       for (int d = 0; d < D; ++d)
         g[k * D + d] += (2 * n[k] * ngn - gn[k]) * n[d] - n[k] * ng[d];
-    for (int k = D; k < width; ++k) {
+    for (int k = D; k < active; ++k) {
       double dot = 0;
       for (int d = 0; d < D; ++d) dot += g[k * D + d] * n[d];
       for (int d = 0; d < D; ++d) g[k * D + d] -= dot * n[d];

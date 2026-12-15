@@ -34,6 +34,7 @@
 #include "../../include/fluid/CPengRobinson.hpp"
 #include "../../include/fluid/CDataDrivenFluid.hpp"
 #include "../../include/fluid/CCoolProp.hpp"
+#include "../../include/numerics/flow/convection/ducros.hpp"
 #include "../../include/numerics_simd/CNumericsSIMD.hpp"
 #include "../../include/limiters/CLimiterDetails.hpp"
 #include "../../include/output/COutput.hpp"
@@ -2480,7 +2481,8 @@ void CEulerSolver::SetUpwind_Ducros_Sensor(CGeometry *geometry, CConfig *config)
       su2double Ducros_j = 0.0;
 
       if (config->GetKind_RoeLowDiss() == FD_DUCROS) {
-        Ducros_j = -uixi / (fabs(uixi) + Omega + 1e-20);
+        Ducros_j = SU2Numerics::FDCompression<su2double>(uixi, Omega, nodes->GetVelocity2(jPoint),
+                                                        geometry->nodes->GetMaxLength(jPoint));
       }
       else if (config->GetKind_RoeLowDiss() == NTS_DUCROS) {
         Ducros_j = pow(uixi,2.0) /(pow(uixi,2.0)+ pow(Omega,2.0) + 1e-20);

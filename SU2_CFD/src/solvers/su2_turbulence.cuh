@@ -217,7 +217,7 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
   bool wall = false;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
-    if (face.kind == Boundary::Periodic) continue;
+    if (face.kind == Boundary::Periodic || face.kind == Boundary::Slip) continue;
     if (face.noSlip) {
       wall = true;
       continue;
