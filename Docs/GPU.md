@@ -31,6 +31,7 @@ python3 TestCases/cuda_regression.py build-gpu/SU2_CFD/src/SU2_CFD --threads 4
 
 ```bash
 python3 TestCases/cuda_flow_regression.py build-gpu/SU2_CFD/src/SU2_CFD
+python3 TestCases/cuda_low_mach_regression.py build-gpu/SU2_CFD/src/SU2_CFD --gpus 1
 out=$(mktemp -d)
 mkdir "$out/airfoil" "$out/box"
 cp QuickStart/inv_NACA0012_cuda.cfg QuickStart/mesh_NACA0012_inv.su2 "$out/airfoil/"
@@ -49,19 +50,35 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 | --- | --- | --- |
 | 可压缩无黏流 `EULER` | 六种迎风或两种中心格式，显式 Euler 或隐式 Euler。隐式用 FGMRES 和块 Jacobi，1 到 32 步，无嵌套求解 | 滑移壁、对称、远场、总状态或质量流量入口、静压出口和超声速进出口。定常还支持一对平移或旋转周期面。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
 | 不可压缩无黏流 `INC_EULER` | 常密度、人工可压缩法，`KIND_INCOMP_SYSTEM= DENSITY_BASED`，一阶 FDS，显式 Euler，关闭能量方程 | 滑移壁、对称、远场。[不可压缩箱体](../QuickStart/inc_euler_box_cuda.cfg) |
-| 可压缩层流 `NAVIER_STOKES` | 六种迎风或两种中心格式，Green–Gauss 或加权最小二乘原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。定常支持一对平移或旋转周期面。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
-| 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。定常支持一对平移或旋转周期面。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
-| 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。定常支持一对平移或旋转周期面。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
+| 可压缩层流 `NAVIER_STOKES` | 六种迎风或两种中心格式，Green–Gauss 或加权最小二乘原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 对称面、滑移壁、光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。定常支持一对平移或旋转周期面。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
+| 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 对称面、滑移壁、光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。定常支持一对平移或旋转周期面。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
+| 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 对称面、滑移壁、光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。定常支持一对平移或旋转周期面。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
 | 无反应多组分 `NAVIER_STOKES` + `SPECIES_TRANSPORT` | 层流速度场驱动 1 到 8 个被动质量分数，标量一阶迎风、常扩散率和显式 Euler，无质量分数裁剪。剩余组分由 1 减去已输运质量分数之和确定 | 壁面零组分通量、远场给定质量分数。[两个输运方程的示例](../QuickStart/species_box_cuda.cfg) |
 
-### 入口、出口和热壁面
+### 低马赫数与 Roe 耗散
+
+[低马赫数 SST 箱体](../QuickStart/rans_sst_low_mach_cuda.cfg)使用内置网格，来流马赫数为 0.1。底面为绝热无滑移壁，两侧为对称面。下面三项可以独立启用，也可以按示例组合使用。
+
+| 配置 | GPU 路径 | 适用范围 |
+| --- | --- | --- |
+| `LOW_MACH_PREC= YES` | 在隐式伪时间对角块中加入与局部马赫数及 `MAX_ROE_TURKEL_PREC` 有关的修正。物理时间项和 FGMRES 的块 Jacobi 预条件器保持原定义 | 可压缩 Euler、层流、SA 和 SST，要求 `EULER_IMPLICIT` |
+| `LOW_MACH_CORR= YES` | MUSCL 重构后，按两侧马赫数的较大值缩小速度跳跃，保持压力和密度，更新焓 | 上述四类流动的六种迎风格式，要求 `MUSCL_FLOW= YES`，显式和隐式均可 |
+| `ROE_LOW_DISSIPATION` | `NONE` 为标准 Roe。`FD` 用壁距和局部速度梯度计算屏蔽函数，`NTS` 用应变率、涡量和网格尺度控制耗散。`FD_DUCROS`、`NTS_DUCROS` 叠加压缩感知 | 可压缩层流、SA 和 SST，要求 `CONV_NUM_METHOD_FLOW= ROE`。显式和隐式均可，未加入 LES 或 DES 湍流模型 |
+
+[设备端实现](../SU2_CFD/src/solvers/su2_low_mach.cuh)将内部边的 Roe 耗散权重下限设为 0.05。使用 Ducros 时，多卡仅需为此额外交换第一层邻点的传感器最大值。输出节点混合函数时，把 `ROE_DISSIPATION` 加入 `VOLUME_OUTPUT`。如需写入 ASCII 重启文件，还要设置 `WRT_RESTART_COMPACT= NO`。节点函数与最后施加在边上的耗散权重含义不同。
+
+CPU 和 GPU 对层流 FD 都计算黏性壁距。没有黏性壁且壁距为零时，FD 保留标准 Roe 耗散。两端的 [FD_DUCROS 压缩判据](../SU2_CFD/include/numerics/flow/convection/ducros.hpp)忽略局部速度变化量处于双精度舍入范围的压缩信号，以免均匀流误触发阈值。
+
+低马赫数预处理可能需要更多线性迭代。马赫数 0.08、零侧滑角的 Euler 箱体把 `LINEAR_SOLVER_ITER` 从 6 提高到 32 后，通过了 CPU 与 GPU 的逐步对照。建议同时查看线性残差和流动残差。多卡验证时，让 `CUDA_VISIBLE_DEVICES` 包含四张卡，并将上方回归命令的参数改为 `--gpus 1 2 4`。
+
+### 对称面、滑移壁、进出口和热壁面
 
 可压缩 Euler、层流、SA 和 SST 允许在同一网格上组合远场、入口和出口。[通道示例](../QuickStart/navier_stokes_channel_cuda.cfg)同时演示总状态入口、静压出口和等温底壁。
 
 | 标记 | 输入及实现 |
 | --- | --- |
 | `MARKER_FAR` | 基于来流和局部特征量的远场。不可压缩无黏流使用 FDS |
-| `MARKER_EULER`、`MARKER_SYM` | 无黏流的滑移壁和对称面。黏性流暂不接受这两类标记 |
+| `MARKER_EULER`、`MARKER_SYM` | Euler、层流、SA 和 SST 均投影法向动量和残差，隐式时也投影矩阵行。对称面不计壁面载荷，滑移壁可监测压力载荷。两者均不施加无滑移热壁条件 |
 | `MARKER_INLET` | `INLET_TYPE= TOTAL_CONDITIONS`，给定总温、总压和方向，方向归一化或使用内法向。由内部特征量恢复静态量，SA、SST 使用入口湍流参数 |
 | `MARKER_INLET` | `INLET_TYPE= MASS_FLOW`，给定密度、速度大小和方向。压力由内部声学特征量恢复。支持 `INLET_USE_NORMAL= YES` |
 | `MARKER_OUTLET` | 给定静压，亚声速时由内部熵和特征量构造出口状态，超声速时采用内部状态。湍流量从内部外推 |
@@ -198,14 +215,14 @@ python3 TestCases/cuda_limiter_regression.py build-gpu/SU2_CFD/src/SU2_CFD --gpu
 
 1. [CFluidIteration::Solve](../SU2_CFD/src/iteration/CFluidIteration.cpp) 在预处理后创建 [CEulerGPU](../SU2_CFD/src/solvers/CEulerGPU.cpp)。主机将网格打包为边表、按节点排列的有符号邻边索引、控制体积和边界顶点表。保留角点处的标记顺序、修正后的对称面法向和力矩参考点。网格和初始守恒量仅上传一次。
 2. [CEulerGPU.cu](../SU2_CFD/src/solvers/CEulerGPU.cu) 为二维及三维分别实例化显式和隐式内核，单卡录制完整单步 CUDA Graph，多卡录制本地更新或组装部分。每个分区按所选格式对每条内边计算一次通量与谱半径，隐式时还计算两侧的分块导数。节点线程按边方向累加，避免全场残差原子加。
-3. [边界算子](../SU2_CFD/src/solvers/su2_bc.cuh) 先加入远场和进出口特征通量，再对滑移壁和对称面的法向动量、残差与矩阵行作投影。每个节点计算本地伪时间步。隐式路径给对角块加上体积除以时间步，构建块 Jacobi 逆。矩阵向量乘法直接读取边导数，投影非对角乘积，不必再复制一份稀疏矩阵。
+3. [边界算子](../SU2_CFD/src/solvers/su2_bc.cuh) 先加入远场和进出口特征通量，再对滑移壁和对称面的法向动量、残差与矩阵行作投影。每个节点计算本地伪时间步。隐式路径给对角块加上伪时间项，再构建块 Jacobi 逆。矩阵向量乘法直接读取边导数，投影非对角乘积，不必再复制一份稀疏矩阵。
 4. [FGMRES](../SU2_CFD/src/solvers/su2_krylov.cuh) 从零初值开始，预条件、矩阵向量乘法、点积归约、正交化、Givens 旋转、停止判断和回代均在 GPU 上。单卡图按最大迭代数录制，达到阈值后的剩余内核读取设备标志并跳过运算。显式模式直接推进。隐式模式按密度和内能变化限制更新量，再恢复原始变量。遇到非物理状态或求解失败时终止，建议先降低 CFL。
 5. [两阶段归约](../SU2_CFD/src/solvers/su2_report.cuh) 计算更新前的残差 RMS、最大值及位置和时间步极值。[壁面载荷](../SU2_CFD/src/solvers/su2_loads.cuh) 使用更新后的压力计算各监控面和总气动力、力矩。CPU 每步接收一份报告和每个监控面及总计的系数，由原有 SU2 监控器处理历史记录及外层停机条件。
 6. 非定常算例在每个物理步结束时，定常算例仅在命中输出频率或退出求解时下载流场、残差、本地时间步及启用的标量。主机端刷新写文件需要的原始变量和压力系数缓存。下一步仍读取显存中的流场，无需重新上传。频繁写全场文件会增加主机同步和 I/O 时间。
 
 新增模型共用上述网格打包、图调度和归约框架。[输运算子](../SU2_CFD/src/solvers/su2_transport.cuh) 在设备上归约最大速度以设置人工可压缩系数。黏性计算保留节点梯度，时间步同时受对流和扩散谱半径限制。壁面牵引力、压力和总载荷分别归约，主机接收各监控面的系数和分离指标。SA、SST 和被动组分方程在流动更新后读取新流场。更新后的涡黏度用于下一步。标量 RMS 和最大值在设备上归约。写文件时主机刷新输出缓存，GPU 内部的状态继续用于下一步。
 
-[MUSCL 重构](../SU2_CFD/src/solvers/su2_reconstruction.cuh) 沿边投影节点梯度。`ROE`、`MSW` 从温度和压力恢复密度并修正焓，其余迎风格式直接重构速度、压力、密度和焓。滑移壁和对称面先修正梯度。重构压力、密度或 Roe 声速平方无效时，对应边至少 20 步使用一阶值，Roe 还会增强熵修正。黏性项和谱半径继续使用节点值。隐式矩阵包括黏性应力、热传导、应力做功和远场边界的近似导数，无滑移壁的动量行施加强约束。
+[MUSCL 重构](../SU2_CFD/src/solvers/su2_reconstruction.cuh) 沿边投影节点梯度。关闭 `LOW_MACH_CORR` 时，`ROE`、`MSW` 从温度和压力恢复密度并修正焓。其余迎风格式以及启用低马赫数修正的迎风格式直接重构速度、压力、密度和焓。滑移壁和对称面先修正梯度。重构压力、密度或 Roe 声速平方无效时，对应边至少 20 步使用一阶值，关闭 `LOW_MACH_CORR` 的 Roe 还会增强熵修正。黏性项和谱半径继续使用节点值。隐式矩阵包括黏性应力、热传导、应力做功和远场边界的近似导数，无滑移壁的动量行施加强约束。
 
 [湍流推进](../SU2_CFD/src/solvers/su2_turbulence.cuh) 在流动更新后组装 SA 单方程或 SST 的 2×2 耦合块，使用独立的 FGMRES 求解和松弛更新。矩阵与 Krylov 工作区复用流动求解的显存。SA 非对称扩散及 SST 交叉扩散按行方向计算，对角块遵循 SU2 标量求解器的着色或列求和策略。SST 在状态方程中扣除湍动能，在远场焓中计入自由流湍动能，壁面 ω 取决于最近邻距离。更新后重新计算混合函数、涡黏度和下一步所需的热力学量。
 

@@ -1,6 +1,6 @@
 # SU2 GPU 功能覆盖与限制
 
-**核对日期** 2026-12-15 · **分支** `feature/gpu` · **求解器提交** `d4c32a76f5` · **SU2 版本** 8.6.0
+**核对日期** 2026-12-15 · **分支** `feature/gpu` · **求解器提交** `1a3f76621a` · **SU2 版本** 8.6.0
 
 本文适用于 `SU2_CFD` 的双精度 CUDA 驻留求解路径，要求同时设置 `ENABLE_CUDA= YES` 和 `CUDA_FLOW= YES`。适用范围为单区、二维或三维固定网格、直接求解。构建命令、配置示例和性能复现步骤见 [GPU 技术方案](GPU.md)。
 
@@ -99,11 +99,13 @@
 
 | 选项 | 状态 | 作用位置 |
 | --- | :---: | --- |
-| `LOW_MACH_PREC` | ❌ | 低马赫数预处理，调整特征尺度，涉及时间推进和收敛性 |
-| `LOW_MACH_CORR` | ❌ | 对重构后的左右状态作低马赫数修正，再计算对流通量 |
-| `ROE_LOW_DISSIPATION` 的低耗散选项 | ❌ | 调整 Roe 通量中的数值耗散 |
+| `LOW_MACH_PREC` | ✅ | 可压缩 Euler、NS、SA、SST 的隐式伪时间项。迎风和中心格式均可用 |
+| `LOW_MACH_CORR` | ✅ | 同上四类流动的六种迎风格式，要求 `MUSCL_FLOW= YES`。在重构后修正速度并更新焓，支持显式、隐式 |
+| `ROE_LOW_DISSIPATION` | ✅ | NS、SA、SST 的 Roe 通量。`NONE`、`FD`、`NTS`、`FD_DUCROS`、`NTS_DUCROS`，支持显式、隐式 |
 
-这些选项与隐式线性求解中的 Jacobi 预条件器作用于不同阶段。当前 GPU 代码分别实现了 [重构](../SU2_CFD/src/solvers/su2_reconstruction.cuh)、[Roe 通量](../SU2_CFD/src/solvers/su2_roe.cuh) 和 [梯度及黏性输运](../SU2_CFD/src/solvers/su2_transport.cuh)。高阶 DG 未覆盖。
+三项可独立启用，也可按[低马赫数 SST 箱体](../QuickStart/rans_sst_low_mach_cuda.cfg)组合使用。单卡和多卡均在 [GPU](../SU2_CFD/src/solvers/su2_low_mach.cuh) 计算。`LOW_MACH_PREC` 与线性求解的 Jacobi 预条件器可同时使用。`ROE_DISSIPATION` 输出节点混合函数。FD 需要黏性壁距，没有黏性壁且壁距为零时保留标准 Roe 耗散。
+
+❌ 独立通量 `TURKEL_PREC`、`L2ROE`、`LMROE`，高阶 DG 和混合 RANS/LES 模型仍未覆盖。
 
 ## 3. 时间推进与隐式求解
 
@@ -133,7 +135,8 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 | 边界 | 可压缩 Euler | 可压缩层流、SA、SST | 配置与限制 |
 | --- | :---: | :---: | --- |
 | 远场 | ✅ | ✅ | `MARKER_FAR` |
-| 滑移壁、对称面 | ✅ | ❌ | `MARKER_EULER`、`MARKER_SYM` |
+| 对称面 | ✅ | ✅ | `MARKER_SYM`，投影法向动量、残差和隐式矩阵行，修正流动与湍流梯度，不计壁面载荷 |
+| 滑移壁 | ✅ | ✅ | `MARKER_EULER`，与对称面共用流动约束，可监测压力载荷，无壁面摩擦力 |
 | 总状态入口 | ✅ | ✅ | `MARKER_INLET` 配合 `TOTAL_CONDITIONS`，给定总温、总压和方向 |
 | MASS_FLOW 入口 | ✅ | ✅ | 输入密度、速度大小和方向。总质量流率还取决于入口面积与法向速度 |
 | 静压出口 | ✅ | ✅ | `MARKER_OUTLET`，局部超声速时使用内部状态 |
@@ -143,7 +146,7 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 | 平移、旋转周期面 | ⚠️ | ⚠️ | `MARKER_PERIODIC`，仅一对定常匹配面，支持一阶及二阶 |
 
 - **不可压缩 Euler** 支持远场、滑移壁和对称面。**被动组分** 支持远场及零组分通量的黏性壁面。两者均不支持表中的进出口和周期面。
-- **黏性壁面** 仅支持光滑、静止、热条件已知的无滑移壁。配置见[黏性通道](../QuickStart/navier_stokes_channel_cuda.cfg)。
+- **无滑移壁面** 要求壁面光滑、静止且热条件已知。可以和对称面组合。配置见[黏性通道](../QuickStart/navier_stokes_channel_cuda.cfg)。
 - **❌ 未支持的边界** 包括运动壁、粗糙壁、壁面函数、入口剖面文件、非反射边界、Giles 边界、混合平面和滑移网格接口。
 
 ### 周期边界的组合限制
@@ -178,6 +181,14 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 | 外层收敛监控与文件写入 | CPU。定常按输出需求下载全场，非定常每个物理步结束时回传一次全场 |
 
 ## 6. 验证与性能记录
+
+[低马赫数、耗散及对称面回归](../TestCases/cuda_low_mach_regression.py) 在 1、2、4 卡各通过 90 项，共 270 组 CPU/GPU 对照。检查逐步残差、气动力和重启场，每种卡数另对照 13 组节点耗散场，并检查箱体对称面上的法向动量。覆盖斜对称面、滑移壁压力载荷、平移和旋转周期面、SST 双时间步。四卡 Compute Sanitizer 检查 7 组工况，均报告 0 个内存错误。
+
+额外低马赫数对照使用 NS、SA、SST 三维箱体，分别设置马赫数 0.05、0.01 和 0.001。同时开启预处理、重构修正、`FD_DUCROS` 和对称面，采用加权最小二乘、固定 CFL 0.02、FGMRES 最多 32 步。1、2、4 卡共 27 组通过 8 步数值对照。短程测试不能证明长期收敛性。
+
+⚠️ 马赫数 0.08、零侧滑角的三维 Euler 箱体开启 `LOW_MACH_PREC` 后，`LINEAR_SOLVER_ITER= 6` 的两组额外试验逐步对照超差。同一算例仅改变 CPU 线程数，密度最大绝对差也可达 8.94×10⁻⁶。上限提高到 32 后，CPU 线程间差异降至 2.25×10⁻¹¹ 以内，三种卡数都通过原容差。此设置用于该箱体，其他算例请根据线性残差判断。
+
+CPU 与 GPU 同步修正了层流 FD 所需的壁距计算，以及 `FD_DUCROS` 对近似均匀流舍入误差的响应。对显式 NS、SA、SST 箱体的来流马赫数施加一个浮点间隔的扰动，Green–Gauss 下密度最大绝对差从约 1.49×10⁻⁵ 降至 1.12×10⁻¹⁵ 以内。
 
 [通量和梯度回归](../TestCases/cuda_flux_regression.py) 在 1、2、4 卡各通过 181 项，共 543 组 CPU/GPU 对照。检查逐步历史量和重启文件，覆盖二维翼型、三维箱体、超声速进出口、黏性通道、旋转周期 SST 及非定常 SST。相对容差为 `1e-8`，绝对容差为 `1e-12`，RMS 残差先从对数还原。
 
@@ -225,7 +236,7 @@ CPU 为 Xeon Gold 6530 的 8 个物理核，GPU 为 RTX 6000D。两组网格分�
 
 | 优先级 | 建议工作 |
 | --- | --- |
-| P0 | JST、JST-KE、MSW 周期面，非定常与多对周期，Sutherland 黏度，黏性对称面和滑移壁，自适应 CFL |
+| P0 | JST、JST-KE、MSW 周期面，非定常与多对周期，Sutherland 黏度，自适应 CFL |
 | P1 | ILU、LU-SGS 与多重网格，不可压缩黏性流和 RANS，动网格、旋转参考系、双时间步重启 |
 | P2 | 重叠网格、多机多卡、转捩与高保真湍流模拟 |
 
