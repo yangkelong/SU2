@@ -1,10 +1,10 @@
 # SU2 GPU 功能覆盖与限制
 
-**核对日期** 2026-12-15 · **分支** `feature/gpu` · **基准提交** `73194ae7ce` · **SU2 版本** 8.6.0
+**核对日期** 2026-12-15 · **分支** `feature/gpu` · **求解器提交** `e2ceca116d` · **SU2 版本** 8.6.0
 
 本文适用于 `SU2_CFD` 的双精度 CUDA 驻留求解路径，要求同时设置 `ENABLE_CUDA= YES` 和 `CUDA_FLOW= YES`。适用范围为单区、二维或三维固定网格、直接求解。构建命令、配置示例和性能复现步骤见 [GPU 技术方案](GPU.md)。
 
-**选型要点**　可压缩 Euler、层流、SA 和 SST 支持单机多卡、隐式推进与二阶 MUSCL。启用周期面后，只能使用定常一阶格式。不可压缩 Euler 和被动组分输运仅支持单卡定常显式求解。
+**选型要点**　可压缩 Euler、层流、SA 和 SST 支持单机多卡、隐式推进与二阶 MUSCL。定常匹配周期面已支持二阶重构，具体格式见第 4 节。不可压缩 Euler 和被动组分输运仅支持单卡定常显式求解。
 
 | 状态 | 含义 |
 | --- | --- |
@@ -18,14 +18,14 @@
 
 | 模型 | 空间离散 | 推进方式 | 非定常 | 多卡 | 主要条件 |
 | --- | --- | --- | --- | :---: | --- |
-| [可压缩 Euler](../QuickStart/euler_box_cuda.cfg) | 一阶或二阶 Roe | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 标准空气或理想气体 |
-| [可压缩 NS 层流](../QuickStart/navier_stokes_box_cuda.cfg) | 一阶或二阶 Roe | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 常黏度、常 Prandtl 数 |
+| [可压缩 Euler](../QuickStart/euler_box_cuda.cfg) | 六种迎风、两种中心格式 | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 标准空气或理想气体 |
+| [可压缩 NS 层流](../QuickStart/navier_stokes_box_cuda.cfg) | 六种迎风、两种中心格式 | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 常黏度、常 Prandtl 数 |
 | [RANS-SA](../QuickStart/rans_sa_box_cuda.cfg) | 流动和湍流可分别启用二阶 | ✅ 显式、隐式 | ⚠️ 仅双时间步 | ✅ | 标准 SA，`SA_OPTIONS= NONE` |
 | [RANS-SST](../QuickStart/rans_sst_box_cuda.cfg) | 流动和湍流可分别启用二阶 | ✅ 显式、隐式 | ⚠️ 仅双时间步 | ✅ | `V1994m` 或 `V2003m`，无附加修正 |
 | [不可压缩 Euler](../QuickStart/inc_euler_box_cuda.cfg) | 一阶 FDS | ⚠️ 仅显式 | ❌ | ❌ | 常密度、人工可压缩法、关闭能量方程 |
 | [无反应被动组分](../QuickStart/species_box_cuda.cfg) | 组分一阶标量迎风 | ⚠️ 仅显式 | ❌ | ❌ | 仅与可压缩层流组合。输运 1～8 个质量分数，常扩散率，不裁剪，不反馈流体物性 |
 
-可压缩流使用 `STANDARD_AIR` 或 `IDEAL_GAS`。黏性流要求 `GREEN_GAUSS`、`CONSTANT_VISCOSITY` 和 `CONSTANT_PRANDTL`。RANS 的流动、湍流方程必须同时显式或同时隐式，湍流对流格式为 `SCALAR_UPWIND`。
+可压缩流使用 `STANDARD_AIR` 或 `IDEAL_GAS`。黏性流的梯度采用 Green–Gauss 或加权最小二乘，物性要求 `CONSTANT_VISCOSITY` 和 `CONSTANT_PRANDTL`。RANS 的流动、湍流方程必须同时显式或同时隐式，湍流对流格式为 `SCALAR_UPWIND`。
 
 **❌ 未支持的物理模型**
 
@@ -52,12 +52,12 @@
 | 方法 | 状态 | 在求解中的作用 |
 | --- | :---: | --- |
 | Green–Gauss | ✅ | 根据控制体表面积分计算梯度，用于二阶重构和黏性项 |
-| 最小二乘 Least Squares | ❌ | 根据邻点差值拟合节点梯度 |
-| 加权最小二乘 Weighted Least Squares | ❌ | 在拟合中调整不同邻点的权重 |
-| MUSCL 二阶重构 | ⚠️ | 可压缩流动和 SA、SST 可用。不可压缩、组分方程及周期面算例不支持相应二阶重构 |
+| 最小二乘 Least Squares | ⚠️ | 仅 `NUM_METHOD_GRAD_RECON= LEAST_SQUARES`，用于 MUSCL 重构 |
+| 加权最小二乘 Weighted Least Squares | ✅ | 常规梯度和重构梯度均可选 `WEIGHTED_LEAST_SQUARES` |
+| MUSCL 二阶重构 | ⚠️ | 可压缩迎风格式、SA 和 SST 可用，含匹配周期面。不可压缩和组分方程仍为一阶 |
 | 边方向修正黏性梯度 | ✅ | 用于计算牛顿黏性应力和傅里叶热传导 |
 
-`NUM_METHOD_GRAD` 和 `NUM_METHOD_GRAD_RECON` 分别涉及常规梯度和重构梯度。例如，若将来加入加权最小二乘，可保留 Roe 通量，只改变提供给 MUSCL 的梯度。一阶无黏 Roe 直接使用节点状态，不依赖 MUSCL 梯度。即使对流项只用一阶，黏性通量仍需要梯度。
+`NUM_METHOD_GRAD` 和 `NUM_METHOD_GRAD_RECON` 分别涉及常规梯度和重构梯度。两者可以分别设置，例如常规梯度用 Green–Gauss，MUSCL 重构用加权最小二乘。一阶无黏 Roe 直接使用节点状态，不依赖 MUSCL 梯度。即使对流项只用一阶，黏性通量仍需要梯度。
 
 流动限制器支持 `NONE`、`VENKATAKRISHNAN` 和 `VAN_ALBADA_EDGE`。湍流限制器支持前两种。暂不支持重构渐增和提前冻结 Venkatakrishnan 限制器。
 
@@ -69,10 +69,12 @@
 | --- | :---: | --- |
 | Roe | ✅ | 可压缩流的近似黎曼求解器 |
 | FDS | ⚠️ | 当前用于不可压缩 Euler 的通量差分分裂 |
-| JST、JST-KE | ❌ | 中心格式与人工耗散，JST-KE 采用动能保持型中心项 |
-| HLLC | ❌ | 恢复接触波的近似黎曼求解器 |
-| AUSM、AUSM+up | ❌ | 分别处理对流输运和压力通量 |
-| Steger–Warming、改进型 Steger–Warming | ❌ | 通量矢量分裂，SU2 选项为 `SW`、`MSW` |
+| [JST、JST-KE](../SU2_CFD/src/solvers/su2_jst.cuh) | ⚠️ | `JST`、`JST_KE`。中心格式，不使用流动 MUSCL，暂不支持周期面 |
+| [HLLC](../SU2_CFD/src/solvers/su2_hllc.cuh) | ✅ | `HLLC`，含左右星区解析 Jacobian |
+| [AUSM、AUSM+up](../SU2_CFD/src/solvers/su2_ausm.cuh) | ⚠️ | `AUSM`、`AUSMPLUSUP`。后者要求正参考马赫数，隐式只支持默认近似 Jacobian |
+| [Steger–Warming、改进型 Steger–Warming](../SU2_CFD/src/solvers/su2_sw.cuh) | ⚠️ | `SW`、`MSW` 均支持显式和隐式，`MSW` 暂不支持周期面 |
+
+上述八种可压缩格式适用于 Euler、层流、SA 和 SST，支持单机单卡与多卡、显式和隐式 Euler。被动组分算例的流动通量仍限定为 `ROE`。`AUSMPLUSUP2`、`JST_MAT` 和 `USE_ACCURATE_FLUX_JACOBIANS= YES` 的隐式 AUSM+up 未覆盖。
 
 ### 低马赫数处理与耗散控制
 
@@ -119,7 +121,7 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 | 超声速进出口 | ✅ | ✅ | `MARKER_SUPERSONIC_INLET`、`MARKER_SUPERSONIC_OUTLET` |
 | 无滑移绝热壁、指定热流壁 | — | ✅ | `MARKER_HEATFLUX`，零热流为绝热，支持给定积分热量 |
 | 等温壁、对流换热壁 | — | ✅ | `MARKER_ISOTHERMAL`、`MARKER_HEATTRANSFER` |
-| 平移、旋转周期面 | ⚠️ | ⚠️ | `MARKER_PERIODIC`，仅一对定常一阶匹配面 |
+| 平移、旋转周期面 | ⚠️ | ⚠️ | `MARKER_PERIODIC`，仅一对定常匹配面，支持一阶及二阶 |
 
 - **不可压缩 Euler** 支持远场、滑移壁和对称面。**被动组分** 支持远场及零组分通量的黏性壁面。两者均不支持表中的进出口和周期面。
 - **黏性壁面** 仅支持光滑、静止、热条件已知的无滑移壁。配置见[黏性通道](../QuickStart/navier_stokes_channel_cuda.cfg)。
@@ -129,7 +131,7 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 
 ✅ 二维和三维、单卡和跨卡、显式和隐式都支持平移与旋转周期。每个点必须与另一侧的点一一配对，且变换后的坐标相符。求解器合并两侧残差和控制体积，隐式推进还会变换并合并 Jacobian 对角块、求解主动侧和同步被动侧。黏性流和 RANS 同时处理梯度与湍流变量。
 
-- ⚠️ 必须使用定常一阶 Roe，设置 `MUSCL_FLOW= NO`。RANS 还需 `MUSCL_TURB= NO`。
+- ⚠️ 限于定常的 `ROE`、`HLLC`、`AUSM`、`AUSMPLUSUP`、`SW`。可以启用 `MUSCL_FLOW` 和适用的 `MUSCL_TURB`。
 - ❌ 暂不支持非定常周期、多对周期、非匹配网格、指定流向压降或总流量，也不能在周期面监测气动力。
 - 旋转周期描述固定网格中两侧的坐标和物理量变换。旋转参考系、转子运动和旋转机械耦合仍未覆盖。
 
@@ -158,13 +160,28 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 
 ## 6. 验证与性能记录
 
-以下为既有回归记录。大规模计时使用箱体常规边界，周期面的正确性另用小网格验证。
+[通量和梯度回归](../TestCases/cuda_flux_regression.py) 在 1、2、4 卡各通过 181 项，共 543 组 CPU/GPU 对照。检查逐步历史量和重启文件，覆盖二维翼型、三维箱体、超声速进出口、黏性通道、旋转周期 SST 及非定常 SST。相对容差为 `1e-8`，绝对容差为 `1e-12`，RMS 残差先从对数还原。
+
+大规模计时使用箱体常规边界，周期面的正确性另用小网格验证。
 
 - [基础回归](../TestCases/cuda_flow_regression.py)通过 24 项检查。CUDA 单元测试通过 1,757 项断言。
 - [扩展回归](../TestCases/cuda_extended_regression.py)在 1、2、4 卡通过，比较 CPU 与 GPU 的逐步历史量和重启场。覆盖二维、三维旋转周期以及黏性和湍流平移周期。
-- 四卡三维旋转周期 SST 的 Compute Sanitizer 内存检查报告 0 个错误。
+- 四卡 Compute Sanitizer 内存检查覆盖 JST Euler、MSW 二阶 SST 和 HLLC 三维旋转周期 SST，各报告 0 个错误。
 
-### 仅统计求解迭代的强扩展结果
+### 新增通量的百万节点迭代计时
+
+2026-12-15，提交 `e2ceca116d`。三维 Euler 箱体使用 125 × 100 × 80 个节点、969,804 个六面体。固定 CFL 为 3，隐式 FGMRES/Jacobi 最多 8 次线性迭代。每组在共享主机上运行一次，累加全部 20 步的 `FlowIterTime(s)`，包含首步及跨卡同步，排除网格初始化、预处理和输出。
+
+CPU 使用 Xeon Gold 6530 的 8 个物理核（32～39）。GPU 为 RTX 6000D，依次选用 5、4、3、2 号卡。分区策略为 `GRAPH`，实际双卡沿用连续编号，四卡采用图分区。表内时间单位为秒。加速比按同一行 CPU 时间除以 GPU 时间计算，并行效率为单卡时间除以卡数与多卡时间的乘积。
+
+| 方案 | CPU 8 核 | 单卡 | 双卡 | 四卡 | 1 / 2 / 4 卡加速比 | 双卡效率 | 四卡效率 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HLLC + MUSCL + WLS | 12.1608 | 0.7278 | 0.4073 | 0.2923 | 16.71× / 29.85× / 41.61× | 89.33% | 62.25% |
+| JST | 10.0685 | 0.6084 | 0.3598 | 0.1815 | 16.55× / 27.98× / 55.47× | 84.54% | 83.80% |
+
+[计时脚本](../TestCases/cuda_scaling.py) 同时核对每步残差、载荷及线性求解历史。两行采用不同离散格式，仅分别比较各自的 CPU 与 GPU 耗时。固定步数的结果不能推断达到相同误差所需时间。
+
+### 既有 Roe 百万及千万节点强扩展结果
 
 CPU 为 Xeon Gold 6530 的 8 个物理核，GPU 为 RTX 6000D。两组网格分别有 1,000,000 和 10,000,000 个节点，对应 969,804 和 9,860,649 个六面体。均用定常隐式 FGMRES/Jacobi，每次线性求解最多 8 步。
 
@@ -185,7 +202,7 @@ CPU 为 Xeon Gold 6530 的 8 个物理核，GPU 为 RTX 6000D。两组网格分�
 
 | 优先级 | 建议工作 |
 | --- | --- |
-| P0 | 周期面二阶重构、非定常与多对周期，加权最小二乘梯度，Sutherland 黏度，黏性对称面和滑移壁，自适应 CFL |
+| P0 | JST、JST-KE、MSW 周期面，非定常与多对周期，Sutherland 黏度，黏性对称面和滑移壁，自适应 CFL |
 | P1 | ILU、LU-SGS 与多重网格，不可压缩黏性流和 RANS，动网格、旋转参考系、双时间步重启 |
 | P2 | 重叠网格、多机多卡、转捩与高保真湍流模拟 |
 
