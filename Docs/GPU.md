@@ -164,12 +164,31 @@ unset SU2_CUDA_GPUS
 
 | 配置 | 作用与限制 |
 | --- | --- |
-| `MUSCL_FLOW= YES` | 可压缩迎风格式作面值重构。`SLOPE_LIMITER_FLOW` 支持 `NONE`、`VENKATAKRISHNAN` 和 `VAN_ALBADA_EDGE` |
-| `MUSCL_TURB= YES` | SA、SST 的 `SCALAR_UPWIND` 重构。`SLOPE_LIMITER_TURB` 支持 `NONE` 和 `VENKATAKRISHNAN`。组分输运仍为一阶 |
+| `MUSCL_FLOW= YES` | 可压缩迎风格式作面值重构。`SLOPE_LIMITER_FLOW` 可选择全部 10 个选项，含 `NONE` |
+| `MUSCL_TURB= YES` | SA、SST 的 `SCALAR_UPWIND` 重构。`SLOPE_LIMITER_TURB` 与流动方程的选项相同，可独立选择。组分输运仍为一阶 |
 | `NUM_METHOD_GRAD` | 常规梯度可选 `GREEN_GAUSS`、`WEIGHTED_LEAST_SQUARES` |
-| `NUM_METHOD_GRAD_RECON` | 迎风格式重构可另选 `LEAST_SQUARES`、`WEIGHTED_LEAST_SQUARES` 或 `GREEN_GAUSS`。支持 `MUSCL_KAPPA_FLOW` 和 `MUSCL_KAPPA_TURB`，不开启重构渐增，Venkatakrishnan 限制器需在全部迭代内有效 |
+| `NUM_METHOD_GRAD_RECON` | 迎风格式重构可另选 `LEAST_SQUARES`、`WEIGHTED_LEAST_SQUARES` 或 `GREEN_GAUSS`。支持 `MUSCL_KAPPA_FLOW` 和 `MUSCL_KAPPA_TURB`，不开启重构渐增 |
 | `TIME_DISCRE_FLOW= EULER_IMPLICIT` | RANS 同时设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。使用 `LINEAR_SOLVER= FGMRES`、`LINEAR_SOLVER_PREC= JACOBI`、`LINEAR_SOLVER_ITER= 1` 到 `32`，无内层求解器 |
 | `HISTORY_OUTPUT= (ITER, FLOW_ITER_TIME, RMS_RES, LINSOL, AERO_COEFF)` | 同时检查流动和湍流两次求解的迭代数、相对残差以及整步时间 |
+
+[限制器选项表](GPU_Coverage.md#muscl-限制器)列出了每种方法的作用。例如，可对流动方程和 SST 使用不同的限制器。
+
+```ini
+MUSCL_FLOW= YES
+SLOPE_LIMITER_FLOW= VENKATAKRISHNAN_WANG
+MUSCL_TURB= YES
+SLOPE_LIMITER_TURB= VAN_ALBADA_EDGE
+```
+
+对于隐式 SST 配 Barth–Jespersen，建议使用加权最小二乘重构。Green–Gauss 的逐步误差见[敏感性对照记录](GPU_Coverage.md#6-验证与性能记录)。
+
+Wang 方法需要每个变量在全部节点上的极差。每张卡只归约本分区拥有的点，再交换最小值与最大值。多卡沿用分布式 FGMRES 的设备通信缓冲区，显式推进也可使用。尖边距离和壁距在固定网格初始化时准备，GPU 在每次更新节点限制器时应用几何修正。
+
+超过 `LIMITER_ITER` 后，流动节点限制系数冻结，流动边限制器继续生效，湍流输运变量改用无限制重构。可用以下命令核对 CPU 和 GPU 的逐步历史量与重启场。
+
+```bash
+python3 TestCases/cuda_limiter_regression.py build-gpu/SU2_CFD/src/SU2_CFD --gpus 1 2 4
+```
 
 **适用限制**　黏性路径要求 `VISCOSITY_MODEL= CONSTANT_VISCOSITY`、`CONDUCTIVITY_MODEL= CONSTANT_PRANDTL`。RANS 和多组分输运分别可用，当前不支持同时开启。组分不反馈密度、黏度或热物性，未加入化学反应。不可压缩黏性流、SST 的附加修正选项、壁面函数、变黏度、动网格、多区、伴随及多机求解未覆盖。Runge–Kutta、自适应 CFL 和多重网格也不在完整 GPU 路径内。旧的线性求解加速路径单独保留。
 
@@ -281,7 +300,7 @@ done
 
 ### 对照测试
 
-二阶与隐式扩展后的回归脚本共 24 项检查，覆盖二维 NACA0012 和三维箱体，包括无黏二阶、隐式层流、隐式 SA、显式 V1994m、双二阶隐式 V2003m、线性提前收敛和不支持的限制器拒绝测试。20 步隐式 SST 的二维和三维重启场中，ω 的最大绝对差分别为 1.89×10⁻¹⁰ 和 2.13×10⁻¹⁴。二阶隐式 SA 和 SST 三维算例的 Compute Sanitizer memcheck 均为 0 错误。
+二阶与隐式扩展后的回归脚本共 24 项检查，覆盖二维 NACA0012 和三维箱体，包括无黏二阶、隐式层流、隐式 SA、显式 V1994m、双二阶隐式 V2003m、线性提前收敛和 Wang 限制器。20 步隐式 SST 的二维和三维重启场中，ω 的最大绝对差分别为 1.89×10⁻¹⁰ 和 2.13×10⁻¹⁴。二阶隐式 SA 和 SST 三维算例的 Compute Sanitizer memcheck 均为 0 错误。
 
 另对二维 SST 翼型和三维 SA 箱体各做 200 步隐式对照。翼型的流动与湍流重构均用 Venkatakrishnan 限制器，两个 κ 均取 0.25。最终 k、ω 的最大绝对差约为 1.08×10⁻¹⁷ 和 1.31×10⁻¹⁰。箱体仅对 SA 开启二阶重构，最终工作变量最大绝对差约为 7.45×10⁻²⁰。这些测试检查离散实现的一致性，未验证网格收敛阶或工程预测精度。
 
@@ -299,7 +318,7 @@ done
 | 三维箱体，105,105 点，8 线程，单轮总耗时 | 7.24 s | 4.02 s | 40 步含中途输出，逐点守恒量最大绝对差 2.22×10⁻¹⁵，未测收敛时间 |
 
 - 翼型三轮进程耗时依次为 CPU 3.19、3.21、3.19 秒，GPU 0.83、0.85、0.80 秒。末步 CL 为 0.253512858，CD 为 0.03888252867。最后一轮无量纲重启场最大绝对差约 4×10⁻¹⁵。以上为该机及这些配置的结果，不能外推到其他离散、模型或硬件。
-- [回归脚本](../TestCases/cuda_flow_regression.py) 对二维翼型和 819 点三维斜入流箱体各运行 20 步显式和隐式推进，比较每步残差、气动力和最终所有点的守恒量。RMS 从对数恢复后比较，相对容差 1e−8，绝对容差 1e−14，其他字段绝对容差 1e−9。另检查再正交、线性迭代提前停止，以及不支持的 MUSCL 限制器应失败。
+- [回归脚本](../TestCases/cuda_flow_regression.py) 对二维翼型和 819 点三维斜入流箱体各运行 20 步显式和隐式推进，比较每步残差、气动力和最终所有点的守恒量。RMS 从对数恢复后比较，相对容差 1e−8，绝对容差 1e−14，其他字段绝对容差 1e−9。另检查再正交、线性迭代提前停止和 Wang 限制器的全域极差计算。
 - 翼型示例只将 `ITER` 改为 30，使用单线程。Nsight Systems 记录 2,431 次内核执行。首次内核前上传 7 个数组，迭代中主机向设备传输为零。该无黏 Euler 算例仅有一个监控面，每步回传 136 字节状态和 256 字节载荷，共 392 字节。最后一次输出另回传两份 167,456 字节的场和 41,864 字节步长。Compute Sanitizer 的 memcheck 报告 0 错误。
 
 在上述翼型运行目录中可复查。先将迭代上限改为 30，并保持输出频率大于 30。
@@ -327,7 +346,7 @@ GROUP BY copyKind, bytes
 
 | 顺序 | 实施内容 | 主要验收条件 |
 | --- | --- | --- |
-| 1 | 增加更多限制器和带周期面的中心格式，加入自适应 CFL、入口剖面文件和二阶稳定性保护 | 二维光滑解网格加密阶次、跨声速翼型激波位置、非物理点数、CL 和 CD 与同配置 CPU 一致 |
+| 1 | 增加带周期面的中心格式，加入自适应 CFL、入口剖面文件和二阶稳定性保护 | 二维光滑解网格加密阶次、跨声速翼型激波位置、非物理点数、CL 和 CD 与同配置 CPU 一致 |
 | 2 | 扩展变黏度、共轭传热边界、SST 修正项、不可压缩黏性流和多组分物性反馈，逐项核对隐式耦合 | 平板摩阻、热流、壁面距离、湍流变量及翼型压力分布。每个子方程独立检查残差和耦合顺序 |
 | 3 | 设备端多重网格限制、延拓和平滑，扩展预条件器。扩展非定常重启与变步长，动网格在设备上更新体积和法向 | 层间守恒、非定常时间精度、网格运动下均匀来流保持、同收敛阈值下的总耗时和显存峰值 |
 | 4 | 多区与重叠网格分离供体搜索、插值权重更新、设备插值和守恒校核。扩展到跨进程多卡，按进程绑定设备，通信和内部行计算重叠 | 单区与分区界面守恒，单卡与多卡解及载荷对照，1、2、4 卡端到端扩展效率。验证前保留多进程保护 |

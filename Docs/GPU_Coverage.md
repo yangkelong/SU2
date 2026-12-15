@@ -1,6 +1,6 @@
 # SU2 GPU 功能覆盖与限制
 
-**核对日期** 2026-12-15 · **分支** `feature/gpu` · **求解器提交** `e2ceca116d` · **SU2 版本** 8.6.0
+**核对日期** 2026-12-15 · **分支** `feature/gpu` · **求解器提交** `d4c32a76f5` · **SU2 版本** 8.6.0
 
 本文适用于 `SU2_CFD` 的双精度 CUDA 驻留求解路径，要求同时设置 `ENABLE_CUDA= YES` 和 `CUDA_FLOW= YES`。适用范围为单区、二维或三维固定网格、直接求解。构建命令、配置示例和性能复现步骤见 [GPU 技术方案](GPU.md)。
 
@@ -59,7 +59,26 @@
 
 `NUM_METHOD_GRAD` 和 `NUM_METHOD_GRAD_RECON` 分别涉及常规梯度和重构梯度。两者可以分别设置，例如常规梯度用 Green–Gauss，MUSCL 重构用加权最小二乘。一阶无黏 Roe 直接使用节点状态，不依赖 MUSCL 梯度。即使对流项只用一阶，黏性通量仍需要梯度。
 
-流动限制器支持 `NONE`、`VENKATAKRISHNAN` 和 `VAN_ALBADA_EDGE`。湍流限制器支持前两种。暂不支持重构渐增和提前冻结 Venkatakrishnan 限制器。
+### MUSCL 限制器
+
+流动方程（`SLOPE_LIMITER_FLOW`）和 SA、SST（`SLOPE_LIMITER_TURB`）均支持下列选项。
+
+| 选项 | 支持 | 说明 |
+| --- | :---: | --- |
+| `NONE` | ✅ | 不使用斜率限制器 |
+| `VENKATAKRISHNAN` | ✅ | 按参考单元长度和 `VENKAT_LIMITER_COEFF` 平滑 |
+| `VENKATAKRISHNAN_WANG` | ✅ | 采用每个变量的全域极差，多卡在设备间归约 |
+| `BARTH_JESPERSEN` | ⚠️ | 使用机器精度平滑参数。SST 搭配 Green–Gauss 的敏感性测试有超差，见第 6 节 |
+| `NISHIKAWA_R3`、`NISHIKAWA_R4`、`NISHIKAWA_R5` | ✅ | 三种不同的平滑限制函数 |
+| `VAN_ALBADA_EDGE` | ✅ | 在边上对投影增量和左右差值进行限制 |
+| `SHARP_EDGES` | ✅ | 靠近检测到的尖边时逐渐退回一阶 |
+| `WALL_DISTANCE` | ✅ | 靠近壁面时逐渐退回一阶，需有对应壁面 |
+
+`MUSCL_FLOW` 与 `MUSCL_TURB` 独立开关，两个方程可以使用不同的限制器。中心格式不做流动 MUSCL。流动和湍流方程均不支持 MUSCL 重构渐增。
+
+⚠️ `LIMITER_ITER` 按从 0 开始的内迭代编号判断。超过该值后，流动方程沿用最后一次节点限制系数，流动的 Van Albada 仍按边计算。SA、SST 的输运变量转为不带限制的重构。双时间步进入下一个物理步时重新按内迭代编号判断。
+
+`WALL_DISTANCE` 对 Euler 使用滑移壁距离，对层流和 RANS 使用黏性壁距离。只有远场或对称面时，SU2 的壁距为零，该选项会使重构退回一阶。`SHARP_EDGES` 使用初始化时检测到的尖边距离，两种距离修正均受 `ADJ_SHARP_LIMITER_COEFF` 控制。
 
 ### 对流数值通量
 
@@ -161,6 +180,10 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 ## 6. 验证与性能记录
 
 [通量和梯度回归](../TestCases/cuda_flux_regression.py) 在 1、2、4 卡各通过 181 项，共 543 组 CPU/GPU 对照。检查逐步历史量和重启文件，覆盖二维翼型、三维箱体、超声速进出口、黏性通道、旋转周期 SST 及非定常 SST。相对容差为 `1e-8`，绝对容差为 `1e-12`，RMS 残差先从对数还原。
+
+[限制器专项回归](../TestCases/cuda_limiter_regression.py) 在 1、2、4 卡各通过 66 项，共 198 组 CPU/GPU 对照，沿用上述容差。覆盖全部 10 个配置值、混用不同限制器、`LIMITER_ITER`、双时间步、平移和旋转周期面。四卡 Compute Sanitizer 检查了 6 组限制器工况，均报告 0 个内存错误。
+
+⚠️ 另做的 12 步敏感性对照中，13 × 9 × 7 三维隐式 SST 箱体在流动和湍流均选 `BARTH_JESPERSEN`、两个 κ 均为 0.25 时，`GREEN_GAUSS` 重构配 HLLC 或 Roe 在 1、2、4 卡共 6 组超出上述容差。z 向动量最大绝对差分别为 1.70×10⁻⁹ 和 4.18×10⁻¹⁰。相同 HLLC 工况仅更改 CPU 线程数也观察到 3.22×10⁻⁹ 的差异。需要严格逐步对照时，建议设 `NUM_METHOD_GRAD_RECON= WEIGHTED_LEAST_SQUARES`，两种通量的 6 组对照均通过。
 
 大规模计时使用箱体常规边界，周期面的正确性另用小网格验证。
 
