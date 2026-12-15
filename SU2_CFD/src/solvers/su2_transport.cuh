@@ -87,7 +87,7 @@ __global__ void gradients(Options o, View<D> v, int active) {
       if (v.faces[j].kind == Boundary::Periodic) continue;
       for (int d = 0; d < D; ++d) grad[d] -= here * v.faces[j].normal[d];
     }
-    for (int d = 0; d < D; ++d) v.grad[(i * width + k) * D + d] = grad[d] / v.volume[i];
+    for (int d = 0; d < D; ++d) v.grad[(i * width + k) * D + d] = grad[d] / v.fullVolume[i];
   }
 }
 
@@ -155,8 +155,9 @@ __device__ double diffusionRadius(Options o, View<D> v, size_t i, size_t j, cons
   double area2 = 0;
   for (int d = 0; d < D; ++d) area2 += n[d] * n[d];
   const double eddy = v.eddy ? 0.5 * (v.eddy[i] + v.eddy[j]) : 0.0;
-  const double mu = (4.0 / 3.0) * (o.mu + eddy) + o.gamma * (o.mu / o.pr + eddy / o.prt);
-  return 2 * area2 * mu / (v.state[i].rho + v.state[j].rho);
+  const double mu = 0.5 * (laminarViscosity(o, v.state[i]) + laminarViscosity(o, v.state[j]));
+  const double effective = (4.0 / 3.0) * (mu + eddy) + o.gamma * (mu / o.pr + eddy / o.prt);
+  return 2 * area2 * effective / (v.state[i].rho + v.state[j].rho);
 }
 
 template <int D>
@@ -166,12 +167,13 @@ __device__ void viscousFlux(Options o, View<D> v, size_t i, size_t j, const Stat
   double grad[(D + 1) * D], force[D];
   for (int k = 0; k <= D; ++k) corrected(o, v, i, j, k, grad + k * D);
   const double eddy = v.eddy ? 0.5 * (v.eddy[i] + v.eddy[j]) : 0.0;
-  stress<D>(grad, n, o.mu + eddy, force);
+  const double mu = 0.5 * (laminarViscosity(o, v.state[i]) + laminarViscosity(o, v.state[j]));
+  stress<D>(grad, n, mu + eddy, force);
   /*--- SU2's far-field ghost copies both viscosities but leaves Cp and
    * conductivity zero. Supersonic outlets copy the complete interior state.
    * Boundary gradients are not skewness-corrected. ---*/
   const double heat = (i == j && !fullBoundaryCp ? 0.5 : 1.0) * o.gamma / (o.gamma - 1) * o.gas *
-                      (o.mu / o.pr + eddy / o.prt);
+                      (mu / o.pr + eddy / o.prt);
   for (int d = 0; d < D; ++d) {
     f[d + 1] -= force[d];
     f[D + 1] -= 0.5 * (v.state[i].vel[d] + other.vel[d]) * force[d] + heat * grad[D * D + d] * n[d];
@@ -193,8 +195,8 @@ __device__ void viscousFlux(Options o, View<D> v, size_t i, size_t j, const Stat
   if (i != j) distance = sqrt(dist2);
   if (!(distance > 0 && area2 > 0)) return;
   const double rho = 0.5 * (v.state[i].rho + other.rho), p = 0.5 * (v.state[i].p + other.p);
-  const double scale = sqrt(area2) / distance, xi = scale * (o.mu + eddy) / rho;
-  const double cond = scale * o.gamma / (o.gamma - 1) * (o.mu / o.pr + eddy / o.prt);
+  const double scale = sqrt(area2) / distance, xi = scale * (mu + eddy) / rho;
+  const double cond = scale * o.gamma / (o.gamma - 1) * (mu / o.pr + eddy / o.prt);
   const double phi = (o.gamma - 1) / rho;
   double energy = cond * (0.5 * phi * speed2 - p / (rho * rho)), work = 0;
   for (int d = 0; d < D; ++d) {

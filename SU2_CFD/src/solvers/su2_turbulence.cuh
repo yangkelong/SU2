@@ -10,7 +10,8 @@
  * step boundary, including the turbulence system. ---*/
 template <int D>
 __device__ double turbDt(Options o, View<D> v, size_t i) {
-  return (o.dualOrder && *v.afterFirst ? 1.0 : o.scalarCfl) * v.dt[i];
+  const bool reset = o.dualOrder && *v.afterFirst && (!o.adaptive || v.adapt->decision.iteration == 0);
+  return (reset ? 1.0 : o.scalarCfl) * v.dt[i];
 }
 
 /*--- Original SA without ft2, smooth walls, standard modified vorticity. ---*/
@@ -23,7 +24,8 @@ template <int D>
 __device__ double saSource(Options o, View<D> v, size_t i, double& derivative) {
   const double distance = v.distance[i];
   if (distance <= 1e-10) return 0;
-  const double nu = v.scalar[i], chi = nu * v.state[i].rho / o.mu;
+  const double mu = laminarViscosity(o, v.state[i]);
+  const double nu = v.scalar[i], chi = nu * v.state[i].rho / mu;
   const double* grad = v.grad + i * (D + 2 + o.reconVars) * D;
   double omega2 = 0;
   for (int d = 0; d < D; ++d) {
@@ -40,7 +42,7 @@ __device__ double saSource(Options o, View<D> v, size_t i, double& derivative) {
   const double r = fmin(10.0, ratio / shat), g = r + 0.3 * (pow(r, 6) - r);
   const double fw = g * pow(65.0 / (pow(g, 6) + 64.0), 1.0 / 6.0);
   if (o.steps) {
-    const double invNu = v.state[i].rho / o.mu, f1 = fv1(chi);
+    const double invNu = v.state[i].rho / mu, f1 = fv1(chi);
     const double df1 = 3 * chi * chi * invNu * (1 - f1) / (chi * chi * chi + 7.1 * 7.1 * 7.1);
     const double df2 = (chi * chi * df1 - invNu) / pow(1 + chi * f1, 2);
     double ds = (1 - chi / (1 + chi * f1) + nu * df2) / (k2 * distance * distance);
@@ -84,7 +86,7 @@ __global__ void blendSST(Options o, View<D> v) {
   for (int d = 0; d < D; ++d) dot += grad[d] * grad[D + d];
   const double cd = fmax(2 * rho * 0.856 * dot / w, o.sst2003 ? 1e-10 : 1e-20);
   const double a = sqrt(k) / (0.09 * w * dist + eps2);
-  const double b = 500 * o.mu / (rho * dist * dist * w + eps2);
+  const double b = 500 * laminarViscosity(o, v.state[i]) / (rho * dist * dist * w + eps2);
   const double x = fmin(fmax(a, b), 4 * rho * 0.856 * k / (cd * dist * dist + eps2));
   v.blend[i] = tanh(pow(x, 4));
   const double f2 = tanh(pow(fmax(2 * a, b), 2));
@@ -162,8 +164,10 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
       diag[k * K + k] += fmax(q, 0.0);
       off[k * K + k] = fmin(q, 0.0);
     }
+    const double mui = laminarViscosity(o, v.state[i]), muj = laminarViscosity(o, v.state[j]);
+    const double mu = 0.5 * (mui + muj);
     if constexpr (K == 1) {
-      diff[0] = 0.75 * (o.mu / ri + o.mu / rj + 1.622 * (yi[0] + yj[0]) - 1.244 * yi[0]);
+      diff[0] = 0.75 * (mui / ri + muj / rj + 1.622 * (yi[0] + yj[0]) - 1.244 * yi[0]);
       /*--- The reducer builds the diagonal from minus the other row's
        * off-diagonal. For nonconservative diffusion the two differ. ---*/
       if (o.turbReducer) diag[0] += 0.75 * 1.244 * (yi[0] - yj[0]) * proj;
@@ -174,8 +178,8 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
     } else {
       const double fi = v.blend[i], fj = v.blend[j];
       const double si = 0.5 * fi + 0.856 * (1 - fi), sj = 0.5 * fj + 0.856 * (1 - fj);
-      diff[0] = o.mu + 0.5 * ((1 - 0.15 * fi) * v.eddy[i] + (1 - 0.15 * fj) * v.eddy[j]);
-      diff[3] = o.mu + 0.5 * (si * v.eddy[i] + sj * v.eddy[j]);
+      diff[0] = mu + 0.5 * ((1 - 0.15 * fi) * v.eddy[i] + (1 - 0.15 * fj) * v.eddy[j]);
+      diff[3] = mu + 0.5 * (si * v.eddy[i] + sj * v.eddy[j]);
       const double lambda = (1 - fi) * ri * si + (1 - fj) * rj * sj, w = yi[1] + yj[1];
       diff[2] = lambda - 2 * yi[1] * lambda / w;
       if (o.turbReducer) diag[2] += 2 * (yi[1] - yj[1]) * lambda / w * proj / ri;
@@ -218,6 +222,7 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
     if (face.kind == Boundary::Periodic || face.kind == Boundary::Slip) continue;
+    if (face.kind == Boundary::HeatTransfer) continue;  // No scalar BC in SU2 for this marker.
     if (face.noSlip) {
       wall = true;
       continue;
@@ -229,13 +234,14 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
       double ghost = (face.kind == Boundary::Outlet || face.kind == Boundary::SupersonicOutlet) ?
                      yi[k] : o.scalarInf[k];
       if (face.kind == Boundary::Inlet || face.kind == Boundary::SupersonicInlet) {
+        const double mu = laminarViscosity(o, far);
         if constexpr (K == 1) {
-          ghost = face.turb[0] * o.mu / far.rho;
+          ghost = face.turb[0] * mu / far.rho;
         } else {
           double speed2 = 0;
           for (int d = 0; d < D; ++d) speed2 += far.vel[d] * far.vel[d];
           ghost = 1.5 * speed2 * face.turb[0] * face.turb[0];
-          if (k) ghost *= far.rho / (o.mu * face.turb[1]);
+          if (k) ghost *= far.rho / (mu * face.turb[1]);
         }
       }
       sum[k] += q * (q >= 0 ? yi[k] * (K == 1 ? 1 : ri) : ghost * (K == 1 ? 1 : far.rho));
@@ -281,17 +287,15 @@ __global__ void updateTurbulence(Options o, View<D> v) {
   if (i >= o.points) return;
   const double rho = v.state[i].rho, weight = K == 1 ? 1 : rho;
   double* y = v.scalar + i * K;
+  v.flowTurb[i * K] = v.eddy[i];
+  if constexpr (K == 2) v.flowTurb[i * K + 1] = y[0];
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
-    if (!face.noSlip) continue;
+    if (!face.noSlip || face.kind == Boundary::HeatTransfer) continue;
     y[0] = 0;
-    if constexpr (K == 2) y[1] = 60 * o.mu / (rho * 0.075 * face.spacing * face.spacing);
+    if constexpr (K == 2) y[1] = 60 * laminarViscosity(o, v.state[i]) / (rho * 0.075 * face.spacing * face.spacing);
   }
-  double volume = v.volume[i];
-  if (o.periodic) {
-    for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a)
-      if (v.faces[a].kind == Boundary::Periodic) volume += v.volume[v.faces[a].neighbor];
-  }
+  const double volume = v.fullVolume[i];
   double du[K], relax = 1;
   for (int k = 0; k < K; ++k) {
     const auto b = i * K + k;
@@ -300,12 +304,13 @@ __global__ void updateTurbulence(Options o, View<D> v) {
     if (ratio > o.maxTurb) relax = fmin(relax, o.maxTurb / ratio);
   }
   if (relax < 1e-10) relax = 0;
+  if (o.adaptive && o.steps) v.relax[i] = fmin(v.relax[i], relax);
   for (int k = 0; k < K; ++k) {
     const double next = (weight * y[k] + relax * du[k]) / weight;
     if (!isfinite(next)) atomicExch(&v.report->failed, 1);
     if constexpr (K == 1) {
       y[k] = fmax(next, o.epsilon);
-      v.eddy[i] = rho * y[k] * fv1(y[k] * rho / o.mu);
+      v.eddy[i] = rho * y[k] * fv1(y[k] * rho / laminarViscosity(o, v.state[i]));
     } else {
       y[k] = fmin(k ? 1e15 : 1e10, fmax(k ? 1e-4 : 1e-10, next));
     }

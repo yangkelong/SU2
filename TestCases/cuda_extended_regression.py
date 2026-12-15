@@ -130,7 +130,7 @@ def cases():
                                      INNER_ITER="4", TIME_DISCRE_FLOW="EULER_EXPLICIT")
 
 
-def write_sector(path, dim):
+def write_sector(path, dim, split_caps=False):
     """Build a matching 30 degree annular sector about a displaced axis."""
     nr, nt, nz = 9, 13, (5 if dim == 3 else 1)
     plane = nr * nt
@@ -138,6 +138,8 @@ def write_sector(path, dim):
     faces = {name: [] for name in ("inner", "outer", "start", "end")}
     if dim == 3:
         faces["caps"] = []
+        if split_caps:
+            faces["upper"] = []
     for k in range(nz):
         for j in range(nt):
             theta = math.radians(30 * j / (nt - 1))
@@ -156,7 +158,7 @@ def write_sector(path, dim):
                     if k == 0:
                         faces["caps"].append([9, a, d, c, b])
                     if k == nz - 2:
-                        faces["caps"].append([9, a + plane, b + plane, c + plane, d + plane])
+                        faces["upper" if split_caps else "caps"].append([9, a + plane, b + plane, c + plane, d + plane])
                 for active, name, l, h in [(i == 0, "inner", d, a), (i == nr - 2, "outer", b, c),
                                            (j == 0, "start", a, b), (j == nt - 2, "end", c, d)]:
                     if active:
@@ -196,7 +198,7 @@ def rotational_case(mesh, dim, model, mode):
     return cfg
 
 
-def solve(solver, cfg, devices, reject=None, sector_points=None):
+def solve(solver, cfg, devices, reject=None, sector_points=None, linear=False):
     flag = "YES" if devices is not None else "NO"
     env = dict(os.environ, SU2_CUDA_GPUS=str(devices))
     if devices is None:
@@ -205,6 +207,8 @@ def solve(solver, cfg, devices, reject=None, sector_points=None):
         work = Path(folder)
         settings = dict(cfg, CUDA_FLOW=flag, ENABLE_CUDA=flag)
         settings["HISTORY_OUTPUT"] = "(ITER,FLOW_ITER_TIME,RMS_RES,AERO_COEFF,CFL_NUMBER)"
+        if linear:
+            settings["HISTORY_OUTPUT"] = "(ITER,FLOW_ITER_TIME,RMS_RES,AERO_COEFF,CFL_NUMBER,LINSOL)"
         (work / "run.cfg").write_text("".join(f"{key}= {value}\n" for key, value in settings.items()))
         result = subprocess.run([str(solver), "-t", "1", "run.cfg"], cwd=work, env=env, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
@@ -310,7 +314,8 @@ def main():
     solve(solver, dict(cfg, UNST_CFL_NUMBER="1"), args.gpus, "Unsteady CUDA_FLOW")
     solve(solver, cfg, 0, "SU2_CUDA_GPUS")
     for scheme in ("JST", "JST_KE", "MSW"):
-        solve(solver, dict(periodic_box(), CONV_NUM_METHOD_FLOW=scheme), args.gpus, "CUDA_FLOW MARKER_PERIODIC")
+        cfg = dict(periodic_box(), CONV_NUM_METHOD_FLOW=scheme)
+        check(solve(solver, cfg, None), solve(solver, cfg, args.gpus))
     solve(solver, dict(options("euler_box"), CONV_NUM_METHOD_FLOW="AUSMPLUSUP", USE_ACCURATE_FLUX_JACOBIANS="YES"),
           args.gpus, "CUDA_FLOW AUSMPLUSUP")
     if args.gpus > 1:

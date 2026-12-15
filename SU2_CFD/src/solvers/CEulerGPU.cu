@@ -20,6 +20,14 @@ template <int D>
 struct State {
   double rho, vel[D], p, h, a;
 };
+
+template <int D>
+__device__ inline double laminarViscosity(const Options& o, const State<D>& s) {
+  if (!o.sutherland) return o.mu;
+  const double temperature = s.p / (o.gas * s.rho);
+  const double ratio = temperature / o.muTemperatureRef;
+  return o.muRef * ratio * sqrt(ratio) * (o.muTemperatureRef + o.muS) / (temperature + o.muS);
+}
 }  // namespace su2gpu
 
 #include "su2_roe.cuh"
@@ -35,16 +43,21 @@ namespace {
 constexpr unsigned threads = 128;
 constexpr unsigned blocks(unsigned n) { return (n + threads - 1ul) / threads; }
 
+#include "su2_adaptive_cfl.cuh"
+
 template <int D>
 struct View {
+  double *localCfl, *relax;
+  CflHistory* adapt;
   const Edge* edges;
   const Face* faces;
   const unsigned *row, *boundary;
   const int* incident;
   const unsigned char *periodicNode, *physical;
-  double *recon, *sensor, *lambda, *laplacian;
+  double *recon, *sensor, *sensorDenominator, *lambda, *laplacian, *neighbors;
   double *dissipation, *ducros, *maxLength;
-  const double* volume;
+  const double *volume, *fullVolume;
+  double* flowTurb;
   State<D> *state, *far;
   double *beta, *coord, *grad, *viscRadius, *traction, *buffet, *rawResidual;
   double *distance, *sharp, *ranges, *scalar, *scalarRes, *eddy, *blend, *limiter;
@@ -75,7 +88,7 @@ __global__ void wallStress(Options o, View<D> v) {
   const auto& face = v.faces[j];
   const double* g = v.grad + size_t(face.node) * (D + 1 + o.scalars + o.reconVars) * D;
   double* force = v.traction + j * D;
-  stress<D>(g, face.normal, o.mu / o.forceRef, force);
+  stress<D>(g, face.normal, laminarViscosity(o, v.state[face.node]) / o.forceRef, force);
   double area2 = 0, normal = 0, speed2 = 0, shear2 = 0, dot = 0;
   for (int d = 0; d < D; ++d) {
     area2 += face.normal[d] * face.normal[d];
@@ -338,8 +351,9 @@ __global__ void assemble(Options o, View<D> v) {
     sum[0] *= *v.beta * *v.beta;
   }
   for (int k = 0; k < N; ++k) v.residual[i * N + k] = Implicit ? -sum[k] : sum[k];
-  double raw = o.cfl * v.volume[i] / radius;
-  if (diff > 0) raw = fmin(raw, 0.25 * o.cfl * v.volume[i] * v.volume[i] / diff);
+  const double cfl = o.adaptive ? v.localCfl[i] : o.cfl;
+  double raw = cfl * v.volume[i] / radius;
+  if (diff > 0) raw = fmin(raw, 0.25 * cfl * v.volume[i] * v.volume[i] / diff);
   v.rawDt[i] = raw;
   v.dt[i] = o.physicalStep ? o.physicalDt : fmin(raw, o.dtMax);
   if (o.dualOrder && !Implicit) v.dt[i] = fmin(v.dt[i], (2.0 / 3) * o.physicalDt);
@@ -358,13 +372,13 @@ __global__ void assemble(Options o, View<D> v) {
  * Remote donors occupy ghost slots. As in SU2, the explicit scheme advances
  * both sides, whereas the implicit scheme solves the active side only. ---*/
 template <int D, bool Implicit>
-__global__ void completePeriodic(Options o, View<D> v) {
+__global__ void completePeriodic(Options o, View<D> v, unsigned pair) {
   constexpr int N = D + 2, B = N * N;
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.points) return;
   for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
     const auto& face = v.faces[j];
-    if (face.kind != Boundary::Periodic || face.neighbor <= i) continue;
+    if (face.kind != Boundary::Periodic || face.pair != pair || face.neighbor <= i) continue;
     const size_t a = face.passive ? face.neighbor : i, b = face.passive ? i : face.neighbor;
     v.dt[a] = v.dt[b] = fmin(v.dt[a], v.dt[b]);
     if (face.rotating) {
@@ -405,11 +419,7 @@ __global__ void projectPeriodicWalls(Options o, View<D> v) {
   constexpr int N = D + 2, B = N * N;
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.points) return;
-  double volume = v.volume[i];
-  for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
-    const auto& face = v.faces[j];
-    if (face.kind == Boundary::Periodic) volume += v.volume[face.neighbor];
-  }
+  const double volume = v.fullVolume[i];
   if (o.slip) projectSlip<D, Implicit>(v, i, v.residual + i * N, Implicit ? v.diagonal + i * B : nullptr);
   if constexpr (Implicit) {
     double* block = v.diagonal + i * B;
@@ -421,9 +431,9 @@ __global__ void projectPeriodicWalls(Options o, View<D> v) {
 }
 
 template <int D>
-__global__ void copyPeriodicState(Options o, View<D> v) {
+__global__ void copyPeriodicState(Options o, View<D> v, unsigned pair) {
   const size_t j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= o.faces || !v.faces[j].passive || v.faces[j].node >= o.points) return;
+  if (j >= o.faces || v.faces[j].pair != pair || !v.faces[j].passive || v.faces[j].node >= o.points) return;
   const auto& face = v.faces[j];
   double* u = v.solution + size_t(face.node) * (D + 2);
   const double* donor = v.solution + size_t(face.neighbor) * (D + 2);
@@ -445,6 +455,7 @@ __device__ void multiplyAdd(const double* block, const double* x, double sign, d
 
 #include "su2_turbulence.cuh"
 #include "su2_periodic.cuh"
+#include "su2_ilu.cuh"
 
 template <int N, int D>
 __global__ void precondition(unsigned points, View<D> v, const double* x, double* z) {
@@ -501,16 +512,7 @@ __global__ void advance(Options o, View<D> v) {
     factor = fmin(1.0, o.maxUpdate / fmax(ratio, o.epsilon));
     if (factor < 1e-10) factor = 0.0;
   } else {
-    double volume = v.volume[i];
-    if (o.periodic) {
-      for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
-        const auto& face = v.faces[j];
-        if (face.kind == Boundary::Periodic) {
-          volume += v.volume[face.neighbor];
-          break;
-        }
-      }
-    }
+    const double volume = v.fullVolume[i];
     factor = -v.dt[i] / volume;
   }
   for (unsigned j = v.boundary[i]; j < v.boundary[i + 1]; ++j) {
@@ -520,6 +522,7 @@ __global__ void advance(Options o, View<D> v) {
       projectWall<D>(v.faces[j].unit, u);
     }
   }
+  if (o.adaptive) v.relax[i] = Implicit ? factor : 1.0;
   for (int k = 0; k < N; ++k) u[k] += factor * du[k];
   primitive(u, o, v.state[i], v.report, o.sst ? v.scalar[2 * i] : 0);
 }
@@ -534,8 +537,9 @@ class ResidentEuler final : public DeviceEuler {
   View<D> v{};
   double *mainFactors = nullptr, *reconFactors = nullptr, *rangeScratch = nullptr;
   std::vector<void*> allocations;
-  double *basis = nullptr, *directions = nullptr;
+  double *basis = nullptr, *directions = nullptr, *hessenberg = nullptr;
   Partial* partial;
+  CflStats* cflPartial = nullptr;
   Loads* loads;
   size_t loadCount;
   cudaStream_t stream{};
@@ -583,7 +587,8 @@ class ResidentEuler final : public DeviceEuler {
       // Least squares solves the combined stencil first, then projects.
       if (o.slip && o.faces) correctWallGradients<<<grid, threads, 0, stream>>>(o, fields, active);
       if (o.periodic && method == Gradient::GreenGauss)
-        completePeriodicGradients<<<grid, threads, 0, stream>>>(o, fields, active);
+        for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
+          completePeriodicGradients<<<grid, threads, 0, stream>>>(o, fields, active, pair);
     };
     compute(o.gradient, mainFactors, v.grad);
     if (v.recon != v.grad) compute(o.reconstruction, reconFactors, v.recon);
@@ -603,6 +608,17 @@ class ResidentEuler final : public DeviceEuler {
     if (o.ducros()) ducrosMaximum<<<blocks(o.points), threads, 0, stream>>>(o, v);
   }
 
+  void resetAdaptation() {
+    gpuErrChk(cudaMemsetAsync(v.adapt, 0, sizeof(CflHistory), stream));
+    resetCfl<<<blocks(o.points), threads, 0, stream>>>(o, v.localCfl);
+  }
+
+  void updateCfl() {
+    const unsigned n = rangeBlocks();
+    adaptCfl<false><<<n, threads, 0, stream>>>(o, v.adapt, v.relax, v.localCfl, o.points, cflPartial, v.report);
+    adaptCfl<true><<<1, threads, 0, stream>>>(o, v.adapt, v.relax, v.localCfl, n, cflPartial, v.report);
+  }
+
   void launchStep(bool pastLimit) {
     if (v.pastLimit) gpuErrChk(cudaMemsetAsync(v.pastLimit, pastLimit, 1, stream));
     gpuErrChk(cudaGraphLaunch(stepGraph, stream));
@@ -612,7 +628,78 @@ class ResidentEuler final : public DeviceEuler {
   void limit() {
     const auto grid = blocks(o.stencil);
     limitSlopes<D, Turb><<<grid, threads, 0, stream>>>(o, v);
-    if (o.periodic && o.faces) matchLimiters<D, Turb><<<blocks(o.faces), threads, 0, stream>>>(o, v);
+    if (o.periodic && o.faces)
+      for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
+        matchLimiters<D, Turb><<<blocks(o.faces), threads, 0, stream>>>(o, v, pair);
+  }
+
+  IluView ilu{};
+  std::vector<unsigned> colors;
+
+  void setupILU(const Mesh& mesh) {
+    IluPattern pattern(mesh, o.points);
+    colors = std::move(pattern.offsets);
+    ilu.order = upload(pattern.order);
+    ilu.row = upload(pattern.row);
+    ilu.split = upload(pattern.split);
+    ilu.entry = upload(pattern.entry);
+    ilu.factors = allocate<double>(pattern.entry.size() * N * N);
+  }
+
+  template <int K>
+  void buildILU() {
+    for (size_t c = 1; c < colors.size(); ++c)
+      factorILU<K><<<blocks(colors[c] - colors[c - 1]), threads, 0, stream>>>(v, ilu, colors[c - 1], colors[c]);
+  }
+
+  template <int K>
+  void applyILU(const double* x, double* z) {
+    for (size_t c = 1; c < colors.size(); ++c)
+      solveILU<K, true><<<blocks(colors[c] - colors[c - 1]), threads, 0, stream>>>(
+          v, ilu, colors[c - 1], colors[c], x, z);
+    for (size_t c = colors.size() - 1; c > 0; --c)
+      solveILU<K, false><<<blocks(colors[c] - colors[c - 1]), threads, 0, stream>>>(
+          v, ilu, colors[c - 1], colors[c], x, z);
+  }
+
+  template <int K>
+  KrylovSystem system() const {
+    constexpr unsigned t = fgmres::threads;
+    const size_t size = size_t(o.points) * K;
+    const unsigned grid = std::min<size_t>(1024, (size + t - 1) / t);
+    return {size, basis, directions, v.increment, hessenberg, K == N ? v.residual : v.scalarRes,
+            v.krylov, stream, grid, o.window + 1};
+  }
+
+  template <int K>
+  void prepareLinear() {
+    if (o.ilu) buildILU<K>();
+  }
+
+  template <int K>
+  void direction(unsigned i, bool restart) {
+    const size_t offset = size_t(i) * o.points * K;
+    v.localZ = restart ? v.increment : directions + offset;
+    if (restart) return;
+    if (o.ilu)
+      applyILU<K>(basis + offset, v.localZ);
+    else
+      precondition<K><<<blocks(o.points), threads, 0, stream>>>(o.points, v, basis + offset, v.localZ);
+  }
+
+  template <int K>
+  void solveLocal() {
+    prepareLinear<K>();
+    auto apply = [&](unsigned i, bool restart) {
+      direction<K>(i, restart);
+      auto* w = basis + (restart ? 0 : size_t(i + 1) * o.points * K);
+      if constexpr (K == N)
+        applyMatrix<<<blocks(o.points), threads, 0, stream>>>(o.points, v, v.localZ, w);
+      else
+        applyTurbulence<K><<<blocks(o.points), threads, 0, stream>>>(o.points, v, v.localZ, w);
+    };
+    auto each = [&](auto action) { action(system<K>()); };
+    solveFGMRES(o.steps, o.window, o.tolerance, each, apply, [](unsigned, auto) {});
   }
 
   template <int K>
@@ -621,19 +708,15 @@ class ResidentEuler final : public DeviceEuler {
     assembleTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
     if (o.devices > 1) return;
     if (o.periodic) {
-      completePeriodicTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
+      for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
+        completePeriodicTurbulence<K><<<grid, threads, 0, stream>>>(o, v, pair);
       preparePeriodicTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
     }
-    if (o.steps) {
-      auto apply = [&](const double* x, double* z, double* w) {
-        precondition<K><<<grid, threads, 0, stream>>>(o.points, v, x, z);
-        applyTurbulence<K><<<grid, threads, 0, stream>>>(o.points, v, z, w);
-      };
-      solveFGMRES(size_t(o.points) * K, o.steps, o.tolerance, v.scalarRes, v.increment,
-                  basis, directions, v.krylov, stream, apply);
-    }
+    if (o.steps) solveLocal<K>();
     updateTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
-    if (o.periodic && o.steps) copyPeriodicTurbulence<K><<<blocks(o.faces), threads, 0, stream>>>(o, v);
+    if (o.periodic && o.steps)
+      for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
+        copyPeriodicTurbulence<K><<<blocks(o.faces), threads, 0, stream>>>(o, v, pair);
     if constexpr (K == 2) {
       /*--- Refresh thermodynamics after the segregated k update. ---*/
       initialize<<<grid, threads, 0, stream>>>(o, v);
@@ -645,10 +728,19 @@ class ResidentEuler final : public DeviceEuler {
   template <bool Implicit, FluxScheme S>
   void launchFlux() {
     constexpr bool centered = S == FluxScheme::Jst || S == FluxScheme::JstKe;
-    if constexpr (centered)
+    if constexpr (centered) {
       jstPrepare<D, S == FluxScheme::JstKe><<<blocks(o.stencil), threads, 0, stream>>>(o, v);
-    if constexpr (S == FluxScheme::Msw)
+      if (o.periodic) {
+        for (unsigned p = 0; p < o.periodicPairs; ++p)
+          completePeriodicJst<D, S == FluxScheme::JstKe><<<blocks(o.stencil), threads, 0, stream>>>(o, v, p);
+        normalizeJstSensor<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+      }
+    }
+    if constexpr (S == FluxScheme::Msw) {
       mswPrepare<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+      for (unsigned p = 0; p < o.periodicPairs; ++p)
+        completePeriodicMsw<D><<<blocks(o.stencil), threads, 0, stream>>>(o, v, p);
+    }
     evaluateEdges<D, Implicit, S><<<blocks(o.edges), threads, 0, stream>>>(o, v);
     // CDriver pairs centered interior fluxes with Roe boundary numerics.
     assemble<D, Implicit, centered ? FluxScheme::Roe : S><<<blocks(o.points), threads, 0, stream>>>(o, v);
@@ -678,21 +770,25 @@ class ResidentEuler final : public DeviceEuler {
     }
     if constexpr (Implicit) {
       if (o.devices > 1) return;
-      auto apply = [&](const double* x, double* z, double* w) {
-        precondition<N><<<grid, threads, 0, stream>>>(o.points, v, x, z);
-        applyMatrix<<<grid, threads, 0, stream>>>(o.points, v, z, w);
-      };
-      solveFGMRES(size_t(o.points) * N, o.steps, o.tolerance, v.residual, v.increment,
-                  basis, directions, v.krylov, stream, apply);
+      solveLocal<N>();
     }
     advanceFlow<Implicit>();
   }
 
   template <bool Implicit>
+  void periodicPair(unsigned pair) {
+    completePeriodic<D, Implicit><<<blocks(o.points), threads, 0, stream>>>(o, v, pair);
+  }
+
+  template <bool Implicit>
+  void finishPeriodicRows() {
+    projectPeriodicWalls<D, Implicit><<<blocks(o.points), threads, 0, stream>>>(o, v);
+  }
+
+  template <bool Implicit>
   void periodicRows() {
-    const unsigned grid = blocks(o.points);
-    completePeriodic<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
-    projectPeriodicWalls<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
+    for (unsigned pair = 0; pair < o.periodicPairs; ++pair) periodicPair<Implicit>(pair);
+    finishPeriodicRows<Implicit>();
   }
 
   template <bool Implicit>
@@ -702,7 +798,9 @@ class ResidentEuler final : public DeviceEuler {
     reducePoints<D><<<grid, threads, 0, stream>>>(o, v.residual, v.rawDt, partial);
     finishReport<D><<<1, threads, 0, stream>>>(o, partial, grid, v.krylov, v.report);
     if (o.devices == 1) {
-      if (Implicit && o.periodic) copyPeriodicState<<<blocks(o.faces), threads, 0, stream>>>(o, v);
+      if (Implicit && o.periodic)
+        for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
+          copyPeriodicState<<<blocks(o.faces), threads, 0, stream>>>(o, v, pair);
       finishIteration();
     }
   }
@@ -729,6 +827,10 @@ class ResidentEuler final : public DeviceEuler {
       }
       if (o.devices == 1) scalarStats<<<o.scalars, threads, 0, stream>>>(o, v);
     }
+    if (o.devices == 1 && o.adaptive) {
+      decideCfl<D><<<1, 1, 0, stream>>>(o, v.report, v.stats, v.adapt);
+      updateCfl();
+    }
     if (o.devices == 1) finishLoads<D><<<blocks(loadCount), threads, 0, stream>>>(o, loads);
     gpuErrChk(cudaPeekAtLastError());
   }
@@ -742,6 +844,8 @@ class ResidentEuler final : public DeviceEuler {
     v.boundary = upload(mesh.boundary);
     v.incident = upload(mesh.incident);
     v.volume = upload(mesh.volume);
+    v.fullVolume = o.periodic ? upload(mesh.fullVolume) : v.volume;
+    if (o.sa || o.sst) v.flowTurb = allocate<double>(size_t(o.points) * o.scalars);
     v.solution = allocate(size_t(o.nodes) * N, solution);
     if (o.dualOrder) {
       v.afterFirst = allocate<unsigned char>(1);
@@ -755,9 +859,14 @@ class ResidentEuler final : public DeviceEuler {
     if (!mesh.physical.empty()) {
       v.physical = upload(mesh.physical);
       v.sensor = allocate<double>(o.stencil);
-      if (o.scheme != FluxScheme::Msw) v.lambda = allocate<double>(o.stencil);
+      if (o.scheme != FluxScheme::Msw) {
+        v.lambda = allocate<double>(o.stencil);
+        v.neighbors = allocate<double>(o.stencil);
+        if (o.periodic) v.sensorDenominator = allocate<double>(o.stencil);
+      }
       if (o.scheme == FluxScheme::Jst) v.laplacian = allocate<double>(size_t(o.stencil) * N);
     }
+    if (o.periodic) v.periodicNode = upload(mesh.periodicNode);
     const size_t matrixRows = o.periodic ? o.nodes : o.points;
     v.residual = allocate<double>(matrixRows * N);
     v.rawDt = allocate<double>(o.points);
@@ -784,7 +893,6 @@ class ResidentEuler final : public DeviceEuler {
       const size_t rows = size_t(o.stencil) * (D + 1 + o.scalars + o.reconVars);
       v.grad = allocate<double>(rows * D);
       v.recon = o.gradient == o.reconstruction ? v.grad : allocate<double>(rows * D);
-      v.periodicNode = upload(mesh.periodicNode);
       if (o.flowLimiter.pointwise() || o.turbLimiter.pointwise()) v.limiter = allocate<double>(rows);
       if (o.limitCutoff) v.pastLimit = allocate<unsigned char>(1);
       if (o.wang()) {
@@ -815,19 +923,28 @@ class ResidentEuler final : public DeviceEuler {
       v.right = allocate<double>(fluxSize * N);
       v.diagonal = allocate<double>(matrixRows * N * N);
       v.inverse = allocate<double>(size * N);
-      v.increment = allocate<double>(size);
-      basis = allocate<double>(size * (o.steps + 1));
+      v.increment = allocate<double>(o.steps > o.window ? size_t(o.nodes) * N : size);
+      basis = allocate<double>(size * (o.window + 1));
+      hessenberg = allocate<double>(size_t(o.window + 1) * o.window);
+      if (o.ilu) setupILU(mesh);
       /*--- A direction only needs ghosts until its matrix product finishes.
        * Borrow the next column's prefix and reserve a tail for the last one. ---*/
       const size_t ghosts = size_t(o.nodes - o.points) * N;
-      directions = allocate<double>(size * o.steps + ghosts);
-      if (ghosts) gpuErrChk(cudaMemset(directions, 0, (size * o.steps + ghosts) * sizeof(double)));
+      directions = allocate<double>(size * o.window + ghosts);
+      if (ghosts) gpuErrChk(cudaMemset(directions, 0, (size * o.window + ghosts) * sizeof(double)));
       v.krylov = allocate<KrylovData>(1);
     }
 
     /*--- Capture the fixed sequence once. Krylov convergence and all scalar
      * dependencies are on the device, so no host reads interrupt the graph. ---*/
     gpuErrChk(cudaStreamCreate(&stream));
+    if (o.adaptive) {
+      v.localCfl = allocate<double>(o.points);
+      v.relax = allocate<double>(o.points);
+      v.adapt = allocate<CflHistory>(1);
+      cflPartial = allocate<CflStats>(rangeBlocks());
+      resetAdaptation();
+    }
     gpuErrChk(cudaMemsetAsync(v.report, 0, sizeof(Report), stream));
     mainFactors = setupGeometry(o.gradient);
     if (v.recon != v.grad) reconFactors = setupGeometry(o.reconstruction);
@@ -879,6 +996,7 @@ class ResidentEuler final : public DeviceEuler {
 
   void EndTimeStep() override {
     if (!o.dualOrder) return;
+    if (o.adaptive) resetAdaptation();
     /*--- Captured pointers remain fixed. Rotate values only after the last
      * pseudo-iteration, keeping both time levels in device memory. ---*/
     auto shift = [&](double* older, double* prev, const double* current, size_t width) {
@@ -893,7 +1011,10 @@ class ResidentEuler final : public DeviceEuler {
   }
 
   void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes,
-                double* eddy, double* dissipation) const override {
+                double* eddy, double* dissipation, double* cfl, double* flowTurb) const override {
+    if (v.flowTurb)
+      gpuErrChk(cudaMemcpy(flowTurb, v.flowTurb, size_t(o.points) * o.scalars * sizeof(double), cudaMemcpyDeviceToHost));
+    if (o.adaptive) gpuErrChk(cudaMemcpy(cfl, v.localCfl, size_t(o.points) * sizeof(double), cudaMemcpyDeviceToHost));
     if (o.outputDissipation)
       gpuErrChk(cudaMemcpy(dissipation, v.dissipation, size_t(o.points) * sizeof(double), cudaMemcpyDeviceToHost));
     if (o.scalars) {

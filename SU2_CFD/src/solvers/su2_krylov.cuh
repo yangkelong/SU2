@@ -1,27 +1,40 @@
 /*!
  * \file su2_krylov.cuh
- * \brief Single-GPU, zero-initial-guess FGMRES for implicit Euler.
+ * \brief Resident FGMRES and restarted FGMRES with optional peer reductions.
  * \version 8.6.0 "Harrier"
  * Copyright 2012-2026, SU2 Contributors (cf. AUTHORS.md)
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 #pragma once
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 
 namespace su2gpu {
 
 struct KrylovData {
-  static constexpr unsigned maxSteps = 32;
-  unsigned iterations;
+  static constexpr unsigned maxSteps = 1000;  // Same subspace limit as CPU SU2.
+  unsigned iterations, cycle;
   double relative;
   int failed;
   bool done;
 
   double norm0, norm;
-  double h[maxSteps][maxSteps + 1];  // Column first, followed by row.
+  double squared;
   double correction[maxSteps], sn[maxSteps], cs[maxSteps], g[maxSteps + 1];
+};
+
+/*--- The caller owns the storage. H is column-major and only the current
+ * restart window is allocated, even when the total iteration budget is large. ---*/
+struct KrylovSystem {
+  size_t size;
+  double *basis, *directions, *increment, *h;
+  const double* rhs;
+  KrylovData* data;
+  cudaStream_t stream;
+  unsigned grid, stride;
+  double* column(unsigned i) const { return h + size_t(i) * stride; }
 };
 
 namespace fgmres {
@@ -54,12 +67,22 @@ static __global__ void dot(unsigned long size, const double* basis, const double
   reduce(sum, sums + blockIdx.y);
 }
 
-static __global__ void initialize(double tol, KrylovData* data) {
-  const double beta = sqrt(data->norm0);
-  data->norm0 = data->norm = data->g[0] = beta;
+static __global__ void residual(size_t size, const double* rhs, const double* ax, double* r,
+                                const KrylovData* data) {
+  if (data->done) return;
+  for (size_t j = blockIdx.x * threads + threadIdx.x; j < size; j += gridDim.x * threads)
+    r[j] = rhs[j] - ax[j];
+}
+
+static __global__ void initialize(double tol, bool first, KrylovData* data) {
+  data->cycle = 0;
+  if (data->done) return;
+  const double beta = sqrt(data->squared);
+  if (first) data->norm0 = beta;
+  data->norm = data->g[0] = beta;
   data->failed = !isfinite(beta);
-  data->done = data->failed || beta < DBL_EPSILON || beta < tol * beta;
-  data->relative = data->done ? beta : 1.0;
+  data->done = data->failed || beta < DBL_EPSILON || beta < tol * data->norm0;
+  data->relative = data->done ? beta : beta / data->norm0;
 }
 
 static __global__ void normalize(unsigned long size, const double* input, double* output, const KrylovData* data) {
@@ -84,7 +107,7 @@ __device__ inline double combination(unsigned long size, unsigned long j, unsign
 /*--- Classical Gram-Schmidt. Accumulate the norm on the final pass only.
  * h[i][i+1] is disjoint from the dot products in h[i][0..i]. ---*/
 static __global__ void project(unsigned long size, unsigned i, const double* basis, double* w, const double* weights,
-                               bool last, KrylovData* data) {
+                               bool last, double* norm2, KrylovData* data) {
   if (data->done) return;
   double sum = 0.0;
   for (unsigned long j = blockIdx.x * threads + threadIdx.x; j < size; j += gridDim.x * threads) {
@@ -92,7 +115,7 @@ static __global__ void project(unsigned long size, unsigned i, const double* bas
     w[j] = value;
     if (last) sum += value * value;
   }
-  if (last) reduce(sum, &data->h[i][i + 1]);
+  if (last) reduce(sum, norm2);
 }
 
 __device__ inline void rotate(double s, double c, double& x, double& y) {
@@ -103,9 +126,8 @@ __device__ inline void rotate(double s, double c, double& x, double& y) {
 
 /*--- One thread owns all scalar decisions. Keep the orthogonalization norm
  * before the rotations so the following normalization can consume it. ---*/
-static __global__ void finishColumn(unsigned i, unsigned steps, double tol, KrylovData* data) {
+static __global__ void finishColumn(unsigned i, double tol, double* h, KrylovData* data) {
   if (data->done) return;
-  auto* h = data->h[i];
   const double norm = sqrt(h[i + 1]);
   data->norm = norm;
   if (i >= 5) {
@@ -131,68 +153,91 @@ static __global__ void finishColumn(unsigned i, unsigned steps, double tol, Kryl
   data->sn[i] = norm / radius;
   rotate(data->sn[i], data->cs[i], data->g[i], data->g[i + 1]);
   const double beta = fabs(data->g[i + 1]);
-  data->iterations = i + 1;
+  data->cycle = i + 1;
+  ++data->iterations;
   data->relative = beta / data->norm0;
-  data->done = norm == 0.0 || beta < tol * data->norm0 || i + 1 == steps;
+  data->done = norm == 0.0 || beta < tol * data->norm0;
 }
 
 /*--- Overwrite the rotated RHS with the coefficients for the solution. ---*/
-static __global__ void backsolve(KrylovData* data) {
+static __global__ void backsolve(KrylovData* data, const double* h, unsigned stride) {
   if (data->failed) return;
-  for (int i = static_cast<int>(data->iterations) - 1; i >= 0; --i) {
-    data->g[i] /= data->h[i][i];
+  for (int i = static_cast<int>(data->cycle) - 1; i >= 0; --i) {
+    data->g[i] /= h[i * stride + i];
     if (!isfinite(data->g[i])) {
       data->failed = 1;
       return;
     }
-    for (int j = i - 1; j >= 0; --j) data->g[j] -= data->h[i][j] * data->g[i];
+    for (int j = i - 1; j >= 0; --j) data->g[j] -= h[i * stride + j] * data->g[i];
   }
 }
 
 static __global__ void update(unsigned long size, const double* directions, double* increment, const KrylovData* data) {
-  if (data->failed || !data->iterations) return;
+  if (data->failed || !data->cycle) return;
   for (unsigned long j = blockIdx.x * threads + threadIdx.x; j < size; j += gridDim.x * threads)
-    increment[j] = combination(size, j, data->iterations, directions, data->g, 0.0, false);
+    increment[j] = combination(size, j, data->cycle, directions, data->g, increment[j], false);
 }
 
 }  // namespace fgmres
 
-/*--- All work, including apply(v, z, w), runs on the captured stream. The host
- * enqueues the bounded sequence without inspecting a device scalar. Each
- * apply kernel must return when data->done, just like the kernels above. ---*/
-template <class Apply>
-void solveFGMRES(unsigned long size, unsigned steps, double tol, const double* rhs, double* increment, double* basis,
-                 double* directions, KrylovData* data, cudaStream_t stream, Apply apply) {
-  if (steps == 0 || steps > KrylovData::maxSteps || size == 0) {
-    gpuErrChk(cudaErrorInvalidValue);
-    return;
-  }
-  constexpr auto threads = fgmres::threads;
-  const auto count = (size + threads - 1) / threads;
-  const auto blocks = static_cast<unsigned>(count > 1024 ? 1024 : count);
-  gpuErrChk(cudaMemsetAsync(data, 0, sizeof(*data), stream));
-  gpuErrChk(cudaMemsetAsync(increment, 0, size * sizeof(double), stream));
-  fgmres::dot<<<blocks, threads, 0, stream>>>(size, rhs, rhs, &data->norm0, data);
-  fgmres::initialize<<<1, 1, 0, stream>>>(tol, data);
-  fgmres::normalize<<<blocks, threads, 0, stream>>>(size, rhs, basis, data);
-
-  for (unsigned i = 0; i < steps; ++i) {
-    auto* v = basis + i * size;
-    auto* w = v + size;
-    apply(v, directions + i * size, w);
-
-    const dim3 grid(blocks, i + 1);
-    fgmres::dot<<<grid, threads, 0, stream>>>(size, basis, w, data->h[i], data);
-    fgmres::project<<<blocks, threads, 0, stream>>>(size, i, basis, w, data->h[i], i < 5, data);
-    if (i >= 5) {
-      fgmres::dot<<<grid, threads, 0, stream>>>(size, basis, w, data->correction, data);
-      fgmres::project<<<blocks, threads, 0, stream>>>(size, i, basis, w, data->correction, true, data);
+/*--- Both single-device graph capture and partitioned execution use the
+ * same Arnoldi recurrence. apply(i, true) multiplies the accumulated solution
+ * without preconditioning it, including the halo exchange at each restart. ---*/
+template <class Each, class Apply, class Sum>
+void solveFGMRES(unsigned steps, unsigned window, double tol, Each each, Apply apply, Sum sum) {
+  constexpr unsigned t = fgmres::threads;
+  each([](KrylovSystem s) {
+    gpuErrChk(cudaMemsetAsync(s.data, 0, sizeof(KrylovData), s.stream));
+    gpuErrChk(cudaMemsetAsync(s.increment, 0, s.size * sizeof(double), s.stream));
+  });
+  for (unsigned remaining = steps; remaining;) {
+    const bool first = remaining == steps;
+    const unsigned length = std::min(window, remaining);
+    if (!first) apply(0, true);
+    each([&](KrylovSystem s) {
+      if (!first) {
+        fgmres::residual<<<s.grid, t, 0, s.stream>>>(s.size, s.rhs, s.basis, s.basis, s.data);
+        gpuErrChk(cudaMemsetAsync(&s.data->squared, 0, sizeof(double), s.stream));
+        gpuErrChk(cudaMemsetAsync(s.data->g, 0, (length + 1) * sizeof(double), s.stream));
+      }
+      gpuErrChk(cudaMemsetAsync(s.h, 0, size_t(length) * s.stride * sizeof(double), s.stream));
+      auto* r = first ? s.rhs : s.basis;
+      fgmres::dot<<<s.grid, t, 0, s.stream>>>(s.size, r, r, &s.data->squared, s.data);
+    });
+    sum(1, [](KrylovSystem s) { return &s.data->squared; });
+    each([&](KrylovSystem s) {
+      fgmres::initialize<<<1, 1, 0, s.stream>>>(tol, first, s.data);
+      fgmres::normalize<<<s.grid, t, 0, s.stream>>>(s.size, first ? s.rhs : s.basis, s.basis, s.data);
+    });
+    for (unsigned i = 0; i < length; ++i) {
+      apply(i, false);
+      const unsigned passes = i < 5 ? 1 : 2;
+      for (unsigned pass = 0; pass < passes; ++pass) {
+        auto field = [=](KrylovSystem s) { return pass ? s.data->correction : s.column(i); };
+        each([&](KrylovSystem s) {
+          auto* w = s.basis + (i + 1) * s.size;
+          fgmres::dot<<<dim3(s.grid, i + 1), t, 0, s.stream>>>(s.size, s.basis, w, field(s), s.data);
+        });
+        sum(i + 1, field);
+        each([&](KrylovSystem s) {
+          auto* w = s.basis + (i + 1) * s.size;
+          fgmres::project<<<s.grid, t, 0, s.stream>>>(s.size, i, s.basis, w, field(s), pass + 1 == passes,
+                                                     s.column(i) + i + 1, s.data);
+        });
+      }
+      sum(1, [=](KrylovSystem s) { return s.column(i) + i + 1; });
+      each([&](KrylovSystem s) {
+        fgmres::finishColumn<<<1, 1, 0, s.stream>>>(i, tol, s.column(i), s.data);
+        auto* w = s.basis + (i + 1) * s.size;
+        if (i + 1 < length) fgmres::normalize<<<s.grid, t, 0, s.stream>>>(s.size, w, w, s.data);
+      });
     }
-    fgmres::finishColumn<<<1, 1, 0, stream>>>(i, steps, tol, data);
-    if (i + 1 < steps) fgmres::normalize<<<blocks, threads, 0, stream>>>(size, w, w, data);
+    each([](KrylovSystem s) {
+      fgmres::backsolve<<<1, 1, 0, s.stream>>>(s.data, s.h, s.stride);
+      fgmres::update<<<s.grid, t, 0, s.stream>>>(s.size, s.directions, s.increment, s.data);
+    });
+    remaining -= length;
   }
-  fgmres::backsolve<<<1, 1, 0, stream>>>(data);
-  fgmres::update<<<blocks, threads, 0, stream>>>(size, directions, increment, data);
   gpuErrChk(cudaPeekAtLastError());
 }
 

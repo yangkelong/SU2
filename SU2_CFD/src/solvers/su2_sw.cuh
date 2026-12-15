@@ -137,6 +137,38 @@ __global__ void mswPrepare(Options o, View<D> v) {
   v.sensor[i] = sensor;
 }
 
+template <int D>
+__device__ inline double mswPartialSensor(const View<D>& v, unsigned i) {
+  const bool boundary = v.physical[i];
+  const double pressure = v.state[i].p;
+  double sensor = 0.0;
+  for (unsigned k = v.row[i]; k < v.row[i + 1]; ++k) {
+    const int idx = v.incident[k];
+    const auto& edge = v.edges[abs(idx) - 1];
+    const unsigned j = idx > 0 ? edge.right : edge.left;
+    if (v.periodicNode[j] || (boundary && !v.physical[j])) continue;
+    const double neighbor = v.state[j].p;
+    // PERIODIC_SENSOR divides the running maximum by the local pressure scale.
+    sensor = fmax(sensor, fabs(neighbor - pressure)) / fmin(neighbor, pressure);
+  }
+  return sensor;
+}
+
+template <int D>
+__global__ void completePeriodicMsw(Options o, View<D> v, unsigned pair) {
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= o.stencil) return;
+  for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
+    const auto& face = v.faces[a];
+    if (face.kind != Boundary::Periodic || face.pair != pair || face.neighbor <= i) continue;
+    const unsigned j = face.neighbor;
+    const double left = fmax(v.sensor[i], mswPartialSensor(v, j));
+    const double right = fmax(v.sensor[j], mswPartialSensor(v, i));
+    v.sensor[i] = left;
+    v.sensor[j] = right;
+  }
+}
+
 template <int D, bool Modified, bool Interior>
 __device__ inline void swFlux(const State<D>& l, const State<D>& r, const double* normal, const Options& o,
                               double sensorL, double sensorR, bool fallback, double* flux, double* jacLeft,

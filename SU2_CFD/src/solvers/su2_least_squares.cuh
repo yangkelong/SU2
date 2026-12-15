@@ -54,22 +54,20 @@ __global__ void leastSquares(Options o, View<D> v, bool weighted, double* factor
   if constexpr (!Setup)
     for (int k = 0; k < entries; ++k) matrix[k] = factors[i * entries + k];
 
-  // For periodic points the donor contribution is added before solving.
-  // Exclude donor-side edges lying on the interface to avoid duplication.
-  const Face* pair = nullptr;
-  if (o.periodic && v.periodicNode[i]) {
-    for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a)
-      if (v.faces[a].kind == Boundary::Periodic) pair = v.faces + a;
-  }
+  // Add every donor half before solving, excluding duplicated interface edges.
+  const unsigned faces = o.periodic && v.periodicNode[i] ? v.boundary[i + 1] : v.boundary[i];
   for (int row = 0; row < active; ++row) {
     double rhs[D]{};
-    for (int side = 0; side < (pair ? 2 : 1); ++side) {
-      const size_t center = side ? pair->neighbor : i;
-      const auto* rot = side && pair->rotating ? pair->donorRotation : nullptr;
-      for (unsigned a = v.row[center]; a < v.row[center + 1]; ++a) {
-        const int e = v.incident[a];
+    for (unsigned a = v.boundary[i]; a <= faces; ++a) {
+      const bool donor = a > v.boundary[i];
+      const Face* face = donor ? v.faces + a - 1 : nullptr;
+      if (donor && face->kind != Boundary::Periodic) continue;
+      const size_t center = donor ? face->neighbor : i;
+      const auto* rot = donor && face->rotating ? face->donorRotation : nullptr;
+      for (unsigned b = v.row[center]; b < v.row[center + 1]; ++b) {
+        const int e = v.incident[b];
         const size_t j = e > 0 ? v.edges[e - 1].right : v.edges[-e - 1].left;
-        if (side && v.periodicNode[j]) continue;
+        if (donor && v.periodicNode[j]) continue;
         double dx[D]{}, norm = 0;
         for (int d = 0; d < D; ++d) {
           if (rot) {

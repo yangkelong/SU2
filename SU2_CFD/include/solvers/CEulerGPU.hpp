@@ -28,7 +28,7 @@ struct Face {
   unsigned neighbor;
   bool atWall;
   double value, temperature, direction[3], turb[2], area, normalDistance;
-  unsigned node;
+  unsigned node, pair;
   int monitor;
   bool wall, noSlip, massFlow, passive, rotating;
   double spacing;
@@ -44,7 +44,7 @@ struct Mesh {
   std::vector<Face> faces;
   std::vector<unsigned> row, boundary;
   std::vector<int> incident;
-  std::vector<double> volume, coord, distance, sharp, maxLength, scalar, eddy, blend;
+  std::vector<double> volume, fullVolume, coord, distance, sharp, maxLength, scalar, eddy, blend;
 };
 
 enum class Gradient { GreenGauss, LeastSquares, Weighted };
@@ -71,25 +71,34 @@ struct Options {
   }
   unsigned reconVars;  // extra pressure, and for non-SIMD schemes density and enthalpy
   double mach, mswAlpha, jst2, jst4, jstFix, jstStretch;
-  unsigned points, edges, faces, monitors, steps, scalars;
+  unsigned points, edges, faces, monitors, steps, scalars, periodicPairs;
+  unsigned window;
+  bool ilu, adaptive;
+  unsigned historyLength;
+  double adapt[6];
   /*--- Owned points, gradient stencil (one ring) and total points
    * (two rings when needed) coincide on a single device. ---*/
   unsigned nodes, stencil, devices, dualOrder;
   bool physicalStep;
   double physicalDt;
-  bool viscous, inc, sa, sst, sst2003, accurateTurb, muscl, periodic;
+  bool viscous, sutherland, inc, sa, sst, sst2003, accurateTurb, muscl, periodic;
   bool turbReducer, musclTurb, limitCutoff;
   Limiter flowLimiter, turbLimiter;
   double musclKappa, turbKappa, venkatCoeff, distanceScale;
   bool wang() const { return flowLimiter.kind == Limiter::Kind::Wang || turbLimiter.kind == Limiter::Kind::Wang; }
-  double mu, gas, pr, prt, betaFactor, scalarCfl, diffusion, maxTurb;
+  double mu, muRef, muTemperatureRef, muS, gas, pr, prt, betaFactor, scalarCfl, diffusion, maxTurb;
   double scalarInf[8], buffetK, buffetLambda, areaRef;
   double gamma, kappa, entropy, cfl, dtMax, maxUpdate, tolerance, epsilon;
   double rhoInf, pInf, velInf[3], forceRef, lengthRef;
   double cosAlpha, sinAlpha, cosBeta, sinBeta;
 };
 
+struct CflStats {
+  double minimum, maximum, sum;
+};
+
 struct Report {
+  CflStats cfl;
   double rms[5], maximum[5], dtMin, dtMax, linearResidual;
   unsigned location[5], linearSteps;
   int failed;
@@ -111,7 +120,7 @@ class DeviceEuler {
   virtual void Step(Report& report, Loads* loads, ScalarReport* extra, double* buffet, bool pastLimit) = 0;
   virtual void EndTimeStep() = 0;
   virtual void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes,
-                        double* eddy, double* dissipation) const = 0;
+                        double* eddy, double* dissipation, double* cfl, double* flowTurb) const = 0;
 };
 
 std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Options& options, const double* solution);
@@ -127,7 +136,7 @@ class CEulerGPU {
   std::unique_ptr<su2gpu::DeviceEuler> device;
   std::vector<su2gpu::Loads> loads;
   std::vector<int> monitoring;
-  std::vector<double> dt, eddy, buffet, dissipation;
+  std::vector<double> dt, eddy, buffet, dissipation, cfl, flowTurb;
 
  public:
   CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config);

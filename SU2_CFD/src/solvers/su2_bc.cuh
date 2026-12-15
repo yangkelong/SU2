@@ -130,7 +130,7 @@ __device__ void thermalWall(Options o, const Face& face, const State<D>* state, 
   double transfer = face.value;
   if (fixed) {
     const double cp = o.gamma * o.gas / (o.gamma - 1);
-    transfer = cp * (o.mu / o.pr + (eddy ? eddy[face.node] / o.prt : 0)) / face.normalDistance;
+    transfer = cp * (laminarViscosity(o, s) / o.pr + (eddy ? eddy[face.node] / o.prt : 0)) / face.normalDistance;
   }
   transfer *= face.area;
   energy += transfer * (sample.p / (o.gas * sample.rho) - face.temperature);

@@ -7,6 +7,50 @@
 #pragma once
 
 /*--- Included after the device mesh view in CEulerGPU.cu. ---*/
+template <int D>
+__device__ inline double jstNeighborCount(const Options& o, const View<D>& v, unsigned i) {
+  double count = v.row[i + 1] - v.row[i];
+  if (!o.periodic) return count;
+  for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
+    const auto& face = v.faces[a];
+    if (face.kind != Boundary::Periodic) continue;
+    const unsigned donor = face.neighbor;
+    for (unsigned b = v.row[donor]; b < v.row[donor + 1]; ++b) {
+      const int idx = v.incident[b];
+      const auto& edge = v.edges[abs(idx) - 1];
+      const unsigned j = idx > 0 ? edge.right : edge.left;
+      count += !v.periodicNode[j];
+    }
+  }
+  return count;
+}
+
+template <int D>
+__device__ inline void jstPartial(const View<D>& v, unsigned i, double& numerator, double& denominator,
+                                  double* laplacian) {
+  constexpr int N = D + 2;
+  numerator = denominator = 0.0;
+  if (laplacian)
+    for (int k = 0; k < N; ++k) laplacian[k] = 0.0;
+  const auto& here = v.state[i];
+  const double* ui = v.solution + i * N;
+  const bool boundary = v.physical[i];
+  for (unsigned a = v.row[i]; a < v.row[i + 1]; ++a) {
+    const int idx = v.incident[a];
+    const auto& edge = v.edges[abs(idx) - 1];
+    const unsigned j = idx > 0 ? edge.right : edge.left;
+    if (v.periodicNode[j] || (boundary && !v.physical[j])) continue;
+    const auto& there = v.state[j];
+    numerator += there.p - here.p;
+    denominator += there.p + here.p;
+    if (laplacian) {
+      const double* uj = v.solution + j * N;
+      for (int k = 0; k < N; ++k) laplacian[k] += uj[k] - ui[k];
+      laplacian[N - 1] += there.p - here.p;
+    }
+  }
+}
+
 template <int D, bool KE>
 __global__ void jstPrepare(Options o, View<D> v) {
   constexpr int N = D + 2;
@@ -36,10 +80,69 @@ __global__ void jstPrepare(Options o, View<D> v) {
     if (face.kind == Boundary::Periodic || (face.wall && !face.noSlip)) continue;
     lambda += spectralRadius(here, here, face.normal);
   }
-  v.sensor[i] = denominator > 0.0 ? fabs(numerator) / denominator : 0.0;
+  v.sensor[i] = (o.periodic && v.periodicNode[i]) ? numerator :
+                    (denominator > 0.0 ? fabs(numerator) / denominator : 0.0);
+  if (o.periodic) v.sensorDenominator[i] = denominator;
   v.lambda[i] = lambda;
+  v.neighbors[i] = jstNeighborCount(o, v, i);
   if constexpr (!KE)
     for (int k = 0; k < N; ++k) v.laplacian[i * N + k] = laplacian[k];
+}
+
+template <int D, bool KE>
+__global__ void completePeriodicJst(Options o, View<D> v, unsigned pair) {
+  constexpr int N = D + 2;
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= o.stencil) return;
+  for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
+    const auto& face = v.faces[a];
+    if (face.kind != Boundary::Periodic || face.pair != pair || face.neighbor <= i) continue;
+    const unsigned j = face.neighbor;
+    const double lambda = v.lambda[i] + v.lambda[j];
+    double leftNumerator = v.sensor[i], rightNumerator = v.sensor[j];
+    double leftDenominator = v.sensorDenominator[i], rightDenominator = v.sensorDenominator[j];
+    double partialNumerator = 0.0, partialDenominator = 0.0;
+    double partialLeft[N], partialRight[N], rotated[N];
+    double* leftLaplacian = KE ? nullptr : partialLeft;
+    double* rightLaplacian = KE ? nullptr : partialRight;
+
+    jstPartial(v, j, partialNumerator, partialDenominator, rightLaplacian);
+    leftNumerator += partialNumerator;
+    leftDenominator += partialDenominator;
+    if constexpr (!KE) {
+      if (face.rotating) {
+        rotatePeriodicConservative<D>(face.donorRotation, partialRight, rotated);
+        for (int k = 0; k < N; ++k) v.laplacian[i * N + k] += rotated[k];
+      } else {
+        for (int k = 0; k < N; ++k) v.laplacian[i * N + k] += partialRight[k];
+      }
+    }
+
+    jstPartial(v, i, partialNumerator, partialDenominator, leftLaplacian);
+    rightNumerator += partialNumerator;
+    rightDenominator += partialDenominator;
+    if constexpr (!KE) {
+      if (face.rotating) {
+        rotatePeriodicConservative<D>(face.rotation, partialLeft, rotated);
+        for (int k = 0; k < N; ++k) v.laplacian[j * N + k] += rotated[k];
+      } else {
+        for (int k = 0; k < N; ++k) v.laplacian[j * N + k] += partialLeft[k];
+      }
+    }
+    v.sensor[i] = leftNumerator;
+    v.sensor[j] = rightNumerator;
+    v.sensorDenominator[i] = leftDenominator;
+    v.sensorDenominator[j] = rightDenominator;
+    v.lambda[i] = v.lambda[j] = lambda;
+  }
+}
+
+template <int D>
+__global__ void normalizeJstSensor(Options o, View<D> v) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= o.stencil || !v.periodicNode[i]) return;
+  const double denom = v.sensorDenominator[i];
+  v.sensor[i] = denom > 0 ? fabs(v.sensor[i]) / denom : 0;
 }
 
 template <int D>
@@ -88,7 +191,7 @@ __device__ inline void jst(const Options& o, const View<D>& v, unsigned i, unsig
   const double phiLeft = pow(0.25 * v.lambda[i] / avgLambda, o.jstStretch);
   const double phiRight = pow(0.25 * v.lambda[j] / avgLambda, o.jstStretch);
   const double lambda = 4.0 * phiLeft * phiRight / (phiLeft + phiRight) * avgLambda;
-  const double ni = v.row[i + 1] - v.row[i], nj = v.row[j + 1] - v.row[j];
+  const double ni = v.neighbors[i], nj = v.neighbors[j];
   const double sc2 = 3.0 * (ni + nj) / (ni * nj);
   const double eps2 = o.jst2 * 0.5 * (v.sensor[i] + v.sensor[j]) * sc2;
   const double eps4 = KE ? 0.0 : fmax(0.0, o.jst4 - eps2) * 0.25 * sc2 * sc2;

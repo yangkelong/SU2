@@ -29,18 +29,17 @@ __device__ void rotateGradients(int width, const double* rotation, const double*
   }
 }
 
-/*--- Green-Gauss communication adds partial integrals before the single
- * division by the complete periodic control volume. ---*/
+/*--- Each partial Green-Gauss contribution already uses the full periodic
+ * volume. Accumulate one direction at a time, including corners. ---*/
 template <int D>
-__global__ void completePeriodicGradients(Options o, View<D> v, int active) {
+__global__ void completePeriodicGradients(Options o, View<D> v, int active, unsigned pair) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.stencil) return;
   const int width = D + 1 + o.scalars + o.reconVars;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
-    if (face.kind != Boundary::Periodic || face.neighbor <= i) continue;
+    if (face.kind != Boundary::Periodic || face.pair != pair || face.neighbor <= i) continue;
     const size_t j = face.neighbor;
-    const double volume = v.volume[i] + v.volume[j];
     if (face.rotating) {
       double outgoing[(D + 6) * D], incoming[(D + 6) * D];
       auto* left = v.grad + i * width * D;
@@ -48,16 +47,16 @@ __global__ void completePeriodicGradients(Options o, View<D> v, int active) {
       rotateGradients<D>(active, face.rotation, left, outgoing);
       rotateGradients<D>(active, face.donorRotation, right, incoming);
       for (int k = 0; k < active * D; ++k) {
-        left[k] = (left[k] * v.volume[i] + incoming[k] * v.volume[j]) / volume;
-        right[k] = (right[k] * v.volume[j] + outgoing[k] * v.volume[i]) / volume;
+        left[k] = left[k] + incoming[k];
+        right[k] = right[k] + outgoing[k];
       }
       continue;
     }
     for (int k = 0; k < active; ++k) {
       for (int d = 0; d < D; ++d) {
         const size_t li = (i * width + k) * D + d, lj = (j * width + k) * D + d;
-        const double sum = v.volume[i] * v.grad[li] + v.volume[j] * v.grad[lj];
-        v.grad[li] = v.grad[lj] = sum / volume;
+        const double sum = v.grad[li] + v.grad[lj];
+        v.grad[li] = v.grad[lj] = sum;
       }
     }
   }
@@ -67,13 +66,13 @@ __global__ void completePeriodicGradients(Options o, View<D> v, int active) {
  * passive row participates only through its diagonal and residual before
  * being removed from an implicit solve. ---*/
 template <int K, int D>
-__global__ void completePeriodicTurbulence(Options o, View<D> v) {
+__global__ void completePeriodicTurbulence(Options o, View<D> v, unsigned pair) {
   constexpr int B = K * K;
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.points) return;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
-    if (face.kind != Boundary::Periodic || face.neighbor <= i) continue;
+    if (face.kind != Boundary::Periodic || face.pair != pair || face.neighbor <= i) continue;
     const size_t active = face.passive ? face.neighbor : i;
     const size_t passive = face.passive ? i : face.neighbor;
     for (int k = 0; k < K; ++k) {
@@ -94,11 +93,7 @@ __global__ void preparePeriodicTurbulence(Options o, View<D> v) {
   constexpr int B = K * K;
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.points || !o.steps) return;
-  double volume = v.volume[i];
-  for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
-    const auto& face = v.faces[a];
-    if (face.kind == Boundary::Periodic) volume += v.volume[face.neighbor];
-  }
+  const double volume = v.fullVolume[i];
   double* block = v.diagonal + i * B;
   for (int k = 0; k < K; ++k) block[k * K + k] += volume / turbDt(o, v, i);
   double work[B];
@@ -107,9 +102,9 @@ __global__ void preparePeriodicTurbulence(Options o, View<D> v) {
 }
 
 template <int K, int D>
-__global__ void copyPeriodicTurbulence(Options o, View<D> v) {
+__global__ void copyPeriodicTurbulence(Options o, View<D> v, unsigned pair) {
   const size_t a = blockIdx.x * blockDim.x + threadIdx.x;
-  if (a >= o.faces || !v.faces[a].passive || v.faces[a].node >= o.points) return;
+  if (a >= o.faces || v.faces[a].pair != pair || !v.faces[a].passive || v.faces[a].node >= o.points) return;
   const auto& face = v.faces[a];
   for (int k = 0; k < K; ++k)
     v.scalar[face.node * K + k] = v.scalar[face.neighbor * K + k];

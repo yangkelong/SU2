@@ -81,7 +81,7 @@ __global__ void roeSensors(Options o, View<D> v) {
   }
   const double omega = sqrt(omega2);
   const double rho = v.state[i].rho;
-  const double nu = o.mu / rho + ((o.sa || o.sst) ? v.eddy[i] / rho : 0.0);
+  const double nu = laminarViscosity(o, v.state[i]) / rho + ((o.sa || o.sst) ? v.eddy[i] / rho : 0.0);
   if (fd) {
     const double d = v.distance[i];
     const double scale = fmax(sqrt(grad2), 1e-10) * (0.41 * 0.41) * (d * d);

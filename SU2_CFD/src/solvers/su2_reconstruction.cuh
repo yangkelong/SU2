@@ -122,11 +122,11 @@ __device__ void donorExtrema(const Options& o, const View<D>& v, const Face& fac
 }
 
 template <int D, bool Turb>
-__global__ void matchLimiters(Options o, View<D> v) {
+__global__ void matchLimiters(Options o, View<D> v, unsigned pair) {
   const size_t a = blockIdx.x * blockDim.x + threadIdx.x;
   if (a >= o.faces || (v.pastLimit && *v.pastLimit)) return;
   const auto& f = v.faces[a];
-  if (f.kind != Boundary::Periodic || f.node >= f.neighbor) return;
+  if (f.kind != Boundary::Periodic || f.pair != pair || f.node >= f.neighbor) return;
   const int width = D + 1 + o.scalars + o.reconVars;
   for (int k = 0; k < width; ++k) {
     if ((k > D && k <= D + int(o.scalars)) != Turb || (f.rotating && k < D)) continue;

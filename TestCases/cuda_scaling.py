@@ -12,7 +12,7 @@ import subprocess
 from cuda_extended_regression import options
 
 
-def measure(directory, exe, cfg, devices, threads):
+def measure(directory, exe, cfg, devices, threads, elapsed=None):
     directory.mkdir(parents=True, exist_ok=False)
     flag = "YES" if devices else "NO"
     config = dict(cfg, ENABLE_CUDA=flag, CUDA_FLOW=flag)
@@ -38,16 +38,23 @@ def measure(directory, exe, cfg, devices, threads):
     times = [row.pop("FlowIterTime(s)") for row in rows]
     if not all(t > 0 and math.isfinite(t) for t in times):
         raise RuntimeError("Missing or invalid iteration time")
+    if elapsed is not None:
+        elapsed.extend(times)
     return sum(times), rows
 
 
-def verify(ref, actual):
+def verify(ref, actual, ilu_tolerance=None):
     for i, (a, b) in enumerate(zip(ref, actual)):
         if a.keys() != b.keys():
             raise RuntimeError("Inconsistent history fields")
         for key, x in a.items():
             y = b[key]
-            if key.startswith("rms["):
+            if ilu_tolerance and ("Linear_Solver" in key or "LinSol" in key):
+                # Block-Jacobi partitions and coloring change the number of iterations.
+                if not math.isfinite(y) or ("LinSolRes" in key and 10**y > ilu_tolerance):
+                    raise RuntimeError(f"Iteration {i}, ILU solve missed tolerance: {key} = {y}")
+                continue
+            if key.startswith("rms[") or "LinSolRes" in key:
                 x, y = 10**x, 10**y
             if not (math.isfinite(x) and math.isfinite(y) and math.isclose(x, y, rel_tol=1e-7, abs_tol=1e-10)):
                 raise RuntimeError(f"Iteration {i}, {key} mismatch {x} versus {y}")
@@ -70,7 +77,12 @@ def main():
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--adaptive", choices=["JACOBI", "ILU"],
+                        help="use the adaptive CFL and restarted FGMRES benchmark preset for this preconditioner")
+    parser.add_argument("--rho-drop", type=float, help="also report time to reduce log10(RMS density) by this amount")
     args = parser.parse_args()
+    if args.rho_drop is not None and not (math.isfinite(args.rho_drop) and args.rho_drop > 0):
+        parser.error("--rho-drop must be positive and finite")
     if min(args.steps, args.repeat, args.threads) < 1:
         parser.error("steps, repeat and threads must be positive")
     if min(args.mesh) < 2 or min(args.gpus) < 1 or max(args.gpus) > min(64, math.prod(args.mesh)):
@@ -89,20 +101,41 @@ def main():
                    SLOPE_LIMITER_FLOW="VENKATAKRISHNAN")
     cfg.update(ITER=args.steps, MESH_BOX_SIZE=tuple(args.mesh), LINEAR_SOLVER_ITER=8, OUTPUT_PRECISION=15,
                HISTORY_OUTPUT="(ITER,FLOW_ITER_TIME,RMS_RES,AERO_COEFF,LINSOL)", OUTPUT_FILES="(NONE)")
+    if args.adaptive:
+        cfg.update(CFL_NUMBER=0.8, CFL_ADAPT="YES", CFL_ADAPT_PARAM="(0.5,1.15,0.2,3,0.05,2)",
+                   LINEAR_SOLVER="RESTARTED_FGMRES", LINEAR_SOLVER_RESTART_FREQUENCY=4,
+                   LINEAR_SOLVER_PREC=args.adaptive, LINEAR_SOLVER_ERROR="1e-8",
+                   HISTORY_OUTPUT="(ITER,FLOW_ITER_TIME,RMS_RES,AERO_COEFF,LINSOL,CFL_NUMBER)")
+        if args.adaptive == "ILU":
+            cfg.update(CFL_NUMBER=0.4, CFL_ADAPT_PARAM="(0.5,1.1,0.2,0.8,0.1,2)",
+                       LINEAR_SOLVER_ITER=16, LINEAR_SOLVER_ERROR="1e-11")
     exe = args.solver.resolve()
     cases = [("cpu", exe, 0)] + [(f"gpu{n}", exe, n) for n in args.gpus]
     if args.baseline:
         cases.append(("old2", args.baseline.resolve(), 2))
     results = {label: [] for label, _, _ in cases}
+    drop_results = []
     ref = None
     for r in range(args.repeat):
         for label, binary, count in cases[::1 if r % 2 == 0 else -1]:
-            duration, rows = measure(args.directory / f"{r+1}-{label}", binary, cfg, count, args.threads)
+            elapsed = []
+            duration, rows = measure(args.directory / f"{r+1}-{label}", binary, cfg, count, args.threads, elapsed)
             print(f"{label} {r+1} {duration:.8f} s", flush=True)
             if ref is None:
                 ref = rows
-            verify(ref, rows)
+            verify(ref, rows, float(cfg["LINEAR_SOLVER_ERROR"]) if args.adaptive == "ILU" else None)
+            if args.rho_drop is not None:
+                target = ref[0]["rms[Rho]"] - args.rho_drop
+                step = next((i for i, row in enumerate(rows, 1) if row["rms[Rho]"] <= target), None)
+                drop_results.append([label, r+1, target, step, sum(elapsed[:step]) if step else None])
             results[label].append(duration)
+    if drop_results:
+        with (args.directory / "time_to_drop.csv").open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["case", "repeat", "target_log10_rho", "steps", "seconds"])
+            writer.writerows(drop_results)
+        if any(row[-1] is None for row in drop_results):
+            print("Some runs did not reach the requested density residual. See time_to_drop.csv.")
     times = {label: median(runs) for label, runs in results.items()}
     print(f"{args.model}, {args.flux}, {math.prod(args.mesh)} nodes, {args.steps} steps, {args.threads} threads")
     print("Median seconds", times)
