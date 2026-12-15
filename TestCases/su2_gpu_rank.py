@@ -107,6 +107,19 @@ def configuration(rank, cpus, gpus, environ, available_cpus):
         raise LaunchError("local rank must be non-negative")
     cpu = select_cpu(rank, cpus, available_cpus)
     gpu = select_gpu(rank, gpus, environ)
+    # MPICH CUDA IPC needs the same ordinal map on all ranks. CConfig
+    # selects one GPU per node-local rank within this ordered allocation.
+    direct = (environ.get("SU2_CUDA_COMM") == "MPI_DIRECT" or
+              environ.get("SU2_CUDA_AMGX_COMM") == "MPI_DIRECT")
+    if direct:
+        visible = visible_devices(environ)
+        if visible is None or len(visible) > 1:
+            gpu = ",".join(select_gpu(i, gpus, environ) for i in range(len(gpus)))
+        else:
+            # A scheduler-imposed single-GPU mask must never be widened.
+            # Avoid MPICH opening handles from devices invisible to this rank.
+            environ = environ.copy()
+            environ.setdefault("MPIR_CVAR_CH4_IPC_GPU_P2P_THRESHOLD", "2147483647")
     child_environ = environ.copy()
     child_environ["CUDA_VISIBLE_DEVICES"] = gpu
     child_environ["OMP_NUM_THREADS"] = "1"

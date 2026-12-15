@@ -173,7 +173,8 @@ class PartitionedEuler final : public DeviceEuler {
 #ifdef SU2_CUDA_MPI
   std::unique_ptr<MpiTransport> mpi;
 #ifdef SU2_CUDA_AMGX
-  std::unique_ptr<AmgxFlow> amgx;
+  std::unique_ptr<AmgxResources> amgx;
+  std::unique_ptr<AmgxMatrix> flowMatrix, turbMatrix;
   double* norms = nullptr;
 #endif
 #endif
@@ -388,7 +389,9 @@ class PartitionedEuler final : public DeviceEuler {
       mpi = std::make_unique<MpiTransport>(o,mesh,part,N);
 #ifdef SU2_CUDA_AMGX
       if (o.amgx) {
-        amgx = std::make_unique<AmgxFlow>(o, mesh, N);
+        amgx = std::make_unique<AmgxResources>(o, mesh);
+        flowMatrix = std::make_unique<AmgxMatrix>(*amgx, N);
+        if (o.amgxTurb && (o.sa || o.sst)) turbMatrix = std::make_unique<AmgxMatrix>(*amgx, o.scalars);
         norms = part.template allocate<double>(2);
       }
 #endif
@@ -507,6 +510,8 @@ class PartitionedEuler final : public DeviceEuler {
 #ifdef SU2_CUDA_MPI
     if (mpi) {
 #ifdef SU2_CUDA_AMGX
+      turbMatrix.reset();
+      flowMatrix.reset();
       amgx.reset();
 #endif
       mpi.reset();
@@ -660,17 +665,28 @@ class PartitionedEuler final : public DeviceEuler {
   template <int K>
   void solve() {
 #ifdef SU2_CUDA_AMGX
-    if (K == N && amgx) {
+    AmgxMatrix* selected = K == N ? flowMatrix.get() : global.amgxTurb ? turbMatrix.get() : nullptr;
+    if (selected) {
       auto& part = *partitions.front();
       const auto stream = part.stream;
       auto& v = part.v;
-      const int steps = amgx->solve(v, stream);
+      const auto system = part.template system<K>();
+      const double* rhs = system.rhs;
+      if (selected->refine()) {
+        gpuErrChk(cudaMemsetAsync(norms, 0, sizeof(double), stream));
+        amgxNorm<<<system.grid, fgmres::threads, 0, stream>>>(system.size, rhs, nullptr, norms);
+        mpi->sum(norms, 1, stream);
+        scaleAmgx<<<system.grid, fgmres::threads, 0, stream>>>(system.size, rhs, norms, part.basis, false);
+        rhs = part.basis;
+      }
+      const int steps = selected->template solve<K>(v, rhs, stream);
+      if (selected->refine())
+        scaleAmgx<<<system.grid, fgmres::threads, 0, stream>>>(system.size, v.increment, norms, v.increment, true);
       gpuErrChk(cudaMemsetAsync(v.krylov, 0, sizeof(KrylovData), stream));
       v.localZ = v.increment;
-      exchange<N>();
+      exchange<K>();
       gpuErrChk(cudaMemsetAsync(norms, 0, 2 * sizeof(double), stream));
-      const auto system = part.template system<N>();
-      amgxNorm<<<dim3(system.grid, 2), fgmres::threads, 0, stream>>>(system.size, v.residual, part.basis, norms);
+      amgxNorm<<<dim3(system.grid, 2), fgmres::threads, 0, stream>>>(system.size, system.rhs, part.basis, norms);
       mpi->sum(norms, 2, stream);
       amgxReport<<<1, 1, 0, stream>>>(norms, steps, v.krylov);
       return;

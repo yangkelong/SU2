@@ -70,6 +70,21 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(environ["CUDA_VISIBLE_DEVICES"], "3")
         self.assertEqual(original["CUDA_VISIBLE_DEVICES"], "5,4,3,2")
 
+    def test_cuda_aware_uses_a_common_device_map(self):
+        for key in ("SU2_CUDA_COMM", "SU2_CUDA_AMGX_COMM"):
+            for rank in range(4):
+                original = {key: "MPI_DIRECT", "CUDA_VISIBLE_DEVICES": "5,4,3,2"}
+                _, env = launcher.configuration(rank, self.cpus, [3, 2, 1, 0], original, self.available)
+                self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "2,3,4,5")
+                self.assertEqual(env["SU2_CUDA_GPUS"], "1")
+
+    def test_cuda_aware_keeps_scheduler_mask(self):
+        original = {"SU2_CUDA_COMM": "MPI_DIRECT", "CUDA_VISIBLE_DEVICES": "5"}
+        _, env = launcher.configuration(2, self.cpus, [0], original, self.available)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "5")
+        self.assertEqual(env["MPIR_CVAR_CH4_IPC_GPU_P2P_THRESHOLD"], "2147483647")
+        self.assertNotIn("MPIR_CVAR_CH4_IPC_GPU_P2P_THRESHOLD", original)
+
     def test_single_scheduler_assigned_gpu_is_preserved(self):
         original = {"CUDA_VISIBLE_DEVICES": "GPU-rank-3"}
         _, environ = launcher.configuration(

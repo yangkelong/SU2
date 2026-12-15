@@ -6,6 +6,18 @@
  */
 #pragma once
 
+// CUDA-aware MPI is opt-in. A CUDA build alone does not guarantee that the
+// loaded MPI library accepts device pointers (e.g. MPIR_CVAR_ENABLE_GPU=0).
+inline bool cudaAwareMpiAvailable() {
+#if defined(MPICH_NUMVERSION) && defined(MPIX_GPU_SUPPORT_CUDA)
+  return MPIX_Query_cuda_support() != 0;
+#elif defined(OMPI_HAVE_MPI_EXT_CUDA) && OMPI_HAVE_MPI_EXT_CUDA
+  return MPIX_Query_cuda_support() != 0;
+#else
+  return false;
+#endif
+}
+
 class MpiTransport {
   MPI_Comm comm;
   int rank, size;
@@ -26,7 +38,7 @@ class MpiTransport {
   std::vector<MPI_Request> requests;
   std::vector<double> staging;
   std::vector<char> collect;
-  bool direct = false;
+  bool useNccl = false, cudaAware = false;
   void fail(const char* message) {
     std::cerr << "CUDA MPI rank " << rank << ": " << message << std::endl;
     MPI_Abort(comm, 1);
@@ -37,6 +49,39 @@ class MpiTransport {
     if (code != ncclSuccess) fail(ncclGetErrorString(code));
   }
 #endif
+  template <class Length>
+  void transferBuffers(Length length) {
+#ifdef SU2_CUDA_NCCL
+    if (useNccl) {
+      check(ncclGroupStart());
+      for (int p = 0; p < size; ++p) {
+        auto& s = peers[p].send;
+        auto& r = peers[p].recv;
+        if (length(s)) check(ncclSend(s.device,length(s),ncclDouble,p,nccl,transfer));
+        if (length(r)) check(ncclRecv(r.device,length(r),ncclDouble,p,nccl,transfer));
+      }
+      check(ncclGroupEnd());
+    } else
+#endif
+    {
+      // The last unpack may still read the receive buffers. Complete it
+      // and this iteration's pack before MPI touches either device pointer.
+      gpuErrChk(cudaStreamSynchronize(transfer));
+      int n = 0;
+      for (int p = 0; p < size; ++p) {
+        auto& r = peers[p].recv;
+        if (length(r))
+          MPI_Irecv(cudaAware ? r.device : r.host,length(r),MPI_DOUBLE,p,42,comm,&requests[n++]);
+      }
+      for (int p = 0; p < size; ++p) {
+        auto& s = peers[p].send;
+        if (length(s))
+          MPI_Isend(cudaAware ? s.device : s.host,length(s),MPI_DOUBLE,p,42,comm,&requests[n++]);
+      }
+      MPI_Waitall(n,requests.data(),MPI_STATUSES_IGNORE);
+    }
+  }
+
  public:
   unsigned *rows = nullptr, *offsets = nullptr, inner = 0;
   double* ranges = nullptr;
@@ -46,14 +91,19 @@ class MpiTransport {
       : comm(MPI_Comm_f2c(o.mpiComm)), rank(o.mpiRank), size(o.devices), peers(size), requests(2 * size) {
     const char* env = std::getenv("SU2_CUDA_COMM");
 #ifdef SU2_CUDA_NCCL
-    direct = !env || std::string(env) == "NCCL";
+    useNccl = !env || std::string(env) == "NCCL";
 #endif
-    if (env && !direct && std::string(env) != "HOST") fail("Requested SU2_CUDA_COMM unavailable (HOST or NCCL).");
-    int modes = direct;
-    MPI_Allreduce(MPI_IN_PLACE, &modes, 1, MPI_INT, MPI_SUM, comm);
-    if (modes && modes != size) fail("Ranks selected different communication backends.");
+    cudaAware = env && std::string(env) == "MPI_DIRECT";
+    if (env && !useNccl && !cudaAware && std::string(env) != "HOST")
+      fail("Requested SU2_CUDA_COMM unavailable (HOST, MPI_DIRECT or NCCL).");
+    const int mode = useNccl ? 1 : cudaAware ? 2 : 0;
+    int rootMode = mode;
+    MPI_Bcast(&rootMode, 1, MPI_INT, 0, comm);
+    if (mode != rootMode) fail("Ranks selected different communication backends.");
+    if (cudaAware && !cudaAwareMpiAvailable())
+      fail("MPI_DIRECT requires CUDA-aware MPI. Check MPIX_Query_cuda_support or use HOST.");
 #ifdef SU2_CUDA_NCCL
-    if (direct) {
+    if (useNccl) {
       ncclUniqueId id;
       if (!rank) check(ncclGetUniqueId(&id));
       MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, comm);
@@ -65,7 +115,7 @@ class MpiTransport {
     gpuErrChk(cudaGetDevice(&device));
     gpuErrChk(cudaDeviceGetPCIBusId(pci, sizeof(pci), device));
     std::cout << "CUDA MPI rank " << rank << " GPU " << pci << " owned " << o.points << " ghosts "
-              << o.nodes-o.points << " transport " << (direct ? "NCCL" : "HOST") << std::endl;
+              << o.nodes-o.points << " transport " << (useNccl ? "NCCL" : cudaAware ? "MPI_DIRECT" : "HOST") << std::endl;
     gpuErrChk(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking));
     gpuErrChk(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming));
     gpuErrChk(cudaEventCreateWithFlags(&arrived,cudaEventDisableTiming));
@@ -94,18 +144,35 @@ class MpiTransport {
       if (!capacity) return;
       if (capacity > INT_MAX) fail("MPI halo exceeds the count limit.");
       s.device = solver.template allocate<double>(capacity);
-      if (!direct) gpuErrChk(cudaMallocHost(&s.host, capacity * sizeof(double)));
+      if (!useNccl && !cudaAware) gpuErrChk(cudaMallocHost(&s.host, capacity * sizeof(double)));
     };
     for (int p = 0; p < size; ++p) {
       const auto& e = mesh.peers[p];
       setup(peers[p].send,e.send,e.sendEnd);
       setup(peers[p].recv,e.recv,e.recvEnd);
     }
+    if ((useNccl || cudaAware) && size > 1) {
+      // Establish lazy device connections before the first timed solve.
+      // Only touch transport scratch, never the solution or Krylov state.
+      auto length = [width](const Slice& s) {
+        return s.device ? std::max<size_t>(1, size_t(width) * s.end[1]) : 0;
+      };
+      for (auto& peer : peers) {
+        auto& s = peer.send;
+        if (s.device) gpuErrChk(cudaMemsetAsync(s.device, 0, sizeof(double) * length(s), transfer));
+      }
+      transferBuffers(length);
+      auto* scratch = solver.template allocate<double>(size + 1);
+      gpuErrChk(cudaMemsetAsync(scratch, 0, sizeof(double), transfer));
+      if (o.steps) sum(scratch, 1, transfer);
+      gather(scratch, scratch + 1, 1, transfer);
+      gpuErrChk(cudaStreamSynchronize(transfer));
+    }
   }
   ~MpiTransport() {
     gpuErrChk(cudaStreamSynchronize(transfer));
 #ifdef SU2_CUDA_NCCL
-    if (direct) check(ncclCommDestroy(nccl));
+    if (useNccl) check(ncclCommDestroy(nccl));
 #endif
     for (auto& p : peers) for (auto* s : {&p.send,&p.recv})
       if (s->host) gpuErrChk(cudaFreeHost(s->host));
@@ -118,11 +185,16 @@ class MpiTransport {
   void gather(const T* in, T* out, unsigned count, cudaStream_t stream) {
     const size_t bytes = count * sizeof(T);
 #ifdef SU2_CUDA_NCCL
-    if (direct) {
+    if (useNccl) {
       check(ncclAllGather(in,out,bytes,ncclChar,nccl,stream));
       return;
     }
 #endif
+    if (cudaAware) {
+      gpuErrChk(cudaStreamSynchronize(stream));
+      MPI_Allgather(in, bytes, MPI_BYTE, out, bytes, MPI_BYTE, comm);
+      return;
+    }
     collect.resize(bytes*(size+1));
     gpuErrChk(cudaMemcpyAsync(collect.data(),in,bytes,cudaMemcpyDeviceToHost,stream));
     gpuErrChk(cudaStreamSynchronize(stream));
@@ -132,11 +204,16 @@ class MpiTransport {
   }
   void sum(double* field, unsigned count, cudaStream_t stream) {
 #ifdef SU2_CUDA_NCCL
-    if (direct) {
+    if (useNccl) {
       check(ncclAllReduce(field,field,count,ncclDouble,ncclSum,nccl,stream));
       return;
     }
 #endif
+    if (cudaAware) {
+      gpuErrChk(cudaStreamSynchronize(stream));
+      MPI_Allreduce(MPI_IN_PLACE, field, count, MPI_DOUBLE, MPI_SUM, comm);
+      return;
+    }
     staging.resize(count);
     gpuErrChk(cudaMemcpyAsync(staging.data(),field,count*sizeof(double),cudaMemcpyDeviceToHost,stream));
     gpuErrChk(cudaStreamSynchronize(stream));
@@ -154,41 +231,15 @@ class MpiTransport {
       unsigned n = s.count(K,pair);
       if (!n) continue;
       exchangeFields<K,true><<<blocks(n),threads,0,transfer>>>(n,s.ids+s.offset(pair),v,s.device,o);
-      if (!direct) gpuErrChk(cudaMemcpyAsync(s.host,s.device,n*width*sizeof(double),cudaMemcpyDeviceToHost,transfer));
+      if (!useNccl && !cudaAware) gpuErrChk(cudaMemcpyAsync(s.host,s.device,n*width*sizeof(double),cudaMemcpyDeviceToHost,transfer));
     }
     internalRows();
-#ifdef SU2_CUDA_NCCL
-    if (direct) {
-      check(ncclGroupStart());
-      for (int p = 0; p < size; ++p) {
-        auto& s = peers[p].send;
-        auto& r = peers[p].recv;
-        if (s.count(K,pair)) check(ncclSend(s.device,s.count(K,pair)*width,ncclDouble,p,nccl,transfer));
-        if (r.count(K,pair)) check(ncclRecv(r.device,r.count(K,pair)*width,ncclDouble,p,nccl,transfer));
-      }
-      check(ncclGroupEnd());
-    } else
-#endif
-    {
-      int n = 0;
-      for (int p = 0; p < size; ++p) {
-        auto& r = peers[p].recv;
-        if (r.count(K,pair))
-          MPI_Irecv(r.host,r.count(K,pair)*width,MPI_DOUBLE,p,42,comm,&requests[n++]);
-      }
-      gpuErrChk(cudaStreamSynchronize(transfer));
-      for (int p = 0; p < size; ++p) {
-        auto& s = peers[p].send;
-        if (s.count(K,pair))
-          MPI_Isend(s.host,s.count(K,pair)*width,MPI_DOUBLE,p,42,comm,&requests[n++]);
-      }
-      MPI_Waitall(n,requests.data(),MPI_STATUSES_IGNORE);
-    }
+    transferBuffers([&](const Slice& s) { return size_t(s.count(K, pair)) * width; });
     for (auto& peer : peers) {
       auto& r = peer.recv;
       unsigned n = r.count(K,pair);
       if (!n) continue;
-      if (!direct) gpuErrChk(cudaMemcpyAsync(r.device,r.host,n*width*sizeof(double),cudaMemcpyHostToDevice,transfer));
+      if (!useNccl && !cudaAware) gpuErrChk(cudaMemcpyAsync(r.device,r.host,n*width*sizeof(double),cudaMemcpyHostToDevice,transfer));
       exchangeFields<K,false><<<blocks(n),threads,0,transfer>>>(n,r.ids+r.offset(pair),v,r.device,o);
     }
     gpuErrChk(cudaEventRecord(arrived,transfer));

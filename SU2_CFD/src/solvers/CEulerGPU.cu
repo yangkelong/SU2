@@ -17,6 +17,9 @@
 
 #ifdef SU2_CUDA_MPI
 #include <mpi.h>
+#if defined(OMPI_MAJOR_VERSION) && __has_include(<mpi-ext.h>)
+#include <mpi-ext.h>
+#endif
 #ifdef SU2_CUDA_AMGX
 #include <amgx_c.h>
 #include <sstream>
@@ -937,9 +940,9 @@ class ResidentEuler final : public DeviceEuler {
       v.diagonal = allocate<double>(matrixRows * N * N);
       v.inverse = allocate<double>(size * N);
       v.increment = allocate<double>(o.amgx || o.steps > o.window ? size_t(o.nodes) * N : size);
-      // AmgX owns its Krylov basis. Keep one flow vector for the true
-      // residual and the smaller native Krylov workspace for SA/SST.
-      const size_t nativeSize = o.amgx ? size_t(o.points) * o.scalars : size;
+      // AmgX owns each enabled system's Krylov basis. Keep a shared vector
+      // for true residuals and native workspace only for native SA/SST.
+      const size_t nativeSize = o.amgx ? (o.amgxTurb ? 0 : size_t(o.points) * o.scalars) : size;
       basis = allocate<double>(std::max(size, nativeSize * (o.window + 1)));
       hessenberg = allocate<double>(size_t(o.window + 1) * o.window);
       if (o.ilu) setupILU(mesh);

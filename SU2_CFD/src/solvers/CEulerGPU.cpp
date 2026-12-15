@@ -246,10 +246,20 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     if (!o.steps || o.ilu || inc || o.devices != 1 || config->GetKind_Species_Model() != SPECIES_MODEL::NONE)
       SU2_MPI::Error("AmgX requires implicit compressible flow, JACOBI and one GPU per process.", CURRENT_FUNCTION);
   }
+  o.amgxTurb = o.amgx && turb;
+  if (const char* requested = std::getenv("SU2_CUDA_AMGX_TURB")) {
+    if (std::string(requested) != "NATIVE")
+      SU2_MPI::Error("SU2_CUDA_AMGX_TURB must be NATIVE when set.", CURRENT_FUNCTION);
+    if (!o.amgx)
+      SU2_MPI::Error("SU2_CUDA_AMGX_TURB requires SU2_CUDA_AMGX=JACOBI or AMG.", CURRENT_FUNCTION);
+    o.amgxTurb = false;
+  }
 #ifdef HAVE_MPI
-  unsigned backend = o.amgx;
+  unsigned backend = o.amgx, turbBackend = o.amgxTurb;
   MPI_Bcast(&backend, 1, MPI_UNSIGNED, 0, SU2_MPI::GetComm());
+  MPI_Bcast(&turbBackend, 1, MPI_UNSIGNED, 0, SU2_MPI::GetComm());
   if (backend != o.amgx) SU2_MPI::Error("Inconsistent SU2_CUDA_AMGX across ranks.", CURRENT_FUNCTION);
+  if (turbBackend != o.amgxTurb) SU2_MPI::Error("Inconsistent SU2_CUDA_AMGX_TURB across ranks.", CURRENT_FUNCTION);
   su2gpu::MpiMesh partition(geometry, distributed || o.amgx);
   if (distributed) {
     if (o.devices > 1) SU2_MPI::Error("Use SU2_CUDA_GPUS=1 per MPI rank.", CURRENT_FUNCTION);
@@ -677,9 +687,18 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   device = su2gpu::MakeEuler(dim, mesh, o, initial);
   if (!device) SU2_MPI::Error("Insufficient visible CUDA devices or unsupported partition.", CURRENT_FUNCTION);
   if (SU2_MPI::GetRank() != MASTER_NODE) return;
-  if (o.amgx)
-    std::cout << "CUDA AmgX flow FGMRES/" << (o.amgx == 2 ? "AMG" : "block Jacobi")
-              << (turb ? ", native turbulence solver" : "") << std::endl;
+  if (o.amgx) {
+    const char* preconditioner = o.amgx == 2 ? "AMG" : "block Jacobi";
+    std::cout << "CUDA AmgX flow FGMRES/" << preconditioner;
+    if (turb) {
+      std::cout << (o.amgxTurb ? ", AmgX " : ", native ") << (o.sa ? "SA" : "SST") << " turbulence";
+      if (o.amgxTurb)
+        std::cout << " FGMRES/" << preconditioner;
+      else
+        std::cout << " solver";
+    }
+    std::cout << std::endl;
+  }
   if (distributed) std::cout << "CUDA MPI partitions: " << o.devices << std::endl;
   else if (o.devices > 1) std::cout << "CUDA partitions: " << o.devices << std::endl;
   const char* model = inc ? "INC_EULER" : o.sst ? "RANS-SST" : o.sa ? "RANS-SA" :

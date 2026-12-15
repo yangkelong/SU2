@@ -168,32 +168,40 @@ mpiexec -n 2 python3 TestCases/su2_gpu_rank.py --cpus 0,1 --gpus 0,1 -- \
 
 - 网格沿用 SU2 的 MPI 分区。为匹配单线程 GPU 基准，SA/SST 的非守恒扩散雅可比依据全网格的自然边分组效率选取，避免各分区分别触发不同策略。启动时按所属进程和行号请求必要的邻点、二层重构数据及周期匹配信息。各进程仅更新拥有的行。跨区矩阵乘法先算内部行，再算依赖邻域的行。ILU(0) 只分解分区内子矩阵，Krylov 点积和停止判断覆盖全局。
 - 可选 NCCL 安装前缀含 `include/nccl.h` 和 `lib/libnccl.so` 或 `lib64/libnccl.so`。启用后默认通过 NCCL 交换设备场与进行归约。省略该构建选项或指定 `SU2_CUDA_COMM=HOST` 时使用 MPI 和主机中转缓冲区，无需 CUDA-aware MPI。网格预处理、少量监控数据和输出仍使用主机。
+- `SU2_CUDA_COMM=MPI_DIRECT` 使用 CUDA-aware MPI。SU2 直接向 MPI 传递设备指针，邻点收发、全局归约和收集都走此路径。MPI 库可能根据拓扑和消息大小自行中转。初始化用通信缓冲区建立 NCCL 或 CUDA-aware MPI 连接，不会推进物理状态。
+- 所有进程应加载相同的 MPI。使用支持 `MPIX_Query_cuda_support()` 的 MPICH 或带 CUDA 扩展的 Open MPI。运行时检测失败会中止，避免把设备指针传给仅支持主机的库。本机验证用 MPICH 4.3.2、CUDA 13.4、ROMIO 和 `sm_120`。系统 MPICH 4.0 的 CUDA 查询为 0。
+- 使用 MPI_DIRECT 时，启动器保持各进程可见的 GPU 顺序一致，SU2 按节点内进程号选卡并检查 UUID。若调度器已限定每进程仅一张 GPU，启动器保留分配范围，并默认设置 `MPIR_CVAR_CH4_IPC_GPU_P2P_THRESHOLD=2147483647`，避免 MPICH 4.3.2 访问掩码以外的 CUDA IPC 设备。可预先设定该变量覆盖默认值。
 - `SU2_CUDA_PARTITION` 只控制下节的单进程分区。MPI 模式下让 `SU2_CUDA_GPUS` 保持 1 或不设置。多节点未验证。CPU 组装的混合线性求解路径、不可压缩和组分输运仍限单进程。
 - 正确性回归使用 `python3 TestCases/cuda_mpi_regression.py /path/to/mpi/SU2_CFD --serial /path/to/original/SU2_CFD --mpiexec mpiexec.mpich --gpus 1 2 4 6 --extended`。在同一节点比较 CPU、原单进程 GPU 和 MPI 的非计时历史列及按坐标匹配的重启场。分区 ILU 的线性步数可变，单独核对线性收敛容差。
 - 选择 `HISTORY_OUTPUT=(ITER,FLOW_ITER_TIME,RMS_RES)` 可记录每步最慢进程的求解时间。计时前同步，区间包含 GPU 计算和求解内通信，排除初始化、监控与写文件。强扩展统计应使用各步 `FlowIterTime(s)` 的和。
 
-### AmgX 分布式流动方程求解
+### AmgX 分布式流动与湍流方程求解
 
 可选的 [NVIDIA AmgX](https://github.com/NVIDIA/AMGX) 接口用于可压缩流动的隐式线性系统。在上面的 MPI 构建参数里增加 `-Dcuda-amgx-root=/opt/amgx`，安装前缀应包含 `include/amgx_c.h` 和 `lib/libamgxsh.so` 或 `lib64/libamgxsh.so`。AmgX 与 SU2 要使用相同的 MPI 实现。安装后的运行环境需要能找到动态库。
 
 ```bash
 export SU2_CUDA_GPUS=1 OMP_NUM_THREADS=1
+export SU2_CUDA_COMM=MPI_DIRECT
 export SU2_CUDA_AMGX=AMG
-mpiexec -n 2 build-mpi/SU2_CFD/src/SU2_CFD -t 1 QuickStart/euler_box_cuda.cfg
-unset SU2_CUDA_AMGX
+mpiexec -n 2 build-mpi/SU2_CFD/src/SU2_CFD -t 1 QuickStart/rans_sst_box_cuda.cfg
+unset SU2_CUDA_AMGX SU2_CUDA_COMM
 ```
 
 | 选择方式 | 隐式流动方程 | SA 和 SST 输运方程 |
 | --- | --- | --- |
 | 不设置 `SU2_CUDA_AMGX` | 原生 FGMRES 或重启 FGMRES，Jacobi 或 ILU(0) | 原生求解器 |
-| `SU2_CUDA_AMGX=JACOBI` | AmgX FGMRES，块 Jacobi | 原生 FGMRES，Jacobi |
-| `SU2_CUDA_AMGX=AMG` | AmgX FGMRES，聚合 AMG 的 V 循环，块 Jacobi 平滑 | 原生 FGMRES，Jacobi |
+| `SU2_CUDA_AMGX=JACOBI` | AmgX FGMRES，块 Jacobi | AmgX FGMRES，块 Jacobi |
+| `SU2_CUDA_AMGX=AMG` | AmgX FGMRES，聚合 AMG 的 V 循环，块 Jacobi 平滑 | AmgX FGMRES，聚合 AMG |
+| 另设 `SU2_CUDA_AMGX_TURB=NATIVE` | 保持所选 AmgX 后端 | 原生 FGMRES，Jacobi |
 
-AmgX 模式需要 `TIME_DISCRE_FLOW=EULER_IMPLICIT`、`LINEAR_SOLVER_PREC=JACOBI`、`LINEAR_SOLVER=FGMRES` 或 `RESTARTED_FGMRES`。环境变量决定流动块的实际预条件器。迭代上限、重启窗口与容差来自 SU2 配置。在线性迭代数耗尽时保留当前近似解，检查历史列 `LinSolRes` 确认是否达到目标。库报错或发散会中止。单进程多卡、不可压缩和组分输运不能启用本选项。
+AmgX 模式需要 `TIME_DISCRE_FLOW=EULER_IMPLICIT`、`LINEAR_SOLVER_PREC=JACOBI`、`LINEAR_SOLVER=FGMRES` 或 `RESTARTED_FGMRES`。环境变量决定流动和输运块的实际预条件器。迭代上限、重启窗口与容差来自 SU2 配置。在线性迭代数耗尽时保留当前近似解，检查历史列 `LinSolRes` 和 `LinSolResTurb` 确认是否达到目标。库报错或发散会中止。单进程多卡、不可压缩和组分输运不能启用本选项。
 
-[适配代码](../SU2_CFD/src/solvers/su2_amgx.cuh)使用双精度块 CSR，二维为 4×4，三维为 5×5。按每个进程的拥有行数做前缀和，把邻点映射到全局列号。稀疏结构只上传一次，GPU 每步按壁面和周期约束打包矩阵值，更新系数并重新建立预条件器。每次解出增量后用 SU2 的分布式算子独立复算 `||b − AΔU||₂ / ||b||₂`，历史输出是该值的十进对数。零右端使用绝对残差。
+[适配代码](../SU2_CFD/src/solvers/su2_amgx.cuh)使用双精度块 CSR，流动方程二维为 4×4，三维为 5×5。SA 为 1×1，SST 为 2×2。两个系统复用通信域、AmgX 资源和分区索引，各自持有矩阵、向量、求解器和预条件器。按每个进程的拥有行数做前缀和，把邻点映射到全局列号。稀疏结构只上传一次，GPU 每步按壁面和周期约束打包矩阵值，更新系数并重新建立预条件器。每次解出增量后用 SU2 的分布式算子独立复算 `||b − AΔU||₂ / ||b||₂`，历史输出是该值的十进对数。零右端使用绝对残差。
 
-当前需要额外的块矩阵和 AmgX 工作区。本机使用的 AmgX 通过主机缓冲 MPI 交换数据。SU2 的 NCCL 选项仅控制 SU2 自己的交换和归约。AmgX 调用及复算真实残差的成本均在迭代计时内。现有测试不说明大网格的性能或显存余量。
+当前需要额外的块矩阵和 AmgX 工作区。AmgX 仅负责隐式线性系统，通量、湍流源项和物理更新仍由 SU2 的 GPU 内核完成。AmgX 调用和复算残差的成本均在迭代计时内。
+
+- `SU2_CUDA_AMGX_COMM=MPI_DIRECT` 选择 AmgX 库内的 CUDA-aware MPI，`MPI` 选择主机缓冲。省略时仅在 `SU2_CUDA_COMM=MPI_DIRECT` 下自动启用前者。可显式组合 SU2 的 NCCL 和 AmgX 的 MPI_DIRECT。
+- 当前 AmgX 的双精度 RELATIVE_INI 判据存在 1e-12 的提前收敛阈值。若 `LINEAR_SOLVER_ERROR < 1e-12` 且线性迭代上限至少为 2，先按全局右端范数进行二次幂缩放，避免极小输运残差触发 AmgX 的绝对停机阈值。第一轮完成后，从其解重新计算残差，第二轮沿用同一预条件器，求解结束后撤销缩放。每轮预算为总上限的一半向下取整，历史记录两轮迭代数之和及最终真实残差。较松容差仍使用单轮。全局范数收敛不能保证近壁 ω 的逐点相对误差。
 
 可在仓库根目录运行以下检查。脚本比较每步物理量和重启场，并逐步核对真实线性残差。不同预条件器可能需要不同的迭代次数。
 
@@ -202,9 +210,21 @@ python3 TestCases/cuda_amgx_regression.py build-mpi/SU2_CFD/src/SU2_CFD \
   --mpiexec mpiexec.mpich --gpus 1 2 4 6 --prec JACOBI AMG
 ```
 
+增加 `--cases sa sst --rans-tolerance 1e-14` 可以验证严格容差，增加 `--native-turbulence` 可对照旧路径。
+
 ### MPI 小网格正确性验证
 
-2026-12-15 在单机 RTX 6000D、MPICH、CUDA 13.4 上按 1、2、4、6 卡分批对照。下表记录通过的不同组合，不重复累计复测。单进程单卡是对照组。
+2026-12-15 加入 SA/SST 和 CUDA-aware MPI 后，按不同的物理模型、预条件器与卡数组合计数。新回归独立验证日志中的设备通信方式、流动与湍流求解后端、线性真实残差、每步物理量和重启场。
+
+| 路径 | 通过数 | 范围 |
+| --- | ---: | --- |
+| 原生 MPI_DIRECT | ✅ 17/17 | 双卡完整扩展集，含非定常、旋转周期和多对周期 |
+| MPI_DIRECT + AmgX | ✅ 16/16 | SA、SST，块 Jacobi 和聚合 AMG，1、2、4、6 卡。最大真实相对残差为流动 7.96e-12，输运 8.99e-12 |
+| MPI_DIRECT + AmgX 高精度 | ✅ 8/8 | 1、2 卡，SA、SST，两种预条件，线性目标 1e-14，实测最大 2.42e-16 |
+| SU2 NCCL + AmgX MPI_DIRECT | ✅ 4/4 | 双卡 SA、SST，两种预条件 |
+| AmgX 流动 + 原生输运 | ✅ 4/4 | 双卡 SA、SST，两种预条件 |
+
+以下为切换湍流后端之前的基线。2026-12-15 在单机 RTX 6000D、MPICH、CUDA 13.4 上按 1、2、4、6 卡分批对照。下表记录通过的不同组合，不重复累计复测。单进程单卡是对照组。
 
 | 路径 | 通过数 | 验证内容 |
 | --- | ---: | --- |

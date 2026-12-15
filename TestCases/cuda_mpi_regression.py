@@ -132,14 +132,17 @@ def read_csv(path):
     return fields, rows
 
 
-def run_solver(solver, cfg, backend, gpus, mpiexec, timeout, amgx=None):
-    """Run one backend in an isolated directory and return its history and restarts."""
+def run_solver(solver, cfg, backend, gpus, mpiexec, timeout, amgx=None, amgx_turb=None):
+    """Run one backend in an isolated directory and return its log, history and restarts."""
     cuda = backend != "cpu"
     settings = dict(cfg, ENABLE_CUDA="YES" if cuda else "NO", CUDA_FLOW="YES" if cuda else "NO")
     env = os.environ.copy()
     env.pop("SU2_CUDA_AMGX", None)
+    env.pop("SU2_CUDA_AMGX_TURB", None)
     if amgx:
         env["SU2_CUDA_AMGX"] = amgx
+    if amgx_turb:
+        env["SU2_CUDA_AMGX_TURB"] = amgx_turb
     if cuda:
         env["SU2_CUDA_GPUS"] = str(gpus if backend == "serial" else 1)
     else:
@@ -161,6 +164,14 @@ def run_solver(solver, cfg, backend, gpus, mpiexec, timeout, amgx=None):
         log = completed.stdout
         if completed.returncode:
             raise RuntimeError(f"{backend} failed with exit code {completed.returncode}\n{log}")
+        if backend == "mpi" and gpus > 1:
+            requested = env.get("SU2_CUDA_COMM")
+            if requested and log.count("transport " + requested) < gpus:
+                raise RuntimeError(f"Missing MPI transport {requested} on one or more ranks\n{log}")
+            if amgx:
+                expected = env.get("SU2_CUDA_AMGX_COMM", "MPI_DIRECT" if requested == "MPI_DIRECT" else "MPI")
+                if f"CUDA AmgX communicator {expected}" not in log:
+                    raise RuntimeError(f"Missing AmgX communicator {expected}\n{log}")
         if ("CUDA resident" in log) != cuda:
             raise RuntimeError(f"{backend} used an unexpected solver backend\n{log}")
         if amgx and "CUDA AmgX flow FGMRES/" + ("block Jacobi" if amgx == "JACOBI" else "AMG") not in log:
@@ -177,7 +188,7 @@ def run_solver(solver, cfg, backend, gpus, mpiexec, timeout, amgx=None):
         if not restart_paths:
             raise RuntimeError(f"{backend} wrote no ASCII restart files\n{log}")
         restarts = {path.name: read_csv(path) for path in restart_paths}
-    return {"history": history, "restarts": restarts}
+    return {"history": history, "restarts": restarts, "log": log}
 
 
 def expected_iterations(cfg):

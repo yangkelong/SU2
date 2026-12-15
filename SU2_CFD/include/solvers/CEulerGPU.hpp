@@ -80,6 +80,7 @@ struct Options {
   unsigned points, edges, faces, monitors, steps, scalars, periodicPairs;
   int mpiComm, mpiRank;
   unsigned amgx;  // 0 native, 1 AmgX block Jacobi, 2 AmgX aggregation AMG
+  bool amgxTurb;  // Use the same AmgX preconditioner for SA/SST transport.
   bool partitioned() const { return devices > 1 || amgx; }
   unsigned window;
   bool ilu, adaptive;
