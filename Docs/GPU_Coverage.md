@@ -1,10 +1,10 @@
 # SU2 GPU 功能覆盖与限制
 
-**核对日期** 2026-12-15 · **分支** `feature/gpu` · **求解器提交** `1a3f76621a` · **SU2 版本** 8.6.0
+**核对日期** 2026-12-15 · **分支** `feature/gpu` · **求解器提交** `970b2bcd51` · **SU2 版本** 8.6.0
 
 本文适用于 `SU2_CFD` 的双精度 CUDA 驻留求解路径，要求同时设置 `ENABLE_CUDA= YES` 和 `CUDA_FLOW= YES`。适用范围为单区、二维或三维固定网格、直接求解。构建命令、配置示例和性能复现步骤见 [GPU 技术方案](GPU.md)。
 
-**选型要点**　可压缩 Euler、层流、SA 和 SST 支持单机多卡、隐式推进与二阶 MUSCL。定常匹配周期面已支持二阶重构，具体格式见第 4 节。不可压缩 Euler 和被动组分输运仅支持单卡定常显式求解。
+**选型要点**　可压缩 Euler、层流、SA 和 SST 支持单机多卡、隐式推进与二阶 MUSCL。定常和非定常均可使用多对匹配周期面及迎风二阶重构，具体格式见第 4 节。不可压缩 Euler 和被动组分输运仅支持单卡定常显式求解。
 
 | 状态 | 含义 |
 | --- | --- |
@@ -19,18 +19,18 @@
 | 模型 | 空间离散 | 推进方式 | 非定常 | 多卡 | 主要条件 |
 | --- | --- | --- | --- | :---: | --- |
 | [可压缩 Euler](../QuickStart/euler_box_cuda.cfg) | 六种迎风、两种中心格式 | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 标准空气或理想气体 |
-| [可压缩 NS 层流](../QuickStart/navier_stokes_box_cuda.cfg) | 六种迎风、两种中心格式 | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 常黏度、常 Prandtl 数 |
+| [可压缩 NS 层流](../QuickStart/navier_stokes_box_cuda.cfg) | 六种迎风、两种中心格式 | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 常黏度或 Sutherland，常 Prandtl 数 |
 | [RANS-SA](../QuickStart/rans_sa_box_cuda.cfg) | 流动和湍流可分别启用二阶 | ✅ 显式、隐式 | ⚠️ 仅双时间步 | ✅ | 标准 SA，`SA_OPTIONS= NONE` |
 | [RANS-SST](../QuickStart/rans_sst_box_cuda.cfg) | 流动和湍流可分别启用二阶 | ✅ 显式、隐式 | ⚠️ 仅双时间步 | ✅ | `V1994m` 或 `V2003m`，无附加修正 |
 | [不可压缩 Euler](../QuickStart/inc_euler_box_cuda.cfg) | 一阶 FDS | ⚠️ 仅显式 | ❌ | ❌ | 常密度、人工可压缩法、关闭能量方程 |
 | [无反应被动组分](../QuickStart/species_box_cuda.cfg) | 组分一阶标量迎风 | ⚠️ 仅显式 | ❌ | ❌ | 仅与可压缩层流组合。输运 1～8 个质量分数，常扩散率，不裁剪，不反馈流体物性 |
 
-可压缩流使用 `STANDARD_AIR` 或 `IDEAL_GAS`。黏性流的梯度采用 Green–Gauss 或加权最小二乘，物性要求 `CONSTANT_VISCOSITY` 和 `CONSTANT_PRANDTL`。RANS 的流动、湍流方程必须同时显式或同时隐式，湍流对流格式为 `SCALAR_UPWIND`。
+可压缩流使用 `STANDARD_AIR` 或 `IDEAL_GAS`。黏性流的梯度采用 Green–Gauss 或加权最小二乘，`VISCOSITY_MODEL` 可选 `CONSTANT_VISCOSITY` 或 `SUTHERLAND`，导热模型要求 `CONSTANT_PRANDTL`。RANS 的流动、湍流方程必须同时显式或同时隐式，湍流对流格式为 `SCALAR_UPWIND`。
 
 **❌ 未支持的物理模型**
 
 - 不可压缩 NS 和 RANS、真实气体、热化学非平衡 NEMO、多相流。
-- 转捩、LES、DES、DDES、IDDES、壁面函数以及 Sutherland 变黏度。
+- 转捩、LES、DES、DDES、IDDES、壁面函数。
 - RANS 与组分联算、共轭传热、辐射、流固耦合、伴随和自动微分。
 - 化学反应流暂缓开发。现有组分方程只描述被动输运。
 
@@ -88,10 +88,10 @@
 | --- | :---: | --- |
 | Roe | ✅ | 可压缩流的近似黎曼求解器 |
 | FDS | ⚠️ | 当前用于不可压缩 Euler 的通量差分分裂 |
-| [JST、JST-KE](../SU2_CFD/src/solvers/su2_jst.cuh) | ⚠️ | `JST`、`JST_KE`。中心格式，不使用流动 MUSCL，暂不支持周期面 |
+| [JST、JST-KE](../SU2_CFD/src/solvers/su2_jst.cuh) | ✅ | `JST`、`JST_KE`。支持匹配周期面，中心格式不使用流动 MUSCL |
 | [HLLC](../SU2_CFD/src/solvers/su2_hllc.cuh) | ✅ | `HLLC`，含左右星区解析 Jacobian |
 | [AUSM、AUSM+up](../SU2_CFD/src/solvers/su2_ausm.cuh) | ⚠️ | `AUSM`、`AUSMPLUSUP`。后者要求正参考马赫数，隐式只支持默认近似 Jacobian |
-| [Steger–Warming、改进型 Steger–Warming](../SU2_CFD/src/solvers/su2_sw.cuh) | ⚠️ | `SW`、`MSW` 均支持显式和隐式，`MSW` 暂不支持周期面 |
+| [Steger–Warming、改进型 Steger–Warming](../SU2_CFD/src/solvers/su2_sw.cuh) | ✅ | `SW`、`MSW` 均支持显式、隐式及匹配周期面 |
 
 上述八种可压缩格式适用于 Euler、层流、SA 和 SST，支持单机单卡与多卡、显式和隐式 Euler。被动组分算例的流动通量仍限定为 `ROE`。`AUSMPLUSUP2`、`JST_MAT` 和 `USE_ACCURATE_FLUX_JACOBIANS= YES` 的隐式 AUSM+up 未覆盖。
 
@@ -111,15 +111,15 @@
 
 | 功能 | 状态 | 适用条件 |
 | --- | :---: | --- |
-| 定常推进、局部时间步 | ✅ | 固定 CFL 和迎角，`CFL_ADAPT= NO`，`MGLEVEL= 0` |
+| 定常推进、局部时间步 | ✅ | 固定迎角，支持固定或自适应 CFL，`CFL_ADAPT= YES` 启用自适应，`MGLEVEL= 0` |
 | 显式 Euler | ✅ | 适用模型见第 1 节 |
-| 隐式 Euler | ⚠️ | 可压缩 Euler、层流、SA、SST。仅 FGMRES 和块 Jacobi |
+| 隐式 Euler | ⚠️ | 可压缩 Euler、层流、SA、SST。普通或重启 FGMRES，块 Jacobi 或 ILU(0) |
 | 直接物理时间推进 | ⚠️ | `TIME_STEPPING` 仅用于可压缩 Euler 和层流 |
 | 双时间步 BDF1、BDF2 | ⚠️ | 可压缩 Euler、层流、SA、SST。见[非定常 SST 示例](../QuickStart/rans_sst_unsteady_cuda.cfg) |
 | 非定常重启、按 CFL 调整物理时间步 | ❌ | 非定常须指定正的 `TIME_STEP` 和 `UNST_CFL_NUMBER= 0` |
-| Runge–Kutta、自适应 CFL、多重网格 | ❌ | 当前 GPU 路径只提供上述 Euler 推进组合 |
+| Runge–Kutta、多重网格 | ❌ | 当前 GPU 路径只提供上述 Euler 推进组合 |
 
-隐式求解在 GPU 上完成残差与 Jacobian 组装、块 Jacobi 预条件、FGMRES 正交化与再正交化、收敛判断和增量更新。RANS 分别求解流动系统与湍流系统。线性迭代上限可设为 1～32，无嵌套求解器。常用参数如下。
+隐式求解在 GPU 上完成残差与 Jacobian 组装、块 Jacobi 或 ILU(0) 预条件、FGMRES 正交化与再正交化、收敛判断和增量更新。RANS 分别求解流动系统与湍流系统。普通 FGMRES 的线性迭代上限为 1～1000。`RESTARTED_FGMRES` 的有效窗口为 1～1000，总迭代上限为 65535。`LINEAR_SOLVER_PREC= ILU` 只允许零填充。多卡采用分区块 Jacobi，各卡对本地子矩阵作 ILU(0)，全局矩阵乘法保留跨区耦合。详见[配置说明](GPU.md#自适应-cfl-和重启-fgmres)。
 
 ```ini
 TIME_DISCRE_FLOW= EULER_IMPLICIT
@@ -128,7 +128,7 @@ LINEAR_SOLVER_PREC= JACOBI
 LINEAR_SOLVER_ITER= 8
 ```
 
-RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚未支持 ILU、LU-SGS、BiCGSTAB、AMG、Newton–Krylov 或混合精度。仅开启 `ENABLE_CUDA` 并关闭 `CUDA_FLOW` 时，使用 CPU 组装、GPU 加速线性求解的兼容路径，该路径已单独验证 ILU。
+RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚未支持带填充的 ILU、全局跨分区 ILU、LU-SGS、BiCGSTAB、AMG、Newton–Krylov 或混合精度。仅开启 `ENABLE_CUDA` 并关闭 `CUDA_FLOW` 时，使用 CPU 组装、GPU 加速线性求解的兼容路径，该路径已单独验证 ILU。
 
 ## 4. 物理边界
 
@@ -143,7 +143,7 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 | 超声速进出口 | ✅ | ✅ | `MARKER_SUPERSONIC_INLET`、`MARKER_SUPERSONIC_OUTLET` |
 | 无滑移绝热壁、指定热流壁 | — | ✅ | `MARKER_HEATFLUX`，零热流为绝热，支持给定积分热量 |
 | 等温壁、对流换热壁 | — | ✅ | `MARKER_ISOTHERMAL`、`MARKER_HEATTRANSFER` |
-| 平移、旋转周期面 | ⚠️ | ⚠️ | `MARKER_PERIODIC`，仅一对定常匹配面，支持一阶及二阶 |
+| 平移、旋转周期面 | ⚠️ | ⚠️ | `MARKER_PERIODIC`，允许多对匹配面，支持一阶及二阶 |
 
 - **不可压缩 Euler** 支持远场、滑移壁和对称面。**被动组分** 支持远场及零组分通量的黏性壁面。两者均不支持表中的进出口和周期面。
 - **无滑移壁面** 要求壁面光滑、静止且热条件已知。可以和对称面组合。配置见[黏性通道](../QuickStart/navier_stokes_channel_cuda.cfg)。
@@ -153,8 +153,8 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 
 ✅ 二维和三维、单卡和跨卡、显式和隐式都支持平移与旋转周期。每个点必须与另一侧的点一一配对，且变换后的坐标相符。求解器合并两侧残差和控制体积，隐式推进还会变换并合并 Jacobian 对角块、求解主动侧和同步被动侧。黏性流和 RANS 同时处理梯度与湍流变量。
 
-- ⚠️ 限于定常的 `ROE`、`HLLC`、`AUSM`、`AUSMPLUSUP`、`SW`。可以启用 `MUSCL_FLOW` 和适用的 `MUSCL_TURB`。
-- ❌ 暂不支持非定常周期、多对周期、非匹配网格、指定流向压降或总流量，也不能在周期面监测气动力。
+- ✅ 六种迎风通量均可启用流动 MUSCL，JST 和 JST-KE 使用中心格式。匹配面支持定常和固定物理步长的非定常推进，RANS 非定常仅支持双时间步。
+- ❌ 暂不支持非匹配网格、指定流向压降或总流量，也不能在周期面监测气动力。
 - 旋转周期描述固定网格中两侧的坐标和物理量变换。旋转参考系、转子运动和旋转机械耦合仍未覆盖。
 
 ## 5. 网格、并行与数据驻留
@@ -181,6 +181,19 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 | 外层收敛监控与文件写入 | CPU。定常按输出需求下载全场，非定常每个物理步结束时回传一次全场 |
 
 ## 6. 验证与性能记录
+
+求解器 `970b2bcd51` 在单卡、双卡和四卡上各通过 225 项 CPU/GPU 数值对照，共 675 组。另对每种卡数执行 3 项非法配置检查。四卡 Compute Sanitizer 在自适应 SST ILU、跨窗口长迭代、双周期 JST-KE、扇区旋转加轴向平移的 MSW 二阶 SST 和 Sutherland 进出口 5 个算例中均报告 0 个内存错误。
+
+| 专项回归 | 每种卡数的通过数 | 验证内容 |
+| --- | ---: | --- |
+| [隐式求解与自适应 CFL](../TestCases/cuda_implicit_regression.py) | 39 | 37 次线性迭代、多个重启窗口、提前收敛、局部 CFL 和分区 ILU(0) |
+| [Sutherland 变黏度](../TestCases/cuda_sutherland_regression.py) | 22 | 二维与三维、等温和热流壁面、进出口、SA/SST 及低耗散 |
+| [中心格式与 MSW 周期面](../TestCases/cuda_center_periodic_regression.py) | 72 | 平移、二维和三维旋转，显式和隐式 |
+| [多对周期与非定常](../TestCases/cuda_multi_periodic_regression.py) | 92 | 双向平移、旋转加平移交线、BDF1/BDF2、Euler 与 NS 直接时间推进 |
+
+历史与场量采用相对容差 `1e-8`、绝对容差 `1e-12`，对数 RMS 先转回线性值。ILU(0) 比较满足线性阈值后的物理量，分区着色可能改变内迭代数。仅 Sutherland 专项的 NTS 和 NTS_DUCROS 诊断列 `Roe_Dissipation` 使用绝对容差 `1e-7`。近均匀远场中，CPU 入口马赫数变动一个浮点末位就能使该列变动约 `5e-8`。守恒量、气动力和其他场量的容差不变。
+
+[联合算例](../QuickStart/rans_sst_implicit_cuda.cfg)也已在 1、2、4 卡与 CPU 对照。自适应重启求解的计时见[技术方案](GPU.md#自适应隐式迭代计时)。以下为先前版本的独立回归记录。
 
 [低马赫数、耗散及对称面回归](../TestCases/cuda_low_mach_regression.py) 在 1、2、4 卡各通过 90 项，共 270 组 CPU/GPU 对照。检查逐步残差、气动力和重启场，每种卡数另对照 13 组节点耗散场，并检查箱体对称面上的法向动量。覆盖斜对称面、滑移壁压力载荷、平移和旋转周期面、SST 双时间步。四卡 Compute Sanitizer 检查 7 组工况，均报告 0 个内存错误。
 
@@ -236,8 +249,8 @@ CPU 为 Xeon Gold 6530 的 8 个物理核，GPU 为 RTX 6000D。两组网格分�
 
 | 优先级 | 建议工作 |
 | --- | --- |
-| P0 | JST、JST-KE、MSW 周期面，非定常与多对周期，Sutherland 黏度，自适应 CFL |
-| P1 | ILU、LU-SGS 与多重网格，不可压缩黏性流和 RANS，动网格、旋转参考系、双时间步重启 |
+| P0 | 入口剖面文件、二阶光滑解收敛阶验证 |
+| P1 | 带填充 ILU、LU-SGS 与多重网格，不可压缩黏性流和 RANS，动网格、旋转参考系、双时间步重启 |
 | P2 | 重叠网格、多机多卡、转捩与高保真湍流模拟 |
 
 核对具体配置时，可查阅 [求解器与时间推进检查](../Common/src/CConfig.cpp)、[物理模型与边界检查](../SU2_CFD/src/solvers/CEulerGPU.cpp) 和 [GPU 迭代实现](../SU2_CFD/src/solvers/CEulerGPU.cu)。
