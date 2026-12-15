@@ -8,25 +8,26 @@
 
 | 状态 | 含义 |
 | --- | --- |
-| 支持 | 当前 GPU 路径已实现，仍需满足对应模型和配置条件 |
-| 受限 | 仅部分选项或组合可用，限制见同一行或相关章节 |
-| 未支持 | 当前全流程 GPU 路径未覆盖，不代表 SU2 的 CPU 路径也缺少该功能 |
-| 未验证 | 缺少对应规模、网格或配置的回归证据，不能据此判断一定可用或不可用 |
+| ✅ 支持 | 当前 GPU 路径已实现，仍需满足对应模型和配置条件 |
+| ⚠️ 受限 | 仅部分选项或组合可用，限制见同一行或相关章节 |
+| ❌ 未支持 | 当前全流程 GPU 路径未覆盖，不代表 SU2 的 CPU 路径也缺少该功能 |
+| ❓ 未验证 | 缺少对应规模、网格或配置的回归证据，不能据此判断一定可用或不可用 |
+| — 不适用 | 该项对相应物理模型没有意义，例如无黏流的无滑移热壁面 |
 
 ## 1. 物理模型与适用组合
 
 | 模型 | 空间离散 | 推进方式 | 非定常 | 多卡 | 主要条件 |
-| --- | --- | --- | --- | --- | --- |
-| [可压缩 Euler](../QuickStart/euler_box_cuda.cfg) | 一阶或二阶 Roe | 显式、隐式 | 直接、双时间步 | 支持 | 标准空气或理想气体 |
-| [可压缩 NS 层流](../QuickStart/navier_stokes_box_cuda.cfg) | 一阶或二阶 Roe | 显式、隐式 | 直接、双时间步 | 支持 | 常黏度、常 Prandtl 数 |
-| [RANS-SA](../QuickStart/rans_sa_box_cuda.cfg) | 流动和湍流可分别启用二阶 | 显式、隐式 | 仅双时间步 | 支持 | 标准 SA，`SA_OPTIONS= NONE` |
-| [RANS-SST](../QuickStart/rans_sst_box_cuda.cfg) | 流动和湍流可分别启用二阶 | 显式、隐式 | 仅双时间步 | 支持 | `V1994m` 或 `V2003m`，无附加修正 |
-| [不可压缩 Euler](../QuickStart/inc_euler_box_cuda.cfg) | 一阶 FDS | 仅显式 | 未支持 | 未支持 | 常密度、人工可压缩法、关闭能量方程 |
-| [无反应被动组分](../QuickStart/species_box_cuda.cfg) | 组分一阶标量迎风 | 仅显式 | 未支持 | 未支持 | 仅与可压缩层流组合。输运 1～8 个质量分数，常扩散率，不裁剪，不反馈流体物性 |
+| --- | --- | --- | --- | :---: | --- |
+| [可压缩 Euler](../QuickStart/euler_box_cuda.cfg) | 一阶或二阶 Roe | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 标准空气或理想气体 |
+| [可压缩 NS 层流](../QuickStart/navier_stokes_box_cuda.cfg) | 一阶或二阶 Roe | ✅ 显式、隐式 | ✅ 直接、双时间步 | ✅ | 常黏度、常 Prandtl 数 |
+| [RANS-SA](../QuickStart/rans_sa_box_cuda.cfg) | 流动和湍流可分别启用二阶 | ✅ 显式、隐式 | ⚠️ 仅双时间步 | ✅ | 标准 SA，`SA_OPTIONS= NONE` |
+| [RANS-SST](../QuickStart/rans_sst_box_cuda.cfg) | 流动和湍流可分别启用二阶 | ✅ 显式、隐式 | ⚠️ 仅双时间步 | ✅ | `V1994m` 或 `V2003m`，无附加修正 |
+| [不可压缩 Euler](../QuickStart/inc_euler_box_cuda.cfg) | 一阶 FDS | ⚠️ 仅显式 | ❌ | ❌ | 常密度、人工可压缩法、关闭能量方程 |
+| [无反应被动组分](../QuickStart/species_box_cuda.cfg) | 组分一阶标量迎风 | ⚠️ 仅显式 | ❌ | ❌ | 仅与可压缩层流组合。输运 1～8 个质量分数，常扩散率，不裁剪，不反馈流体物性 |
 
 可压缩流使用 `STANDARD_AIR` 或 `IDEAL_GAS`。黏性流要求 `GREEN_GAUSS`、`CONSTANT_VISCOSITY` 和 `CONSTANT_PRANDTL`。RANS 的流动、湍流方程必须同时显式或同时隐式，湍流对流格式为 `SCALAR_UPWIND`。
 
-**未支持的物理模型**
+**❌ 未支持的物理模型**
 
 - 不可压缩 NS 和 RANS、真实气体、热化学非平衡 NEMO、多相流。
 - 转捩、LES、DES、DDES、IDDES、壁面函数以及 Sutherland 变黏度。
@@ -49,12 +50,12 @@
 ### 梯度与重构
 
 | 方法 | 状态 | 在求解中的作用 |
-| --- | --- | --- |
-| Green–Gauss | 支持 | 根据控制体表面积分计算梯度，用于二阶重构和黏性项 |
-| 最小二乘 Least Squares | 未支持 | 根据邻点差值拟合节点梯度 |
-| 加权最小二乘 Weighted Least Squares | 未支持 | 在拟合中调整不同邻点的权重 |
-| MUSCL 二阶重构 | 受限 | 可压缩流动和 SA、SST 可用。不可压缩、组分方程及周期面算例不支持相应二阶重构 |
-| 边方向修正黏性梯度 | 支持 | 用于计算牛顿黏性应力和傅里叶热传导 |
+| --- | :---: | --- |
+| Green–Gauss | ✅ | 根据控制体表面积分计算梯度，用于二阶重构和黏性项 |
+| 最小二乘 Least Squares | ❌ | 根据邻点差值拟合节点梯度 |
+| 加权最小二乘 Weighted Least Squares | ❌ | 在拟合中调整不同邻点的权重 |
+| MUSCL 二阶重构 | ⚠️ | 可压缩流动和 SA、SST 可用。不可压缩、组分方程及周期面算例不支持相应二阶重构 |
+| 边方向修正黏性梯度 | ✅ | 用于计算牛顿黏性应力和傅里叶热传导 |
 
 `NUM_METHOD_GRAD` 和 `NUM_METHOD_GRAD_RECON` 分别涉及常规梯度和重构梯度。例如，若将来加入加权最小二乘，可保留 Roe 通量，只改变提供给 MUSCL 的梯度。一阶无黏 Roe 直接使用节点状态，不依赖 MUSCL 梯度。即使对流项只用一阶，黏性通量仍需要梯度。
 
@@ -65,35 +66,35 @@
 下表中的方法直接决定如何离散对流项，主要由 `CONV_NUM_METHOD_FLOW` 选择。
 
 | 方法 | 状态 | 类型 |
-| --- | --- | --- |
-| Roe | 支持 | 可压缩流的近似黎曼求解器 |
-| FDS | 受限 | 当前用于不可压缩 Euler 的通量差分分裂 |
-| JST、JST-KE | 未支持 | 中心格式与人工耗散，JST-KE 采用动能保持型中心项 |
-| HLLC | 未支持 | 恢复接触波的近似黎曼求解器 |
-| AUSM、AUSM+up | 未支持 | 分别处理对流输运和压力通量 |
-| Steger–Warming、改进型 Steger–Warming | 未支持 | 通量矢量分裂，SU2 选项为 `SW`、`MSW` |
+| --- | :---: | --- |
+| Roe | ✅ | 可压缩流的近似黎曼求解器 |
+| FDS | ⚠️ | 当前用于不可压缩 Euler 的通量差分分裂 |
+| JST、JST-KE | ❌ | 中心格式与人工耗散，JST-KE 采用动能保持型中心项 |
+| HLLC | ❌ | 恢复接触波的近似黎曼求解器 |
+| AUSM、AUSM+up | ❌ | 分别处理对流输运和压力通量 |
+| Steger–Warming、改进型 Steger–Warming | ❌ | 通量矢量分裂，SU2 选项为 `SW`、`MSW` |
 
 ### 低马赫数处理与耗散控制
 
 | 选项 | 状态 | 作用位置 |
-| --- | --- | --- |
-| `LOW_MACH_PREC` | 未支持 | 低马赫数预处理，调整特征尺度，涉及时间推进和收敛性 |
-| `LOW_MACH_CORR` | 未支持 | 对重构后的左右状态作低马赫数修正，再计算对流通量 |
-| `ROE_LOW_DISSIPATION` 的低耗散选项 | 未支持 | 调整 Roe 通量中的数值耗散 |
+| --- | :---: | --- |
+| `LOW_MACH_PREC` | ❌ | 低马赫数预处理，调整特征尺度，涉及时间推进和收敛性 |
+| `LOW_MACH_CORR` | ❌ | 对重构后的左右状态作低马赫数修正，再计算对流通量 |
+| `ROE_LOW_DISSIPATION` 的低耗散选项 | ❌ | 调整 Roe 通量中的数值耗散 |
 
 这些选项与隐式线性求解中的 Jacobi 预条件器作用于不同阶段。当前 GPU 代码分别实现了 [重构](../SU2_CFD/src/solvers/su2_reconstruction.cuh)、[Roe 通量](../SU2_CFD/src/solvers/su2_roe.cuh) 和 [梯度及黏性输运](../SU2_CFD/src/solvers/su2_transport.cuh)。高阶 DG 未覆盖。
 
 ## 3. 时间推进与隐式求解
 
 | 功能 | 状态 | 适用条件 |
-| --- | --- | --- |
-| 定常推进、局部时间步 | 支持 | 固定 CFL 和迎角，`CFL_ADAPT= NO`，`MGLEVEL= 0` |
-| 显式 Euler | 支持 | 适用模型见第 1 节 |
-| 隐式 Euler | 受限 | 可压缩 Euler、层流、SA、SST。仅 FGMRES 和块 Jacobi |
-| 直接物理时间推进 | 受限 | `TIME_STEPPING` 仅用于可压缩 Euler 和层流 |
-| 双时间步 BDF1、BDF2 | 受限 | 可压缩 Euler、层流、SA、SST。见[非定常 SST 示例](../QuickStart/rans_sst_unsteady_cuda.cfg) |
-| 非定常重启、按 CFL 调整物理时间步 | 未支持 | 非定常须指定正的 `TIME_STEP` 和 `UNST_CFL_NUMBER= 0` |
-| Runge–Kutta、自适应 CFL、多重网格 | 未支持 | 当前 GPU 路径只提供上述 Euler 推进组合 |
+| --- | :---: | --- |
+| 定常推进、局部时间步 | ✅ | 固定 CFL 和迎角，`CFL_ADAPT= NO`，`MGLEVEL= 0` |
+| 显式 Euler | ✅ | 适用模型见第 1 节 |
+| 隐式 Euler | ⚠️ | 可压缩 Euler、层流、SA、SST。仅 FGMRES 和块 Jacobi |
+| 直接物理时间推进 | ⚠️ | `TIME_STEPPING` 仅用于可压缩 Euler 和层流 |
+| 双时间步 BDF1、BDF2 | ⚠️ | 可压缩 Euler、层流、SA、SST。见[非定常 SST 示例](../QuickStart/rans_sst_unsteady_cuda.cfg) |
+| 非定常重启、按 CFL 调整物理时间步 | ❌ | 非定常须指定正的 `TIME_STEP` 和 `UNST_CFL_NUMBER= 0` |
+| Runge–Kutta、自适应 CFL、多重网格 | ❌ | 当前 GPU 路径只提供上述 Euler 推进组合 |
 
 隐式求解在 GPU 上完成残差与 Jacobian 组装、块 Jacobi 预条件、FGMRES 正交化与再正交化、收敛判断和增量更新。RANS 分别求解流动系统与湍流系统。线性迭代上限可设为 1～32，无嵌套求解器。常用参数如下。
 
@@ -109,41 +110,41 @@ RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。全流程 GPU 路径尚�
 ## 4. 物理边界
 
 | 边界 | 可压缩 Euler | 可压缩层流、SA、SST | 配置与限制 |
-| --- | --- | --- | --- |
-| 远场 | 支持 | 支持 | `MARKER_FAR` |
-| 滑移壁、对称面 | 支持 | 未支持 | `MARKER_EULER`、`MARKER_SYM` |
-| 总状态入口 | 支持 | 支持 | `MARKER_INLET` 配合 `TOTAL_CONDITIONS`，给定总温、总压和方向 |
-| MASS_FLOW 入口 | 支持 | 支持 | 输入密度、速度大小和方向。总质量流率还取决于入口面积与法向速度 |
-| 静压出口 | 支持 | 支持 | `MARKER_OUTLET`，局部超声速时使用内部状态 |
-| 超声速进出口 | 支持 | 支持 | `MARKER_SUPERSONIC_INLET`、`MARKER_SUPERSONIC_OUTLET` |
-| 无滑移绝热壁、指定热流壁 | 不适用 | 支持 | `MARKER_HEATFLUX`，零热流为绝热，支持给定积分热量 |
-| 等温壁、对流换热壁 | 不适用 | 支持 | `MARKER_ISOTHERMAL`、`MARKER_HEATTRANSFER` |
-| 平移、旋转周期面 | 受限 | 受限 | `MARKER_PERIODIC`，仅一对定常一阶匹配面 |
+| --- | :---: | :---: | --- |
+| 远场 | ✅ | ✅ | `MARKER_FAR` |
+| 滑移壁、对称面 | ✅ | ❌ | `MARKER_EULER`、`MARKER_SYM` |
+| 总状态入口 | ✅ | ✅ | `MARKER_INLET` 配合 `TOTAL_CONDITIONS`，给定总温、总压和方向 |
+| MASS_FLOW 入口 | ✅ | ✅ | 输入密度、速度大小和方向。总质量流率还取决于入口面积与法向速度 |
+| 静压出口 | ✅ | ✅ | `MARKER_OUTLET`，局部超声速时使用内部状态 |
+| 超声速进出口 | ✅ | ✅ | `MARKER_SUPERSONIC_INLET`、`MARKER_SUPERSONIC_OUTLET` |
+| 无滑移绝热壁、指定热流壁 | — | ✅ | `MARKER_HEATFLUX`，零热流为绝热，支持给定积分热量 |
+| 等温壁、对流换热壁 | — | ✅ | `MARKER_ISOTHERMAL`、`MARKER_HEATTRANSFER` |
+| 平移、旋转周期面 | ⚠️ | ⚠️ | `MARKER_PERIODIC`，仅一对定常一阶匹配面 |
 
 - **不可压缩 Euler** 支持远场、滑移壁和对称面。**被动组分** 支持远场及零组分通量的黏性壁面。两者均不支持表中的进出口和周期面。
 - **黏性壁面** 仅支持光滑、静止、热条件已知的无滑移壁。配置见[黏性通道](../QuickStart/navier_stokes_channel_cuda.cfg)。
-- **未支持的边界** 包括运动壁、粗糙壁、壁面函数、入口剖面文件、非反射边界、Giles 边界、混合平面和滑移网格接口。
+- **❌ 未支持的边界** 包括运动壁、粗糙壁、壁面函数、入口剖面文件、非反射边界、Giles 边界、混合平面和滑移网格接口。
 
 ### 周期边界的组合限制
 
-二维和三维、单卡和跨卡、显式和隐式都支持平移与旋转周期。每个点必须与另一侧的点一一配对，且变换后的坐标相符。求解器合并两侧残差和控制体积，隐式推进还会变换并合并 Jacobian 对角块、求解主动侧和同步被动侧。黏性流和 RANS 同时处理梯度与湍流变量。
+✅ 二维和三维、单卡和跨卡、显式和隐式都支持平移与旋转周期。每个点必须与另一侧的点一一配对，且变换后的坐标相符。求解器合并两侧残差和控制体积，隐式推进还会变换并合并 Jacobian 对角块、求解主动侧和同步被动侧。黏性流和 RANS 同时处理梯度与湍流变量。
 
-- 必须使用定常一阶 Roe，设置 `MUSCL_FLOW= NO`。RANS 还需 `MUSCL_TURB= NO`。
-- 暂不支持非定常周期、多对周期、非匹配网格、指定流向压降或总流量，也不能在周期面监测气动力。
+- ⚠️ 必须使用定常一阶 Roe，设置 `MUSCL_FLOW= NO`。RANS 还需 `MUSCL_TURB= NO`。
+- ❌ 暂不支持非定常周期、多对周期、非匹配网格、指定流向压降或总流量，也不能在周期面监测气动力。
 - 旋转周期描述固定网格中两侧的坐标和物理量变换。旋转参考系、转子运动和旋转机械耦合仍未覆盖。
 
 ## 5. 网格、并行与数据驻留
 
 | 能力 | 状态 | 说明 |
-| --- | --- | --- |
-| 固定非结构网格 | 支持 | 二维、三维，32 位索引。已验证二维翼型、三维箱体和扇形网格 |
-| 复杂混合单元组合 | 未验证 | 尚未对各类单元及其组合进行系统验收 |
-| 单机多卡 | 受限 | 单进程管理多张 GPU，已验证 1、2、4 卡。仅可压缩 Euler、层流、SA、SST |
-| 图分区与 Halo 交换 | 支持 | 按需保留一至两层邻点，异步通信与内部行计算重叠。硬件允许时启用 P2P |
-| 分布式 FGMRES | 支持 | 基向量留在所属 GPU，矩阵乘法交换首层方向向量，跨卡归约点积和范数 |
-| 更多卡数 | 未验证 | `SU2_CUDA_GPUS` 接受 1～64，还受可见设备数和节点数限制。参数上限不代表实测规模 |
-| 多机多卡、CUDA-aware MPI、NCCL 集合通信、动态负载均衡 | 未支持 | 当前不能通过增加 MPI 进程数启用多卡 |
-| 动网格、网格变形、六自由度、重叠网格、多区、AMR、轴对称 | 未支持 | 适用范围限于静止单区网格 |
+| --- | :---: | --- |
+| 固定非结构网格 | ✅ | 二维、三维，32 位索引。已验证二维翼型、三维箱体和扇形网格 |
+| 复杂混合单元组合 | ❓ | 尚未对各类单元及其组合进行系统验收 |
+| 单机多卡 | ⚠️ | 单进程管理多张 GPU，已验证 1、2、4 卡。仅可压缩 Euler、层流、SA、SST |
+| 图分区与 Halo 交换 | ✅ | 按需保留一至两层邻点，异步通信与内部行计算重叠。硬件允许时启用 P2P |
+| 分布式 FGMRES | ✅ | 基向量留在所属 GPU，矩阵乘法交换首层方向向量，跨卡归约点积和范数 |
+| 更多卡数 | ❓ | `SU2_CUDA_GPUS` 接受 1～64，还受可见设备数和节点数限制。参数上限不代表实测规模 |
+| 多机多卡、CUDA-aware MPI、NCCL 集合通信、动态负载均衡 | ❌ | 当前不能通过增加 MPI 进程数启用多卡 |
+| 动网格、网格变形、六自由度、重叠网格、多区、AMR、轴对称 | ❌ | 适用范围限于静止单区网格 |
 
 默认 `SU2_CUDA_PARTITION=GRAPH`。[图分区器](../SU2_CFD/src/solvers/su2_graph_partition.hpp)比较候选划分与原始编号连续划分，优先减少首层交换节点数，随后比较切边数。没有改善时保留原划分。可设置 `SU2_CUDA_PARTITION=LINEAR` 固定原划分。实际设备顺序由 `CUDA_VISIBLE_DEVICES` 指定。
 
