@@ -8,7 +8,7 @@
 #pragma once
 
 /*--- Rotate spatial derivatives of each scalar and both indices of the
- * velocity gradient. First-order periodic flow supports at most k and omega. ---*/
+ * velocity gradient. Periodic flow includes up to two turbulence variables. ---*/
 template <int D>
 __device__ void rotateGradients(int width, const double* rotation, const double* grad, double* result) {
   for (int k = 0; k < width; ++k) {
@@ -32,28 +32,28 @@ __device__ void rotateGradients(int width, const double* rotation, const double*
 /*--- Green-Gauss communication adds partial integrals before the single
  * division by the complete periodic control volume. ---*/
 template <int D>
-__global__ void completePeriodicGradients(Options o, View<D> v) {
+__global__ void completePeriodicGradients(Options o, View<D> v, int active) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.stencil) return;
-  const int width = D + 1 + o.scalars + o.muscl;
+  const int width = D + 1 + o.scalars + o.reconVars;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
     if (face.kind != Boundary::Periodic || face.neighbor <= i) continue;
     const size_t j = face.neighbor;
     const double volume = v.volume[i] + v.volume[j];
     if (face.rotating) {
-      double outgoing[(D + 3) * D], incoming[(D + 3) * D];
+      double outgoing[(D + 6) * D], incoming[(D + 6) * D];
       auto* left = v.grad + i * width * D;
       auto* right = v.grad + j * width * D;
-      rotateGradients<D>(width, face.rotation, left, outgoing);
-      rotateGradients<D>(width, face.donorRotation, right, incoming);
-      for (int k = 0; k < width * D; ++k) {
+      rotateGradients<D>(active, face.rotation, left, outgoing);
+      rotateGradients<D>(active, face.donorRotation, right, incoming);
+      for (int k = 0; k < active * D; ++k) {
         left[k] = (left[k] * v.volume[i] + incoming[k] * v.volume[j]) / volume;
         right[k] = (right[k] * v.volume[j] + outgoing[k] * v.volume[i]) / volume;
       }
       continue;
     }
-    for (int k = 0; k < width; ++k) {
+    for (int k = 0; k < active; ++k) {
       for (int d = 0; d < D; ++d) {
         const size_t li = (i * width + k) * D + d, lj = (j * width + k) * D + d;
         const double sum = v.volume[i] * v.grad[li] + v.volume[j] * v.grad[lj];

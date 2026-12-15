@@ -1753,6 +1753,7 @@ void CDriver::InitializeNumerics(CConfig *config, CGeometry **geometry, CSolver 
               }
               break;
 
+            case UPWIND::SW:
             case UPWIND::MSW:
               for (iMGlevel = 0; iMGlevel <= config->GetnMGLevels(); iMGlevel++) {
                 numerics[iMGlevel][FLOW_SOL][conv_term] = new CUpwMSW_Flow(nDim, nVar_Flow, config);

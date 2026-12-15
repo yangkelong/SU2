@@ -309,10 +309,10 @@ def main():
     cfg = options("rans_sst_unsteady")
     solve(solver, dict(cfg, UNST_CFL_NUMBER="1"), args.gpus, "Unsteady CUDA_FLOW")
     solve(solver, cfg, 0, "SU2_CUDA_GPUS")
-    solve(solver, dict(periodic_box(), MUSCL_FLOW="YES", NUM_METHOD_GRAD="GREEN_GAUSS"),
-          args.gpus, "CUDA_FLOW MARKER_PERIODIC")
-    solve(solver, dict(viscous_periodic("rans_sst", "EULER_IMPLICIT"), MUSCL_TURB="YES"),
-          args.gpus, "CUDA_FLOW MARKER_PERIODIC")
+    for scheme in ("JST", "JST_KE", "MSW"):
+        solve(solver, dict(periodic_box(), CONV_NUM_METHOD_FLOW=scheme), args.gpus, "CUDA_FLOW MARKER_PERIODIC")
+    solve(solver, dict(options("euler_box"), CONV_NUM_METHOD_FLOW="AUSMPLUSUP", USE_ACCURATE_FLUX_JACOBIANS="YES"),
+          args.gpus, "CUDA_FLOW AUSMPLUSUP")
     if args.gpus > 1:
         os.environ["SU2_CUDA_PARTITION"] = "INVALID"
         solve(solver, periodic_box(), args.gpus, "SU2_CUDA_PARTITION")

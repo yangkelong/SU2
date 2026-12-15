@@ -40,6 +40,8 @@ struct View {
   const Face* faces;
   const unsigned *row, *boundary;
   const int* incident;
+  const unsigned char *periodicNode, *physical;
+  double *recon, *sensor, *lambda, *laplacian;
   const double* volume;
   State<D> *state, *far;
   double *beta, *coord, *grad, *viscRadius, *traction, *buffet, *rawResidual;
@@ -56,14 +58,19 @@ struct View {
 };
 
 #include "su2_transport.cuh"
+#include "su2_least_squares.cuh"
 #include "su2_reconstruction.cuh"
+#include "su2_ausm.cuh"
+#include "su2_hllc.cuh"
+#include "su2_sw.cuh"
+#include "su2_jst.cuh"
 
 template <int D>
 __global__ void wallStress(Options o, View<D> v) {
   const size_t j = blockIdx.x * blockDim.x + threadIdx.x;
   if (j >= o.faces || v.faces[j].monitor < 0) return;
   const auto& face = v.faces[j];
-  const double* g = v.grad + size_t(face.node) * (D + 1 + o.scalars + o.muscl) * D;
+  const double* g = v.grad + size_t(face.node) * (D + 1 + o.scalars + o.reconVars) * D;
   double* force = v.traction + j * D;
   stress<D>(g, face.normal, o.mu / o.forceRef, force);
   double area2 = 0, normal = 0, speed2 = 0, shear2 = 0, dot = 0;
@@ -113,7 +120,46 @@ __global__ void initialize(Options o, View<D> v) {
   if (i < o.nodes) primitive(v.solution + i * (D + 2), o, v.state[i], v.report, o.sst ? v.scalar[2 * i] : 0);
 }
 
-template <int D, bool Implicit>
+/*--- Use the same numerical flux on interior and open boundary faces.
+ * The boundary exterior state is fixed, so only the left block is needed. ---*/
+template <FluxScheme S, bool Interior, int D>
+__device__ inline void upwind(State<D> a, State<D> b, const double* normal, const Options& o, bool fallback,
+                              double si, double sj, double* flux, double* left, double* right) {
+  if constexpr (S == FluxScheme::Roe) {
+    const double entropy = fallback ? fmax(1.0, o.entropy) : o.entropy;
+    roe(a, b, normal, o.gamma, o.kappa, entropy, flux);
+    if (left) roeJacobian(a, b, normal, o.gamma, o.kappa, entropy, left, right);
+  } else {
+    double area2 = 0.0;
+    for (int d = 0; d < D; ++d) area2 += normal[d] * normal[d];
+    if (area2 == 0.0) {
+      for (int k = 0; k < D + 2; ++k) flux[k] = 0.0;
+      for (int k = 0; k < (D + 2) * (D + 2); ++k) {
+        if (left) left[k] = 0.0;
+        if (right) right[k] = 0.0;
+      }
+      return;
+    }
+    if constexpr (S == FluxScheme::Hllc || S == FluxScheme::Ausm) {
+      auto soundSpeed = [&](const State<D>& state) {
+        double h = state.h;
+        for (int d = 0; d < D; ++d) h -= 0.5 * state.vel[d] * state.vel[d];
+        if constexpr (S == FluxScheme::Ausm) h = o.gamma * (h - state.p / state.rho);
+        return sqrt(fabs((o.gamma - 1.0) * h));
+      };
+      a.a = soundSpeed(a);
+      b.a = soundSpeed(b);
+    }
+    if constexpr (S == FluxScheme::Hllc)
+      hllc(a, b, normal, o, flux, left, right);
+    else if constexpr (S == FluxScheme::Ausm || S == FluxScheme::AusmUp)
+      ausm<D, S == FluxScheme::AusmUp>(a, b, normal, o, flux, left, right);
+    else
+      swFlux<D, S == FluxScheme::Msw, Interior>(a, b, normal, o, si, sj, fallback, flux, left, right);
+  }
+}
+
+template <int D, bool Implicit, FluxScheme S>
 __global__ void evaluateEdges(Options o, View<D> v) {
   constexpr int N = D + 2;
   const size_t e = blockIdx.x * blockDim.x + threadIdx.x;
@@ -126,14 +172,19 @@ __global__ void evaluateEdges(Options o, View<D> v) {
     return;
   }
   v.radius[e] = spectralRadius(l, r, edge.normal);
-  auto a = l, b = r;
-  const double entropy = o.muscl && !reconstruct(o, v, e, a, b) ? fmax(1.0, o.entropy) : o.entropy;
-  roe(a, b, edge.normal, o.gamma, o.kappa, entropy, v.flux + e * N);
   double *left = nullptr, *right = nullptr;
   if constexpr (Implicit) {
     left = v.left + e * N * N;
     right = v.right + e * N * N;
-    roeJacobian(a, b, edge.normal, o.gamma, o.kappa, entropy, left, right);
+  }
+  if constexpr (S == FluxScheme::Jst || S == FluxScheme::JstKe) {
+    jst<D, S == FluxScheme::JstKe>(o, v, edge.left, edge.right, edge.normal, v.flux + e * N, left, right);
+  } else {
+    auto a = l, b = r;
+    const bool fallback = o.muscl && !reconstruct(o, v, e, a, b);
+    const double si = S == FluxScheme::Msw ? v.sensor[edge.left] : 0.0;
+    const double sj = S == FluxScheme::Msw ? v.sensor[edge.right] : 0.0;
+    upwind<S, true>(a, b, edge.normal, o, fallback, si, sj, v.flux + e * N, left, right);
   }
   if (o.viscous) {
     viscousFlux(o, v, edge.left, edge.right, r, edge.normal, v.flux + e * N, left, right);
@@ -174,7 +225,7 @@ __device__ void invert(double* a, double* inv, Report* report) {
 
 /*--- Gather one row in mesh order without edge atomics. Each edge stores the
  * derivatives with respect to its two states. The other row has opposite sign. ---*/
-template <int D, bool Implicit>
+template <int D, bool Implicit, FluxScheme S>
 __global__ void assemble(Options o, View<D> v) {
   constexpr int N = D + 2, B = N * N;
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -227,14 +278,10 @@ __global__ void assemble(Options o, View<D> v) {
       State<D> far = exterior;
       double n[D];
       for (int d = 0; d < D; ++d) n[d] = -face.normal[d];
-      if (face.kind == Boundary::Far) {
-        boundaryFlux(v.state[i], exterior, face.normal, o.gamma, o.kappa, o.entropy, flux,
-                     Implicit ? jac : nullptr, &far, o.sst ? o.scalarInf[0] : 0);
-      } else {
-        far = openState(o, face, v.state[i], v.report);
-        roe(v.state[i], far, n, o.gamma, o.kappa, o.entropy, flux);
-        if constexpr (Implicit) roeJacobian(v.state[i], far, n, o.gamma, o.kappa, o.entropy, jac, nullptr);
-      }
+      far = face.kind == Boundary::Far
+                ? farState(v.state[i], exterior, face.normal, o.gamma, o.sst ? o.scalarInf[0] : 0.0)
+                : openState(o, face, v.state[i], v.report);
+      upwind<S, false>(v.state[i], far, n, o, false, 0.0, 0.0, flux, Implicit ? jac : nullptr, nullptr);
       if (o.scalars) v.far[j] = far;
       if (o.viscous && (face.kind == Boundary::Far || face.kind == Boundary::SupersonicOutlet)) {
         viscousFlux(o, v, i, i, far, n, flux, Implicit ? jac : nullptr, nullptr, face.spacing,
@@ -477,6 +524,7 @@ class ResidentEuler final : public DeviceEuler {
   static constexpr int N = D + 2;
   Options o;
   View<D> v{};
+  double *mainFactors = nullptr, *reconFactors = nullptr;
   std::vector<void*> allocations;
   double *basis = nullptr, *directions = nullptr;
   Partial* partial;
@@ -502,9 +550,47 @@ class ResidentEuler final : public DeviceEuler {
     return allocate(data.size(), data.data());
   }
 
+  double* setupGeometry(Gradient method) {
+    if (method == Gradient::GreenGauss) return nullptr;
+    auto* factors = allocate<double>(size_t(o.stencil) * (D * (D + 1) / 2));
+    leastSquares<D, true><<<blocks(o.stencil), threads, 0, stream>>>(
+        o, v, method == Gradient::Weighted, factors, nullptr, 1);
+    return factors;
+  }
+
+  void refreshGradients(bool beforeSST = false) {
+    // CNSSolver::Preprocessing(Output=true) refreshes temperature and velocity only.
+    // Keep the flow sweep's density gradient for conservative SST reconstruction.
+    const int active = D + 1 + o.scalars + (beforeSST ? 0 : o.reconVars);
+    const auto grid = blocks(o.stencil);
+    auto compute = [&](Gradient method, double* factors, double* result) {
+      auto fields = v;
+      fields.grad = result;
+      if (method == Gradient::GreenGauss) {
+        gradients<<<grid, threads, 0, stream>>>(o, fields, active);
+      } else {
+        leastSquares<D, false><<<grid, threads, 0, stream>>>(o, fields, method == Gradient::Weighted, factors, result, active);
+      }
+      // Green-Gauss projects each partial wall gradient before summation.
+      // Least squares solves the combined stencil first, then projects.
+      if (!o.viscous && o.faces) correctWallGradients<<<grid, threads, 0, stream>>>(o, fields);
+      if (o.periodic && method == Gradient::GreenGauss)
+        completePeriodicGradients<<<grid, threads, 0, stream>>>(o, fields, active);
+    };
+    compute(o.gradient, mainFactors, v.grad);
+    if (v.recon != v.grad) compute(o.reconstruction, reconFactors, v.recon);
+  }
+
+  template <bool Turb>
+  void limit() {
+    const auto grid = blocks(o.stencil);
+    limitSlopes<D, Turb><<<grid, threads, 0, stream>>>(o, v);
+    if (o.periodic && o.faces) matchLimiters<D, Turb><<<blocks(o.faces), threads, 0, stream>>>(o, v);
+  }
+
   template <int K>
   void turbulence(unsigned grid) {
-    if (o.venkatTurb) limitSlopes<D, true><<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+    if (o.venkatTurb) limit<true>();
     assembleTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
     if (o.devices > 1) return;
     if (o.periodic) {
@@ -524,19 +610,38 @@ class ResidentEuler final : public DeviceEuler {
     if constexpr (K == 2) {
       /*--- Refresh thermodynamics after the segregated k update. ---*/
       initialize<<<grid, threads, 0, stream>>>(o, v);
-      gradients<<<grid, threads, 0, stream>>>(o, v);
-      if (o.periodic) completePeriodicGradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+      refreshGradients();
       blendSST<<<grid, threads, 0, stream>>>(o, v);
     }
+  }
+
+  template <bool Implicit, FluxScheme S>
+  void launchFlux() {
+    constexpr bool centered = S == FluxScheme::Jst || S == FluxScheme::JstKe;
+    if constexpr (centered)
+      jstPrepare<D, S == FluxScheme::JstKe><<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+    if constexpr (S == FluxScheme::Msw)
+      mswPrepare<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+    evaluateEdges<D, Implicit, S><<<blocks(o.edges), threads, 0, stream>>>(o, v);
+    // CDriver pairs centered interior fluxes with Roe boundary numerics.
+    assemble<D, Implicit, centered ? FluxScheme::Roe : S><<<blocks(o.points), threads, 0, stream>>>(o, v);
   }
 
   template <bool Implicit>
   void iterate() {
     const unsigned grid = blocks(o.points);
     if (o.inc) betaMaximum<<<1, threads, 0, stream>>>(o, v);
-    if (o.venkat) limitSlopes<D, false><<<blocks(o.stencil), threads, 0, stream>>>(o, v);
-    evaluateEdges<D, Implicit><<<blocks(o.edges), threads, 0, stream>>>(o, v);
-    assemble<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
+    if (o.venkat) limit<false>();
+    switch (o.scheme) {
+      case FluxScheme::Roe: launchFlux<Implicit, FluxScheme::Roe>(); break;
+      case FluxScheme::Ausm: launchFlux<Implicit, FluxScheme::Ausm>(); break;
+      case FluxScheme::AusmUp: launchFlux<Implicit, FluxScheme::AusmUp>(); break;
+      case FluxScheme::Hllc: launchFlux<Implicit, FluxScheme::Hllc>(); break;
+      case FluxScheme::Sw: launchFlux<Implicit, FluxScheme::Sw>(); break;
+      case FluxScheme::Msw: launchFlux<Implicit, FluxScheme::Msw>(); break;
+      case FluxScheme::Jst: launchFlux<Implicit, FluxScheme::Jst>(); break;
+      case FluxScheme::JstKe: launchFlux<Implicit, FluxScheme::JstKe>(); break;
+    }
     if (o.periodic) {
       if (o.devices > 1) return;
       periodicRows<Implicit>();
@@ -576,10 +681,7 @@ class ResidentEuler final : public DeviceEuler {
    * gradients and viscous wall loads. The single-device graph includes both. ---*/
   void finishIteration() {
     const unsigned grid = blocks(o.points);
-    if (o.viscous || o.muscl) {
-      gradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
-      if (o.periodic) completePeriodicGradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
-    }
+    if (o.viscous || o.muscl) refreshGradients(o.sst);
     if (o.viscous && o.faces) wallStress<<<blocks(o.faces), threads, 0, stream>>>(o, v);
     if (o.faces) {
       const dim3 gridLoads(blocks(o.faces), o.viscous ? 3 : 1);
@@ -617,6 +719,12 @@ class ResidentEuler final : public DeviceEuler {
       if (o.dualOrder == 2) v.olderTurb = upload(mesh.scalar);
     }
     v.state = allocate<State<D>>(o.nodes);
+    if (!mesh.physical.empty()) {
+      v.physical = upload(mesh.physical);
+      v.sensor = allocate<double>(o.stencil);
+      if (o.scheme != FluxScheme::Msw) v.lambda = allocate<double>(o.stencil);
+      if (o.scheme == FluxScheme::Jst) v.laplacian = allocate<double>(size_t(o.stencil) * N);
+    }
     const size_t matrixRows = o.periodic ? o.nodes : o.points;
     v.residual = allocate<double>(matrixRows * N);
     v.rawDt = allocate<double>(o.points);
@@ -630,8 +738,10 @@ class ResidentEuler final : public DeviceEuler {
     if (o.muscl) v.firstOrder = allocate<unsigned char>(o.edges);
     if (o.viscous || o.muscl) {
       v.coord = upload(mesh.coord);
-      const size_t rows = size_t(o.stencil) * (D + 1 + o.scalars + o.muscl);
+      const size_t rows = size_t(o.stencil) * (D + 1 + o.scalars + o.reconVars);
       v.grad = allocate<double>(rows * D);
+      v.recon = o.gradient == o.reconstruction ? v.grad : allocate<double>(rows * D);
+      v.periodicNode = upload(mesh.periodicNode);
       if (o.venkat || o.venkatTurb) v.limiter = allocate<double>(rows);
     }
     if (o.viscous) {
@@ -672,12 +782,11 @@ class ResidentEuler final : public DeviceEuler {
      * dependencies are on the device, so no host reads interrupt the graph. ---*/
     gpuErrChk(cudaStreamCreate(&stream));
     gpuErrChk(cudaMemsetAsync(v.report, 0, sizeof(Report), stream));
+    mainFactors = setupGeometry(o.gradient);
+    if (v.recon != v.grad) reconFactors = setupGeometry(o.reconstruction);
     initialize<<<blocks(o.nodes), threads, 0, stream>>>(o, v);
     if (o.muscl) gpuErrChk(cudaMemsetAsync(v.firstOrder, 0, o.edges, stream));
-    if (o.viscous || o.muscl) {
-      gradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
-      if (o.periodic) completePeriodicGradients<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
-    }
+    if (o.viscous || o.muscl) refreshGradients();
     gpuErrChk(cudaPeekAtLastError());
     gpuErrChk(cudaStreamSynchronize(stream));
     cudaGraph_t graph;

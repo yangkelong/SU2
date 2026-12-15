@@ -12,23 +12,16 @@
 namespace su2gpu {
 
 /*--- Mirror CEulerSolver::BC_Far_Field for a stationary perfect gas. SU2's
- * vertex normals point into the fluid. Roe needs the outward normal. ---*/
+ * vertex normals point into the fluid. Characteristics use the outward normal. ---*/
 template <int Dim>
-__device__ inline void boundaryFlux(const State<Dim>& interior, const State<Dim>& freestream, const double* normal,
-                                    double gamma, double kappa, double entropyFix, double* flux,
-                                    double* jacLeft = nullptr, State<Dim>* far = nullptr, double tke = 0) {
-  for (int v = 0; v < Dim + 2; ++v) flux[v] = 0.0;
-
+__device__ inline State<Dim> farState(const State<Dim>& interior, const State<Dim>& freestream,
+                                      const double* normal, double gamma, double tke) {
   double outward[Dim], unit[Dim], area2 = 0.0;
   for (int d = 0; d < Dim; ++d) {
     outward[d] = -normal[d];
     area2 += normal[d] * normal[d];
   }
-  if (area2 == 0.0) {
-    if (jacLeft)
-      for (int k = 0; k < (Dim + 2) * (Dim + 2); ++k) jacLeft[k] = 0.0;
-    return;
-  }
+  if (area2 == 0.0) return interior;
   const double area = sqrt(area2);
   double vn = 0.0, vnInf = 0.0;
   for (int d = 0; d < Dim; ++d) {
@@ -57,11 +50,7 @@ __device__ inline void boundaryFlux(const State<Dim>& interior, const State<Dim>
     velocity2 += exterior.vel[d] * exterior.vel[d];
   }
   exterior.h = exterior.p / (gm1 * exterior.rho) + 0.5 * velocity2 + exterior.p / exterior.rho + tke;
-  if (far) *far = exterior;
-  roe<Dim>(interior, exterior, outward, gamma, kappa, entropyFix, flux);
-  /*--- SU2 adds only the interior Jacobian to this point's diagonal block,
-   * treating the characteristic exterior state as fixed. ---*/
-  if (jacLeft) roeJacobian<Dim>(interior, exterior, outward, gamma, kappa, entropyFix, jacLeft, nullptr);
+  return exterior;
 }
 
 /*--- Static, static-pressure or characteristic open-boundary states. As in

@@ -39,6 +39,7 @@ struct Face {
 /*--- Signed edge indices are one-based, positive at the left node. Boundary
  * faces are grouped by node, preserving SU2's marker order at corners. ---*/
 struct Mesh {
+  std::vector<unsigned char> periodicNode, physical;
   std::vector<Edge> edges;
   std::vector<Face> faces;
   std::vector<unsigned> row, boundary;
@@ -46,7 +47,14 @@ struct Mesh {
   std::vector<double> volume, coord, distance, scalar, eddy, blend;
 };
 
+enum class Gradient { GreenGauss, LeastSquares, Weighted };
+enum class FluxScheme { Roe, Ausm, AusmUp, Hllc, Sw, Msw, Jst, JstKe };
+
 struct Options {
+  Gradient gradient, reconstruction;
+  FluxScheme scheme;
+  unsigned reconVars;  // extra pressure, and for non-SIMD schemes density and enthalpy
+  double mach, mswAlpha, jst2, jst4, jstFix, jstStretch;
   unsigned points, edges, faces, monitors, steps, scalars;
   /*--- Owned points, gradient stencil (one ring) and total points
    * (two rings when needed) coincide on a single device. ---*/

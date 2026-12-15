@@ -234,14 +234,14 @@ class PartitionedEuler final : public DeviceEuler {
         links[p].firstRing = ids.size();
         // A ghost gradient at a periodic boundary needs both half volumes
         // and both edge neighborhoods. Add reciprocal donors before ring two.
-        if (o.viscous && o.periodic) {
+        if ((o.viscous || o.muscl) && o.periodic) {
           for (unsigned g = o.points; g < links[p].firstRing; ++g) {
             const auto j = ids[g];
             for (unsigned a = mesh.boundary[j]; a < mesh.boundary[j + 1]; ++a)
               if (mesh.faces[a].kind == Boundary::Periodic) index(mesh.faces[a].neighbor);
           }
         }
-        if (o.viscous || o.muscl) o.stencil = ids.size();
+        if (o.viscous || o.muscl || !mesh.physical.empty()) o.stencil = ids.size();
       }
     }
     o.nodes = ids.size();
@@ -250,6 +250,8 @@ class PartitionedEuler final : public DeviceEuler {
     for (size_t i = 0; i < ids.size(); ++i) {
       const size_t j = ids[i];
       local.volume.push_back(mesh.volume[j]);
+      if (!mesh.physical.empty()) local.physical.push_back(mesh.physical[j]);
+      if (o.periodic) local.periodicNode.push_back(mesh.periodicNode[j]);
       if (o.scalars) {
         local.distance.push_back(mesh.distance[j]);
         local.eddy.push_back(mesh.eddy[j]);
@@ -589,8 +591,7 @@ class PartitionedEuler final : public DeviceEuler {
     if constexpr (K == 2) {
       each([](unsigned, Solver& part) {
         const auto grid = blocks(part.o.stencil);
-        gradients<<<grid, threads, 0, part.stream>>>(part.o, part.v);
-        if (part.o.periodic) completePeriodicGradients<<<grid, threads, 0, part.stream>>>(part.o, part.v);
+        part.refreshGradients();
         blendSST<<<grid, threads, 0, part.stream>>>(part.o, part.v);
       });
     }

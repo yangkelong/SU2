@@ -62,6 +62,10 @@ def main():
     parser.add_argument("--partition", choices=["GRAPH", "LINEAR"], default="GRAPH")
     parser.add_argument("--baseline", type=Path, help="also time a prior two-GPU implementation")
     parser.add_argument("--model", choices=["euler", "rans_sst"], default="euler")
+    parser.add_argument("--flux", choices=("ROE", "AUSM", "AUSMPLUSUP", "HLLC", "SW", "MSW", "JST", "JST_KE"),
+                        default="ROE")
+    parser.add_argument("--reconstruction", choices=("GREEN_GAUSS", "LEAST_SQUARES", "WEIGHTED_LEAST_SQUARES"),
+                        help="Enable flow MUSCL with this reconstruction gradient")
     parser.add_argument("--mesh", nargs=3, type=int, default=[65, 49, 33])
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--repeat", type=int, default=3)
@@ -75,6 +79,14 @@ def main():
         parser.error("provide distinct GPU counts including 1 for the efficiency baseline")
     os.environ["SU2_CUDA_PARTITION"] = args.partition
     cfg = options(args.model + "_box")
+    cfg["CONV_NUM_METHOD_FLOW"] = args.flux
+    if args.flux in ("JST", "JST_KE"):
+        if args.reconstruction:
+            parser.error("centered fluxes do not use flow MUSCL")
+        cfg["MUSCL_FLOW"] = "NO"
+    if args.reconstruction:
+        cfg.update(MUSCL_FLOW="YES", NUM_METHOD_GRAD_RECON=args.reconstruction,
+                   SLOPE_LIMITER_FLOW="VENKATAKRISHNAN")
     cfg.update(ITER=args.steps, MESH_BOX_SIZE=tuple(args.mesh), LINEAR_SOLVER_ITER=8, OUTPUT_PRECISION=15,
                HISTORY_OUTPUT="(ITER,FLOW_ITER_TIME,RMS_RES,AERO_COEFF,LINSOL)", OUTPUT_FILES="(NONE)")
     exe = args.solver.resolve()
@@ -92,18 +104,20 @@ def main():
             verify(ref, rows)
             results[label].append(duration)
     times = {label: median(runs) for label, runs in results.items()}
-    print(f"{args.model}, {math.prod(args.mesh)} nodes, {args.steps} steps, {args.threads} threads")
+    print(f"{args.model}, {args.flux}, {math.prod(args.mesh)} nodes, {args.steps} steps, {args.threads} threads")
     print("Median seconds", times)
     with (args.directory / "scaling.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["model", "points", "steps", "threads", "gpus", "partition_policy",
-                         "cpu_s", "gpu_s", "cpu_speedup", "gpu_speedup", "efficiency_pct"])
+                         "cpu_s", "gpu_s", "cpu_speedup", "gpu_speedup", "efficiency_pct",
+                         "flux", "muscl_flow", "reconstruction"])
         for n in args.gpus:
             seconds = times[f"gpu{n}"]
             cpu, speedup = times["cpu"] / seconds, times["gpu1"] / seconds
             efficiency = 100 * speedup / n
             writer.writerow([args.model, math.prod(args.mesh), args.steps, args.threads, n, args.partition,
-                             times["cpu"], seconds, cpu, speedup, efficiency])
+                             times["cpu"], seconds, cpu, speedup, efficiency, args.flux, cfg["MUSCL_FLOW"],
+                             cfg.get("NUM_METHOD_GRAD_RECON", cfg.get("NUM_METHOD_GRAD", "DEFAULT"))])
             print(f"{n} GPU(s)  CPU speedup {cpu:.3f}x  GPU speedup {speedup:.3f}x  efficiency {efficiency:.2f}%")
     if "old2" in times and "gpu2" in times:
         print(f"old2/gpu2 {times['old2']/times['gpu2']:.3f}x")

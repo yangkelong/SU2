@@ -33,6 +33,9 @@ CUpwMSW_Flow::CUpwMSW_Flow(unsigned short val_nDim, unsigned short val_nVar, con
   alpha(config->GetMSW_Alpha()),
   dynamic_grid(config->GetDynamic_Grid()) {
 
+  // Boundary numerics have no neighboring sensor stencil.
+  Sensor_i = Sensor_j = 0.0;
+
   /*--- Allocate arrays ---*/
   for (unsigned short iVar = 0; iVar < nVar; iVar++) {
     Jacobian_i[iVar] = &buf_Jacobian_i[iVar * MAXNVAR];
@@ -45,7 +48,8 @@ CNumerics::ResidualType<> CUpwMSW_Flow::ComputeResidual(const CConfig* config) {
   AD::StartPreacc();
   AD::SetPreaccIn(V_i, nDim + 4);
   AD::SetPreaccIn(V_j, nDim + 4);
-  AD::SetPreaccIn(Sensor_i, Sensor_j);
+  const bool modified = config->GetKind_Upwind_Flow() == UPWIND::MSW;
+  if (modified) AD::SetPreaccIn(Sensor_i, Sensor_j);
   AD::SetPreaccIn(Normal, nDim);
   if (dynamic_grid) {
     AD::SetPreaccIn(GridVel_i, nDim);
@@ -96,8 +100,12 @@ CNumerics::ResidualType<> CUpwMSW_Flow::ComputeResidual(const CConfig* config) {
    * "Development of an Unstructured Navier-Stokes Solver For Hypersonic Nonequilibrium
    * Aerothermodynamics". The 0.06 constant is to match our default alpha (5) to the threshold
    * of 0.3 in the paper. ---*/
-  const su2double dp = fmax(Sensor_i, Sensor_j) - alpha * 0.06;
-  const su2double w = 0.25 * (1 - (dp > 0 ? 1 : -1) * (1 - exp(-100 *fabs(dp))));
+  // Standard SW splits at the original states without pressure blending.
+  su2double w = 0.0;
+  if (modified) {
+    const su2double dp = fmax(Sensor_i, Sensor_j) - alpha * 0.06;
+    w = 0.25 * (1 - (dp > 0 ? 1 : -1) * (1 - exp(-100 * fabs(dp))));
+  }
   const su2double onemw = 1 - w;
 
   /*--- Calculate weighted state vector (*) for i & j ---*/

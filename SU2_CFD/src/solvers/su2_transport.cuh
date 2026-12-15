@@ -61,17 +61,20 @@ __device__ double property(Options o, View<D> v, size_t i, int k) {
   const auto& s = v.state[i];
   if (k < D) return s.vel[k];
   if (k == D) return s.p / (o.gas * s.rho);
-  if (k == D + 1 + o.scalars) return s.p;
+  const int pressure = D + 1 + o.scalars;
+  if (k == pressure) return s.p;
+  if (k == pressure + 1) return s.rho;
+  if (k == pressure + 2) return s.h;
   return v.scalar[i * o.scalars + k - D - 1];
 }
 
 /*--- Signed dual-face Green-Gauss gradient. Boundary normals point inward. ---*/
 template <int D>
-__global__ void gradients(Options o, View<D> v) {
+__global__ void gradients(Options o, View<D> v, int active) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.stencil) return;
-  const int width = D + 1 + o.scalars + o.muscl;
-  for (int k = 0; k < width; ++k) {
+  const int width = D + 1 + o.scalars + o.reconVars;
+  for (int k = 0; k < active; ++k) {
     const double here = property(o, v, i, k);
     double grad[D]{};
     for (unsigned j = v.row[i]; j < v.row[i + 1]; ++j) {
@@ -86,9 +89,15 @@ __global__ void gradients(Options o, View<D> v) {
     }
     for (int d = 0; d < D; ++d) v.grad[(i * width + k) * D + d] = grad[d] / v.volume[i];
   }
+}
+
+template <int D>
+__global__ void correctWallGradients(Options o, View<D> v) {
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= o.stencil) return;
+  const int width = D + 1 + o.scalars + o.reconVars;
   /*--- Slip and symmetry planes retain the normal derivative of normal
    * velocity, and remove mixed normal/tangent velocity derivatives. ---*/
-  if (o.viscous) return;
   auto* g = v.grad + i * width * D;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     if (!v.faces[a].wall) continue;
@@ -114,7 +123,7 @@ __global__ void gradients(Options o, View<D> v) {
 
 template <int D>
 __device__ void corrected(Options o, View<D> v, size_t i, size_t j, int k, double* g) {
-  const unsigned width = D + 1 + o.scalars + o.muscl;
+  const unsigned width = D + 1 + o.scalars + o.reconVars;
   const auto* gi = v.grad + (i * width + k) * D;
   const auto* gj = v.grad + (j * width + k) * D;
   double dx[D], norm = 0, prod = 0;

@@ -24,7 +24,7 @@ __device__ double saSource(Options o, View<D> v, size_t i, double& derivative) {
   const double distance = v.distance[i];
   if (distance <= 1e-10) return 0;
   const double nu = v.scalar[i], chi = nu * v.state[i].rho / o.mu;
-  const double* grad = v.grad + i * (D + 2 + o.muscl) * D;
+  const double* grad = v.grad + i * (D + 2 + o.reconVars) * D;
   double omega2 = 0;
   for (int d = 0; d < D; ++d) {
     for (int k = 0; k < d; ++k) {
@@ -59,7 +59,7 @@ __device__ double saSource(Options o, View<D> v, size_t i, double& derivative) {
 
 template <int D>
 __device__ double shearSquared(Options o, View<D> v, size_t i, bool strain) {
-  const auto* g = v.grad + i * (D + 3 + o.muscl) * D;
+  const auto* g = v.grad + i * (D + 3 + o.reconVars) * D;
   double sum = 0;
   for (int d = 0; d < D; ++d) {
     if (strain) sum += 2 * g[d * D + d] * g[d * D + d];
@@ -79,7 +79,7 @@ __global__ void blendSST(Options o, View<D> v) {
   if (i >= o.stencil) return;
   const double rho = v.state[i].rho, k = v.scalar[2 * i], w = v.scalar[2 * i + 1];
   const double dist = v.distance[i], eps2 = o.epsilon * o.epsilon;
-  const auto* grad = v.grad + (i * (D + 3 + o.muscl) + D + 1) * D;
+  const auto* grad = v.grad + (i * (D + 3 + o.reconVars) + D + 1) * D;
   double dot = 0;
   for (int d = 0; d < D; ++d) dot += grad[d] * grad[D + d];
   const double cd = fmax(2 * rho * 0.856 * dot / w, o.sst2003 ? 1e-10 : 1e-20);
@@ -152,7 +152,13 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
       const size_t up = q >= 0 ? i : j, down = q >= 0 ? j : i;
       const double y = o.musclTurb ? faceValue(o, v, up, down, D + 1 + k, o.turbKappa, false)
                                    : v.scalar[up * K + k];
-      sum[k] += q * y * (K == 1 ? 1 : v.state[up].rho);
+      // The scalar flow reconstruction includes density only for non-SIMD schemes.
+      double density = 1.0;
+      if constexpr (K == 2)
+        density = o.musclTurb && o.reconVars == 3
+                    ? faceValue(o, v, up, down, D + 2 + o.scalars, o.musclKappa, false)
+                    : v.state[up].rho;
+      sum[k] += q * y * density;
       diag[k * K + k] += fmax(q, 0.0);
       off[k * K + k] = fmin(q, 0.0);
     }

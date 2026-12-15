@@ -18,6 +18,37 @@
 #include <numeric>
 
 namespace {
+su2gpu::Gradient gradientMethod(unsigned short method) {
+  switch (method) {
+    case GREEN_GAUSS: return su2gpu::Gradient::GreenGauss;
+    case LEAST_SQUARES: return su2gpu::Gradient::LeastSquares;
+    case WEIGHTED_LEAST_SQUARES: return su2gpu::Gradient::Weighted;
+    default: SU2_MPI::Error("CUDA_FLOW requires Green-Gauss or least-squares gradients.", CURRENT_FUNCTION);
+  }
+  return su2gpu::Gradient::GreenGauss;
+}
+
+using su2gpu::FluxScheme;
+
+FluxScheme fluxScheme(const CConfig* c) {
+  if (c->GetKind_ConvNumScheme_Flow() == SPACE_CENTERED) {
+    if (c->GetKind_Centered_Flow() == CENTERED::JST) return FluxScheme::Jst;
+    if (c->GetKind_Centered_Flow() == CENTERED::JST_KE) return FluxScheme::JstKe;
+  } else if (c->GetKind_ConvNumScheme_Flow() == SPACE_UPWIND) {
+    switch (c->GetKind_Upwind_Flow()) {
+      case UPWIND::ROE: return FluxScheme::Roe;
+      case UPWIND::AUSM: return FluxScheme::Ausm;
+      case UPWIND::AUSMPLUSUP: return FluxScheme::AusmUp;
+      case UPWIND::HLLC: return FluxScheme::Hllc;
+      case UPWIND::SW: return FluxScheme::Sw;
+      case UPWIND::MSW: return FluxScheme::Msw;
+      default: break;
+    }
+  }
+  SU2_MPI::Error("CUDA_FLOW supports ROE, AUSM, AUSMPLUSUP, HLLC, SW, MSW, JST and JST_KE.", CURRENT_FUNCTION);
+  return FluxScheme::Roe;
+}
+
 void CheckOptions(const CConfig* c) {
   for (unsigned f = 0; f < c->GetnVolumeOutputFiles(); ++f)
     if (!c->GetVolumeOutputFrequency(f))
@@ -34,27 +65,33 @@ void CheckOptions(const CConfig* c) {
   const bool inc = kind == MAIN_SOLVER::INC_EULER;
   const bool turb = kind == MAIN_SOLVER::RANS;
   const bool visc = turb || kind == MAIN_SOLVER::NAVIER_STOKES;
+  const auto flux = inc ? FluxScheme::Roe : fluxScheme(c);
+  const bool centered = flux == FluxScheme::Jst || flux == FluxScheme::JstKe;
+  if (flux == FluxScheme::AusmUp && scheme == EULER_IMPLICIT && c->GetUse_Accurate_Jacobians())
+    SU2_MPI::Error("CUDA_FLOW AUSMPLUSUP requires the default approximate Jacobian.", CURRENT_FUNCTION);
+  if (flux != FluxScheme::Roe && c->GetKind_Species_Model() != SPECIES_MODEL::NONE)
+    SU2_MPI::Error("CUDA_FLOW species requires ROE.", CURRENT_FUNCTION);
   const bool periodic = c->GetnMarker_Periodic() != 0;
   const bool periodicSolver = kind == MAIN_SOLVER::EULER || kind == MAIN_SOLVER::NAVIER_STOKES ||
                               kind == MAIN_SOLVER::RANS;
-  if (periodic && (c->GetnMarker_Periodic() != 2 || !periodicSolver ||
-                   c->GetKind_Species_Model() != SPECIES_MODEL::NONE || c->GetMUSCL_Flow() ||
+  if (periodic && (c->GetnMarker_Periodic() != 2 || !periodicSolver || centered || flux == FluxScheme::Msw ||
+                   c->GetKind_Species_Model() != SPECIES_MODEL::NONE ||
                    c->GetTime_Marching() != TIME_MARCHING::STEADY ||
                    c->GetKind_Streamwise_Periodic() != ENUM_STREAMWISE_PERIODIC::NONE))
     SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC supports one matched pair with steady compressible EULER, "
-                   "NAVIER_STOKES or RANS, first-order ROE only.", CURRENT_FUNCTION);
+                   "NAVIER_STOKES or RANS and ROE, AUSM, AUSMPLUSUP, HLLC or SW.", CURRENT_FUNCTION);
   if ((inc || c->GetKind_Species_Model() != SPECIES_MODEL::NONE) && scheme != EULER_EXPLICIT)
     SU2_MPI::Error("CUDA_FLOW requires explicit Euler for INC_EULER and species.", CURRENT_FUNCTION);
-  if (c->GetKind_ConvNumScheme_Flow() != SPACE_UPWIND || c->GetKind_Upwind_Flow() != (inc ? UPWIND::FDS : UPWIND::ROE) ||
+  if ((inc && (c->GetKind_ConvNumScheme_Flow() != SPACE_UPWIND || c->GetKind_Upwind_Flow() != UPWIND::FDS)) ||
       c->GetMUSCLRamp() || c->GetKind_RoeLowDiss() != NO_ROELOWDISS ||
       c->Low_Mach_Preconditioning() || c->Low_Mach_Correction())
-    SU2_MPI::Error("CUDA_FLOW requires ROE (FDS for INC_EULER) without low-Mach options.", CURRENT_FUNCTION);
+    SU2_MPI::Error("CUDA_FLOW requires FDS for INC_EULER and no MUSCL ramp, low-dissipation Roe or low-Mach options.", CURRENT_FUNCTION);
   const auto limiter = c->GetKind_SlopeLimit_Flow();
-  if (c->GetMUSCL_Flow() && (inc || c->GetKind_Gradient_Method_Recon() != GREEN_GAUSS ||
+  if (c->GetMUSCL_Flow() && (inc || centered ||
                              (limiter != LIMITER::NONE && limiter != LIMITER::VAN_ALBADA_EDGE &&
                               limiter != LIMITER::VENKATAKRISHNAN) ||
                              (limiter == LIMITER::VENKATAKRISHNAN && c->GetLimiterIter() < c->GetnInner_Iter() - 1)))
-    SU2_MPI::Error("CUDA_FLOW MUSCL requires compressible ROE, GREEN_GAUSS and NONE, VENKATAKRISHNAN "
+    SU2_MPI::Error("CUDA_FLOW MUSCL requires compressible upwind flow and NONE, VENKATAKRISHNAN "
                    "or VAN_ALBADA_EDGE without limiter freezing.", CURRENT_FUNCTION);
   if (inc) {
     if (c->GetKind_DensityModel() != INC_DENSITYMODEL::CONSTANT || c->GetEnergy_Equation() ||
@@ -63,10 +100,11 @@ void CheckOptions(const CConfig* c) {
   } else if (c->GetKind_FluidModel() != STANDARD_AIR && c->GetKind_FluidModel() != IDEAL_GAS)
     SU2_MPI::Error("CUDA_FLOW requires STANDARD_AIR or IDEAL_GAS.", CURRENT_FUNCTION);
   if (visc && (c->GetKind_HybridRANSLES() != NO_HYBRIDRANSLES || c->GetSBSParam().StochasticBackscatter ||
-               c->GetWall_Functions() || c->GetKind_Gradient_Method() != GREEN_GAUSS ||
+               c->GetWall_Functions() ||
+               (c->GetKind_Gradient_Method() != GREEN_GAUSS && c->GetKind_Gradient_Method() != WEIGHTED_LEAST_SQUARES) ||
                c->GetKind_ViscosityModel() != VISCOSITYMODEL::CONSTANT ||
                c->GetKind_ConductivityModel() != CONDUCTIVITYMODEL::CONSTANT_PRANDTL))
-    SU2_MPI::Error("Viscous CUDA_FLOW needs GREEN_GAUSS, CONSTANT_VISCOSITY and CONSTANT_PRANDTL.", CURRENT_FUNCTION);
+    SU2_MPI::Error("Viscous CUDA_FLOW needs GREEN_GAUSS or WEIGHTED_LEAST_SQUARES, CONSTANT_VISCOSITY and CONSTANT_PRANDTL.", CURRENT_FUNCTION);
   if (turb) {
     if (c->GetKind_TimeIntScheme_Turb() != scheme || c->GetKind_Upwind_Turb() != UPWIND::SCALAR_UPWIND)
       SU2_MPI::Error("CUDA_FLOW RANS requires SCALAR_UPWIND and matching flow/turbulence time schemes.", CURRENT_FUNCTION);
@@ -156,6 +194,13 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   if ((o.physicalStep || o.dualOrder) && !(o.physicalDt > 0 && std::isfinite(o.physicalDt)))
     SU2_MPI::Error("CUDA_FLOW needs a finite positive physical time step.", CURRENT_FUNCTION);
   o.gamma = config->GetGamma();
+  o.scheme = inc ? FluxScheme::Roe : fluxScheme(config);
+  o.mach = config->GetMach();
+  o.mswAlpha = config->GetMSW_Alpha();
+  o.jst2 = config->GetKappa_2nd_Flow();
+  o.jst4 = config->GetKappa_4th_Flow();
+  o.jstFix = config->GetCent_Jac_Fix_Factor();
+  o.jstStretch = 0.3;
   o.kappa = config->GetRoe_Kappa();
   o.entropy = config->GetEntropyFix_Coeff();
   o.cfl = config->GetCFL(MESH_0);
@@ -201,16 +246,13 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       o.turbReducer = static_cast<CTurbSolver*>(aux)->UsesEdgeReducer();
       config->SetGlobalParam(config->GetKind_Solver(), RUNTIME_TURB_SYS);
       o.musclTurb = config->GetMUSCL();
-      if (o.periodic && o.musclTurb)
-        SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC requires MUSCL_TURB= NO.", CURRENT_FUNCTION);
       o.turbKappa = config->GetMUSCL_Kappa();
       config->SetGlobalParam(config->GetKind_Solver(), RUNTIME_FLOW_SYS);
       const auto limit = config->GetKind_SlopeLimit_Turb();
       o.venkatTurb = o.musclTurb && limit == LIMITER::VENKATAKRISHNAN;
-      if (o.musclTurb && (config->GetKind_Gradient_Method_Recon() != GREEN_GAUSS ||
-                          (limit != LIMITER::NONE && !o.venkatTurb) ||
+      if (o.musclTurb && ((limit != LIMITER::NONE && !o.venkatTurb) ||
                           (o.venkatTurb && config->GetLimiterIter() < config->GetnInner_Iter() - 1)))
-        SU2_MPI::Error("CUDA_FLOW MUSCL_TURB requires GREEN_GAUSS and NONE or VENKATAKRISHNAN throughout.", CURRENT_FUNCTION);
+        SU2_MPI::Error("CUDA_FLOW MUSCL_TURB requires NONE or VENKATAKRISHNAN throughout.", CURRENT_FUNCTION);
       o.scalarCfl = config->GetCFLRedCoeff_Turb();
       if (!(o.scalarCfl > 0)) SU2_MPI::Error("CUDA_FLOW requires positive CFL_REDUCTION_TURB.", CURRENT_FUNCTION);
       o.maxTurb = o.sa ? config->GetMaxUpdateFractionSA() : config->GetMaxUpdateFractionSST();
@@ -230,6 +272,12 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       std::copy_n(config->GetSpecies_Init(), o.scalars, o.scalarInf);
     }
   }
+  // SIMD Roe/MSW derive density and enthalpy from temperature, pressure and velocity.
+  const bool simd = o.scheme == FluxScheme::Roe || o.scheme == FluxScheme::Msw;
+  o.reconVars = o.muscl ? (simd ? 1u : 3u) : 0u;
+  if (o.muscl || o.musclTurb) o.reconstruction = gradientMethod(config->GetKind_Gradient_Method_Recon());
+  o.gradient = viscous ? gradientMethod(config->GetKind_Gradient_Method()) : o.reconstruction;
+  if (!o.muscl && !o.musclTurb) o.reconstruction = o.gradient;
   mesh.edges.resize(o.edges);
   for (unsigned e = 0; e < o.edges; ++e) {
     auto& edge = mesh.edges[e];
@@ -238,6 +286,8 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     std::copy_n(geometry->edges->GetNormal(e), dim, edge.normal);
   }
   mesh.volume.resize(o.points);
+  if (o.scheme == FluxScheme::Msw || o.scheme == FluxScheme::Jst || o.scheme == FluxScheme::JstKe)
+    mesh.physical.resize(o.points);
   mesh.row.resize(o.points + 1);
   mesh.incident.reserve(2ul * o.edges);
   for (unsigned i = 0; i < o.points; ++i) {
@@ -247,6 +297,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       if (o.sst) mesh.blend[i] = aux->GetNodes()->GetF1blending(i);
       mesh.eddy[i] = aux->GetNodes()->GetmuT(i);
     }
+    if (!mesh.physical.empty()) mesh.physical[i] = geometry->nodes->GetPhysicalBoundary(i);
     mesh.volume[i] = geometry->nodes->GetVolume(i);
     if (!(mesh.volume[i] > 0)) SU2_MPI::Error("CUDA_FLOW requires positive control volumes.", CURRENT_FUNCTION);
     for (unsigned j = 0; j < geometry->nodes->GetnPoint(i); ++j) {
@@ -257,7 +308,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   }
 
   monitoring.assign(geometry->GetnMarker(), -1);
-  std::vector<bool> periodicNode(o.periodic ? o.points : 0, false);
+  if (o.periodic) mesh.periodicNode.resize(o.points);
   mesh.boundary.resize(o.points + 1);
   for (unsigned m = 0; m < geometry->GetnMarker(); ++m) {
     const auto kind = config->GetMarker_All_KindBC(m);
@@ -328,7 +379,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
         const long donorMarker = vertex->GetDonorMarker();
         const long donorVertex = vertex->GetDonorVertex();
         if (donor < 0 || static_cast<unsigned long>(donor) >= o.points || donor == static_cast<long>(face.node) ||
-            vertex->GetDonorProcessor() != SU2_MPI::GetRank() || periodicNode[face.node] ||
+            vertex->GetDonorProcessor() != SU2_MPI::GetRank() || mesh.periodicNode[face.node] ||
             donorMarker < 0 || donorMarker == m || static_cast<unsigned long>(donorMarker) >= geometry->GetnMarker() ||
             config->GetMarker_All_KindBC(static_cast<unsigned short>(donorMarker)) != PERIODIC_BOUNDARY || donorVertex < 0 ||
             static_cast<unsigned long>(donorVertex) >= geometry->GetnVertex(static_cast<unsigned short>(donorMarker)))
@@ -374,7 +425,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
         if (!(distance2 <= 1e-12))
           SU2_MPI::Error("CUDA_FLOW MARKER_PERIODIC donor coordinates do not match the periodic transform.",
                          CURRENT_FUNCTION);
-        periodicNode[face.node] = true;
+        mesh.periodicNode[face.node] = true;
         /*--- CompletePeriodicComms tests the sending marker stored in
          * Local_Marker_PeriodicRecv, i.e. the donor's periodic index. ---*/
         face.passive = config->GetMarker_All_PerBound(static_cast<unsigned short>(donorMarker)) == 2;
@@ -467,7 +518,9 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   if (o.devices > 1) std::cout << "CUDA partitions: " << o.devices << std::endl;
   const char* model = inc ? "INC_EULER" : o.sst ? "RANS-SST" : o.sa ? "RANS-SA" :
                       aux ? "NAVIER_STOKES+SPECIES" : viscous ? "NAVIER_STOKES" : "Euler";
+  const char* const fluxNames[] = {"ROE", "AUSM", "AUSMPLUSUP", "HLLC", "SW", "MSW", "JST", "JST_KE"};
   std::cout << "CUDA resident " << model << " (" << dim << "D, " << o.points << " points, " << o.edges << " edges, "
+            << (inc ? "FDS" : fluxNames[static_cast<unsigned>(o.scheme)]) << ", "
             << (o.steps ? "implicit FGMRES/Jacobi" : "explicit") << (o.muscl ? ", MUSCL" : "")
             << (o.musclTurb ? ", MUSCL_TURB" : "") << ")" << std::endl;
 }
