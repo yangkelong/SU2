@@ -54,7 +54,7 @@ def output_options(cfg):
     return result
 
 
-def cases():
+def cases(directory):
     """Return (name, model, extended, configuration) tuples."""
     explicit = configuration("euler", implicit=False, muscl=False)
     yield "euler_explicit", "euler", False, output_options(explicit)
@@ -87,6 +87,9 @@ def cases():
     adaptive = dict(restarted, CFL_ADAPT="YES", CFL_ADAPT_PARAM="(0.5,1.1,0.1,5,0.01,0)")
     yield "euler_cfl", "euler", True, output_options(adaptive)
 
+    wing = configuration("wing", muscl=False)
+    wing.update(ITER=4, LINEAR_SOLVER_ITER=12, LINEAR_SOLVER_ERROR="1E-11")
+    yield "euler_naca", "euler", True, output_options(wing)
     periodic = periodic_box()
     periodic.update(TIME_DISCRE_FLOW="EULER_IMPLICIT", ITER=8,
                     LINEAR_SOLVER="FGMRES", LINEAR_SOLVER_PREC="JACOBI",
@@ -99,12 +102,10 @@ def cases():
     yield "rans_sst_unsteady_bdf2", "rans_sst", True, output_options(unsteady)
     yield "ns_channel", "navier_stokes", True, output_options(options("navier_stokes_channel"))
     yield "euler_supersonic", "euler", True, output_options(list(supersonic_cases())[1][1])
-    with tempfile.TemporaryDirectory() as directory:
-        mesh = Path(directory) / "sector.su2"
-        write_sector(mesh, 3)
-        # Keep the mesh alive until all references and ranks have completed.
-        yield "sst_rotation", "rans_sst", True, output_options(
-            rotational_case(mesh, 3, "rans_sst", "EULER_IMPLICIT"))
+    mesh = Path(directory) / "sector.su2"
+    write_sector(mesh, 3)
+    yield "sst_rotation", "rans_sst", True, output_options(
+        rotational_case(mesh, 3, "rans_sst", "EULER_IMPLICIT"))
 
 
 def read_csv(path):
@@ -131,11 +132,14 @@ def read_csv(path):
     return fields, rows
 
 
-def run_solver(solver, cfg, backend, gpus, mpiexec, timeout):
+def run_solver(solver, cfg, backend, gpus, mpiexec, timeout, amgx=None):
     """Run one backend in an isolated directory and return its history and restarts."""
     cuda = backend != "cpu"
     settings = dict(cfg, ENABLE_CUDA="YES" if cuda else "NO", CUDA_FLOW="YES" if cuda else "NO")
     env = os.environ.copy()
+    env.pop("SU2_CUDA_AMGX", None)
+    if amgx:
+        env["SU2_CUDA_AMGX"] = amgx
     if cuda:
         env["SU2_CUDA_GPUS"] = str(gpus if backend == "serial" else 1)
     else:
@@ -159,6 +163,8 @@ def run_solver(solver, cfg, backend, gpus, mpiexec, timeout):
             raise RuntimeError(f"{backend} failed with exit code {completed.returncode}\n{log}")
         if ("CUDA resident" in log) != cuda:
             raise RuntimeError(f"{backend} used an unexpected solver backend\n{log}")
+        if amgx and "CUDA AmgX flow FGMRES/" + ("block Jacobi" if amgx == "JACOBI" else "AMG") not in log:
+            raise RuntimeError(f"AmgX was requested but did not run\n{log}")
         if backend == "serial" and gpus > 1 and f"CUDA partitions: {gpus}" not in log:
             raise RuntimeError(f"Original solver did not use {gpus} GPUs\n{log}")
         if backend == "mpi":
@@ -207,6 +213,8 @@ def validate_result(cfg, result, label):
 
     for name, (restart_fields, restart_rows) in result["restarts"].items():
         missing = REQUIRED_RESTART_FIELDS.difference(restart_fields)
+        if "z" not in restart_fields and "rms[RhoW]" not in fields:
+            missing.discard("Momentum_z")
         if missing:
             raise RuntimeError(f"{label}: {name} is missing {sorted(missing)}")
         for row in restart_rows:
@@ -313,8 +321,13 @@ def parse_args():
 
 
 def main():
+    with tempfile.TemporaryDirectory() as directory:
+        check_cases(directory)
+
+
+def check_cases(directory):
     parser, args = parse_args()
-    available = [case for case in cases() if case[1] in args.models]
+    available = [case for case in cases(directory) if case[1] in args.models]
     if args.cases:
         if set(args.cases) - {case[0] for case in available}:
             parser.error("unknown or filtered case name")
@@ -329,10 +342,7 @@ def main():
         parser.error("no cases selected")
     solver = args.solver.resolve()
     serial = args.serial.resolve()
-    selected_names = {case[0] for case in selected}
-    for name, _, _, cfg in cases():
-        if name not in selected_names:
-            continue
+    for name, _, _, cfg in selected:
         ilu = cfg.get("LINEAR_SOLVER_PREC") == "ILU"
         print(f"Checking {name}: CPU reference", flush=True)
         cpu = run_solver(serial, cfg, "cpu", 1, args.mpiexec, args.timeout)

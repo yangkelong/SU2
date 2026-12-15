@@ -209,6 +209,14 @@ if get_option('enable-normal')
   cuda_flow_src = []
   cuda_flow_args = []
   cuda_flow_deps = []
+  amgx_root = get_option('cuda-amgx-root')
+  if amgx_root != ''
+    if not mpi or not get_option('enable-cuda') or get_option('enable-singleprec') or get_option('enable-mixedprec')
+      error('cuda-amgx-root requires MPI and double-precision CUDA flow')
+    endif
+    cuda_flow_args += ['-I' + amgx_root / 'include', '-DSU2_CUDA_AMGX']
+    cuda_flow_deps += [meson.get_compiler('cpp').find_library('amgxsh', dirs : [amgx_root / 'lib', amgx_root / 'lib64'])]
+  endif
   nccl_root = get_option('cuda-nccl-root')
   if nccl_root != ''
     if not mpi or not get_option('enable-cuda') or get_option('enable-singleprec') or get_option('enable-mixedprec')

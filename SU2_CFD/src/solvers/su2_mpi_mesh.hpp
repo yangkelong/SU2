@@ -78,10 +78,11 @@ class MpiMesh {
   }
 
  public:
-  explicit MpiMesh(CGeometry* g) : owned(g->GetnPointDomain()), matches(size) {
-    if (size == 1) return;
+  MpiMesh(CGeometry* g, bool enabled) : owned(g->GetnPointDomain()), matches(size) {
+    if (!enabled) return;
     keys.resize(g->GetnPoint(), UINT64_MAX);
     for (unsigned i = 0; i < owned; ++i) keys[i] = key(rank, i);
+    if (size == 1) return;
     std::vector<std::vector<unsigned>> ids(size);
     for (int k = 0; k < g->nP2PSend; ++k)
       for (int i = g->nPoint_P2PSend[k]; i < g->nPoint_P2PSend[k+1]; ++i)
@@ -242,6 +243,10 @@ class MpiMesh {
       }
       for (int p = 0; p < size; ++p) check(offsets[p] == data[p].size());
       start = end;
+    }
+    if (o.amgx) {
+      m.globalRows.reserve(keys.size());
+      for (Key k : keys) m.globalRows.push_back(m.offsets[k >> 32] + unsigned(k));
     }
     o.nodes = keys.size();
     o.faces = m.faces.size();

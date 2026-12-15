@@ -17,6 +17,10 @@
 
 #ifdef SU2_CUDA_MPI
 #include <mpi.h>
+#ifdef SU2_CUDA_AMGX
+#include <amgx_c.h>
+#include <sstream>
+#endif
 #ifdef SU2_CUDA_NCCL
 #include <nccl.h>
 #endif
@@ -715,7 +719,7 @@ class ResidentEuler final : public DeviceEuler {
   void turbulence(unsigned grid) {
     if (o.turbLimiter.pointwise()) limit<true>();
     assembleTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
-    if (o.devices > 1) return;
+    if (o.partitioned()) return;
     if (o.periodic) {
       for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
         completePeriodicTurbulence<K><<<grid, threads, 0, stream>>>(o, v, pair);
@@ -760,8 +764,8 @@ class ResidentEuler final : public DeviceEuler {
     const unsigned grid = blocks(o.points);
     if (o.inc) betaMaximum<<<1, threads, 0, stream>>>(o, v);
     // Flow and scalar fields are both still at the start of this sweep.
-    if (o.wang() && o.devices == 1) localRanges();
-    if (v.dissipation && (o.devices == 1 || !o.ducros())) prepareDissipation();
+    if (o.wang() && !o.partitioned()) localRanges();
+    if (v.dissipation && (!o.partitioned() || !o.ducros())) prepareDissipation();
     if (o.flowLimiter.pointwise()) limit<false>();
     switch (o.scheme) {
       case FluxScheme::Roe: launchFlux<Implicit, FluxScheme::Roe>(); break;
@@ -774,11 +778,11 @@ class ResidentEuler final : public DeviceEuler {
       case FluxScheme::JstKe: launchFlux<Implicit, FluxScheme::JstKe>(); break;
     }
     if (o.periodic) {
-      if (o.devices > 1) return;
+      if (o.partitioned()) return;
       periodicRows<Implicit>();
     }
     if constexpr (Implicit) {
-      if (o.devices > 1) return;
+      if (o.partitioned()) return;
       solveLocal<N>();
     }
     advanceFlow<Implicit>();
@@ -806,7 +810,7 @@ class ResidentEuler final : public DeviceEuler {
     advance<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
     reducePoints<D><<<grid, threads, 0, stream>>>(o, v.residual, v.rawDt, partial);
     finishReport<D><<<1, threads, 0, stream>>>(o, partial, grid, v.krylov, v.report);
-    if (o.devices == 1) {
+    if (!o.partitioned()) {
       if (Implicit && o.periodic)
         for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
           copyPeriodicState<<<blocks(o.faces), threads, 0, stream>>>(o, v, pair);
@@ -834,13 +838,13 @@ class ResidentEuler final : public DeviceEuler {
         speciesResidual<<<grid, threads, 0, stream>>>(o, v);
         speciesUpdate<<<grid, threads, 0, stream>>>(o, v);
       }
-      if (o.devices == 1) scalarStats<<<o.scalars, threads, 0, stream>>>(o, v);
+      if (!o.partitioned()) scalarStats<<<o.scalars, threads, 0, stream>>>(o, v);
     }
-    if (o.devices == 1 && o.adaptive) {
+    if (!o.partitioned() && o.adaptive) {
       decideCfl<D><<<1, 1, 0, stream>>>(o, v.report, v.stats, v.adapt);
       updateCfl();
     }
-    if (o.devices == 1) finishLoads<D><<<blocks(loadCount), threads, 0, stream>>>(o, loads);
+    if (!o.partitioned()) finishLoads<D><<<blocks(loadCount), threads, 0, stream>>>(o, loads);
     gpuErrChk(cudaPeekAtLastError());
   }
 
@@ -932,15 +936,20 @@ class ResidentEuler final : public DeviceEuler {
       v.right = allocate<double>(fluxSize * N);
       v.diagonal = allocate<double>(matrixRows * N * N);
       v.inverse = allocate<double>(size * N);
-      v.increment = allocate<double>(o.steps > o.window ? size_t(o.nodes) * N : size);
-      basis = allocate<double>(size * (o.window + 1));
+      v.increment = allocate<double>(o.amgx || o.steps > o.window ? size_t(o.nodes) * N : size);
+      // AmgX owns its Krylov basis. Keep one flow vector for the true
+      // residual and the smaller native Krylov workspace for SA/SST.
+      const size_t nativeSize = o.amgx ? size_t(o.points) * o.scalars : size;
+      basis = allocate<double>(std::max(size, nativeSize * (o.window + 1)));
       hessenberg = allocate<double>(size_t(o.window + 1) * o.window);
       if (o.ilu) setupILU(mesh);
       /*--- A direction only needs ghosts until its matrix product finishes.
        * Borrow the next column's prefix and reserve a tail for the last one. ---*/
       const size_t ghosts = size_t(o.nodes - o.points) * N;
-      directions = allocate<double>(size * o.window + ghosts);
-      if (ghosts) gpuErrChk(cudaMemset(directions, 0, (size * o.window + ghosts) * sizeof(double)));
+      if (nativeSize) {
+        directions = allocate<double>(nativeSize * o.window + ghosts);
+        if (ghosts) gpuErrChk(cudaMemset(directions, 0, (nativeSize * o.window + ghosts) * sizeof(double)));
+      }
       v.krylov = allocate<KrylovData>(1);
     }
 
@@ -1045,8 +1054,16 @@ class ResidentEuler final : public DeviceEuler {
 
 }  // namespace
 
+bool AmgxAvailable() {
+#ifdef SU2_CUDA_AMGX
+  return true;
+#else
+  return false;
+#endif
+}
+
 std::unique_ptr<DeviceEuler> MakeEuler(unsigned dim, const Mesh& mesh, const Options& o, const double* solution) {
-  if (o.devices > 1) {
+  if (o.partitioned()) {
     int count = 0;
     gpuErrChk(cudaGetDeviceCount(&count));
     if (mesh.peers.empty() && o.devices > static_cast<unsigned>(count)) return nullptr;

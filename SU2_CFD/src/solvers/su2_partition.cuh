@@ -160,6 +160,9 @@ __global__ void reducePeerScalars(unsigned count, unsigned devices, unsigned sel
 
 #ifdef SU2_CUDA_MPI
 #include "su2_mpi_transport.cuh"
+#ifdef SU2_CUDA_AMGX
+#include "su2_amgx.cuh"
+#endif
 #endif
 
 template <int D>
@@ -169,6 +172,10 @@ class PartitionedEuler final : public DeviceEuler {
   Options global;
 #ifdef SU2_CUDA_MPI
   std::unique_ptr<MpiTransport> mpi;
+#ifdef SU2_CUDA_AMGX
+  std::unique_ptr<AmgxFlow> amgx;
+  double* norms = nullptr;
+#endif
 #endif
   std::vector<unsigned> order;  // partition position -> original SU2 point
   std::vector<std::unique_ptr<Solver>> partitions;
@@ -379,6 +386,12 @@ class PartitionedEuler final : public DeviceEuler {
       partitions.emplace_back(std::make_unique<Solver>(mesh, o, solution));
       auto& part = *partitions.front();
       mpi = std::make_unique<MpiTransport>(o,mesh,part,N);
+#ifdef SU2_CUDA_AMGX
+      if (o.amgx) {
+        amgx = std::make_unique<AmgxFlow>(o, mesh, N);
+        norms = part.template allocate<double>(2);
+      }
+#endif
       reports = part.template allocate<Report>(o.devices);
       if (o.scalars) stats = part.template allocate<ScalarReport>(o.devices);
       loads = part.template allocate<Loads>(o.devices * part.loadCount);
@@ -493,6 +506,9 @@ class PartitionedEuler final : public DeviceEuler {
   ~PartitionedEuler() override {
 #ifdef SU2_CUDA_MPI
     if (mpi) {
+#ifdef SU2_CUDA_AMGX
+      amgx.reset();
+#endif
       mpi.reset();
       return;
     }
@@ -643,6 +659,23 @@ class PartitionedEuler final : public DeviceEuler {
    * The small Hessenberg problem is replicated, including early stopping. ---*/
   template <int K>
   void solve() {
+#ifdef SU2_CUDA_AMGX
+    if (K == N && amgx) {
+      auto& part = *partitions.front();
+      const auto stream = part.stream;
+      auto& v = part.v;
+      const int steps = amgx->solve(v, stream);
+      gpuErrChk(cudaMemsetAsync(v.krylov, 0, sizeof(KrylovData), stream));
+      v.localZ = v.increment;
+      exchange<N>();
+      gpuErrChk(cudaMemsetAsync(norms, 0, 2 * sizeof(double), stream));
+      const auto system = part.template system<N>();
+      amgxNorm<<<dim3(system.grid, 2), fgmres::threads, 0, stream>>>(system.size, v.residual, part.basis, norms);
+      mpi->sum(norms, 2, stream);
+      amgxReport<<<1, 1, 0, stream>>>(norms, steps, v.krylov);
+      return;
+    }
+#endif
     each([](unsigned, Solver& local) { local.template prepareLinear<K>(); });
     auto vectors = [&](auto action) {
       each([&](unsigned, Solver& local) { action(local.template system<K>()); });

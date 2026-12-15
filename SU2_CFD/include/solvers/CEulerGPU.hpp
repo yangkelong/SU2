@@ -44,7 +44,7 @@ struct PeerRows {
 
 struct Mesh {
   std::vector<PeerRows> peers;
-  std::vector<unsigned> offsets;
+  std::vector<unsigned> offsets, globalRows;
   std::vector<unsigned char> periodicNode, physical;
   std::vector<Edge> edges;
   std::vector<Face> faces;
@@ -79,6 +79,8 @@ struct Options {
   double mach, mswAlpha, jst2, jst4, jstFix, jstStretch;
   unsigned points, edges, faces, monitors, steps, scalars, periodicPairs;
   int mpiComm, mpiRank;
+  unsigned amgx;  // 0 native, 1 AmgX block Jacobi, 2 AmgX aggregation AMG
+  bool partitioned() const { return devices > 1 || amgx; }
   unsigned window;
   bool ilu, adaptive;
   unsigned historyLength;
@@ -120,6 +122,8 @@ struct ScalarReport {
 struct Loads {
   double force[3], moment[3], center[3], lift, drag, side, efficiency, thrust, torque, merit;
 };
+
+bool AmgxAvailable();
 
 class DeviceEuler {
  public:
