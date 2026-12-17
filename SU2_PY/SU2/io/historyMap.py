@@ -1112,6 +1112,12 @@ history_header_map = {
         "HEADER": "rms[Rho]",
         "TYPE": "RESIDUAL",
     },
+    "RMS_DENSITY_PER_VOLUME": {
+        "DESCRIPTION": "Log10 RMS of Rho residual per volume relative to the first iterate.",
+        "GROUP": "RMS_RES_PER_VOLUME",
+        "HEADER": "relVol[Rho]",
+        "TYPE": "AUTO_RESIDUAL"
+    },
     "RMS_DISP_X": {
         "DESCRIPTION": "Residual of X displacement",
         "GROUP": "RMS_RES",
@@ -1136,11 +1142,23 @@ history_header_map = {
         "HEADER": "rms[w]",
         "TYPE": "RESIDUAL",
     },
+    "RMS_DISSIPATION_PER_VOLUME": {
+        "DESCRIPTION": "Log10 RMS of w residual per volume relative to the first iterate.",
+        "GROUP": "RMS_RES_PER_VOLUME",
+        "HEADER": "relVol[w]",
+        "TYPE": "AUTO_RESIDUAL"
+    },
     "RMS_ENERGY": {
         "DESCRIPTION": "Root-mean square residual of the energy.",
         "GROUP": "RMS_RES",
         "HEADER": "rms[RhoE]",
         "TYPE": "RESIDUAL",
+    },
+    "RMS_ENERGY_PER_VOLUME": {
+        "DESCRIPTION": "Log10 RMS of RhoE residual per volume relative to the first iterate.",
+        "GROUP": "RMS_RES_PER_VOLUME",
+        "HEADER": "relVol[RhoE]",
+        "TYPE": "AUTO_RESIDUAL"
     },
     "RMS_ETOL": {
         "DESCRIPTION": "Norm of energy/work increment",
@@ -1154,17 +1172,41 @@ history_header_map = {
         "HEADER": "rms[RhoU]",
         "TYPE": "RESIDUAL",
     },
+    "RMS_MOMENTUM-X_PER_VOLUME": {
+        "DESCRIPTION": "Log10 RMS of RhoU residual per volume relative to the first iterate.",
+        "GROUP": "RMS_RES_PER_VOLUME",
+        "HEADER": "relVol[RhoU]",
+        "TYPE": "AUTO_RESIDUAL"
+    },
     "RMS_MOMENTUM-Y": {
         "DESCRIPTION": "Root-mean square residual of the momentum " "y-component.",
         "GROUP": "RMS_RES",
         "HEADER": "rms[RhoV]",
         "TYPE": "RESIDUAL",
     },
+    "RMS_MOMENTUM-Y_PER_VOLUME": {
+        "DESCRIPTION": "Log10 RMS of RhoV residual per volume relative to the first iterate.",
+        "GROUP": "RMS_RES_PER_VOLUME",
+        "HEADER": "relVol[RhoV]",
+        "TYPE": "AUTO_RESIDUAL"
+    },
+    "RMS_MOMENTUM-Z_PER_VOLUME": {
+        "DESCRIPTION": "Log10 RMS of RhoW residual per volume relative to the first iterate.",
+        "GROUP": "RMS_RES_PER_VOLUME",
+        "HEADER": "relVol[RhoW]",
+        "TYPE": "AUTO_RESIDUAL"
+    },
     "RMS_NU_TILDE": {
         "DESCRIPTION": "Root-mean square residual of nu tilde (SA " "model).",
         "GROUP": "RMS_RES",
         "HEADER": "rms[nu]",
         "TYPE": "RESIDUAL",
+    },
+    "RMS_NU_TILDE_PER_VOLUME": {
+        "DESCRIPTION": "Log10 RMS of nu residual per volume relative to the first iterate.",
+        "GROUP": "RMS_RES_PER_VOLUME",
+        "HEADER": "relVol[nu]",
+        "TYPE": "AUTO_RESIDUAL"
     },
     "RMS_PRESSURE": {
         "DESCRIPTION": "Root-mean square residual of the pressure.",
@@ -1201,6 +1243,12 @@ history_header_map = {
         "GROUP": "RMS_RES",
         "HEADER": "rms[k]",
         "TYPE": "RESIDUAL",
+    },
+    "RMS_TKE_PER_VOLUME": {
+        "DESCRIPTION": "Log10 RMS of k residual per volume relative to the first iterate.",
+        "GROUP": "RMS_RES_PER_VOLUME",
+        "HEADER": "relVol[k]",
+        "TYPE": "AUTO_RESIDUAL"
     },
     "RMS_UTOL": {
         "DESCRIPTION": "Norm of displacement increment",

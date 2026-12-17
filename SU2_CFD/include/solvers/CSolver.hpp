@@ -105,6 +105,10 @@ protected:
   su2double Max_CFL_Local;  /*!< \brief Maximum value of the CFL across all the control volumes. */
   su2double Min_CFL_Local;  /*!< \brief Minimum value of the CFL across all the control volumes. */
   su2double Avg_CFL_Local;  /*!< \brief Average value of the CFL across all the control volumes. */
+  vector<su2double> Residual_RMS_PerVolume;  //!< RMS of FV residuals divided by their nodal control volumes.
+  unsigned long ResidualPointCount(const CGeometry& geometry, bool global) const;
+  void FinishResidualPerVolume(const CGeometry& geometry, const CConfig& config);
+
   vector<su2double> Residual_RMS;      /*!< \brief Vector with the mean residual for each variable. */
   vector<su2double> Residual_Max;      /*!< \brief Vector with the maximal residual for each variable. */
   vector<su2double> Residual_BGS;      /*!< \brief Vector with the mean residual for each variable for BGS subiterations. */
@@ -487,6 +491,13 @@ public:
    * \return Value of the biggest residual for the variable in the position <i>val_var</i>.
    */
   inline su2double GetRes_RMS(unsigned short val_var) const { return Residual_RMS[val_var]; }
+
+  /// Enable the optional volume-normalized RMS on a flow or turbulence solver.
+  inline void EnableResidualPerVolume() { Residual_RMS_PerVolume.resize(nVar, 0.0); }
+  /// Whether the solver accumulates the extra norm.
+  inline bool HasResidualPerVolume() const { return !Residual_RMS_PerVolume.empty(); }
+  /// Return the reduced RMS before taking the logarithm and subtracting the reference.
+  inline su2double GetResRMSPerVolume(unsigned short var) const { return Residual_RMS_PerVolume[var]; }
 
   /*!
    * \brief Get the maximal residual, this is useful for the convergence history.
@@ -4476,16 +4487,46 @@ protected:
     }
   }
 
+  /// All finite-volume residual statistics for one thread, using the same owned rows.
+  template <size_t N>
+  struct FVResiduals {
+    su2double rms[N] = {}, maximum[N] = {}, perVolume[N] = {};
+    unsigned long index[N] = {};
+  };
+
+  /// Accumulate both norms together. Propagate invalid volumes to all ranks through the reduction.
+  template <size_t N>
+  inline void AccumulateFVResidual(const CGeometry* geometry, unsigned long point, unsigned short var,
+                                   const su2double& residual, FVResiduals<N>& local) const {
+    ResidualReductions_PerThread(point, var, residual, local.rms, local.maximum, local.index);
+    if (!HasResidualPerVolume()) return;
+    auto& sum = local.perVolume;
+    const su2double volume = geometry->nodes->GetVolume(point) + geometry->nodes->GetPeriodicVolume(point);
+    if (!(volume > 0) || !std::isfinite(SU2_TYPE::GetValue(volume))) {
+      sum[var] = std::numeric_limits<double>::infinity();
+      return;
+    }
+    const su2double value = residual / volume;
+    sum[var] += value * value;
+  }
+
+  /// Reduce the thread-local finite-volume statistics with the existing RMS and maximum reductions.
+  template <size_t N>
+  inline void ReduceFVResiduals(const CGeometry* geometry, const CConfig* config, const FVResiduals<N>& local) {
+    ResidualReductions_FromAllThreads(geometry, config, local.rms, local.maximum, local.index, local.perVolume);
+  }
+
   /*!
    * \brief "Add" local residual variables of all threads to compute global residual variables.
    */
   inline void ResidualReductions_FromAllThreads(const CGeometry* geometry, const CConfig* config, const su2double* resRMS, const su2double* resMax,
-                                                const unsigned long* idxMax){
+                                                const unsigned long* idxMax, const su2double* perVolume = nullptr){
     SetResToZero();
 
     SU2_OMP_CRITICAL
     for (unsigned short iVar = 0; iVar < nVar; iVar++) {
       Residual_RMS[iVar] += resRMS[iVar];
+      if (perVolume && HasResidualPerVolume()) Residual_RMS_PerVolume[iVar] += perVolume[iVar];
       AddRes_Max(iVar, resMax[iVar], geometry->nodes->GetGlobalIndex(idxMax[iVar]), geometry->nodes->GetCoord(idxMax[iVar]));
     }
     END_SU2_OMP_CRITICAL
@@ -4493,6 +4534,7 @@ protected:
 
     /*--- Compute the root mean square residual ---*/
     SetResidual_RMS(geometry, config);
+    if (perVolume && HasResidualPerVolume()) FinishResidualPerVolume(*geometry, *config);
   }
 
   /*!
@@ -4501,6 +4543,7 @@ protected:
   inline void SetResToZero() {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
       for (auto& r : Residual_RMS) r = 0;
+      for (auto& r : Residual_RMS_PerVolume) r = 0;
       for (auto& r : Residual_Max) r = 0;
       for (auto& p : Point_Max) p = 0;
     }

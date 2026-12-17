@@ -2158,6 +2158,32 @@ void CSolver::AdaptCFLNumber(CGeometry **geometry,
 
 }
 
+unsigned long CSolver::ResidualPointCount(const CGeometry& geometry, bool global) const {
+  // Both norms exclude fringe and hole rows. A rank may own no SOLVE rows in reduced communication mode.
+  if (overset) return global ? overset->SolveCount(true) : std::max(1ul, overset->SolveCount(false));
+  return global ? geometry.GetGlobal_nPointDomain() : geometry.GetnPointDomain();
+}
+
+void CSolver::FinishResidualPerVolume(const CGeometry& geometry, const CConfig& config) {
+  if (geometry.GetMGLevel() != config.GetFinestMesh()) return;
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    auto& sums = Residual_RMS_PerVolume;
+    const bool full = config.GetComm_Level() == COMM_FULL;
+    const auto count = ResidualPointCount(geometry, full);
+    if (full) {
+      vector<su2double> global(nVar);
+      SU2_MPI::Allreduce(sums.data(), global.data(), nVar, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
+      sums.swap(global);
+    }
+    for (auto& sum : sums) {
+      if (!count || !std::isfinite(SU2_TYPE::GetValue(sum)))
+        SU2_MPI::Error("Invalid control volume or non-finite RMS_RES_PER_VOLUME.", CURRENT_FUNCTION);
+      sum = sqrt(sum / count);
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
 void CSolver::SetResidual_RMS(const CGeometry *geometry, const CConfig *config, bool force) {
   SU2_ZONE_SCOPED
 
@@ -2170,18 +2196,16 @@ void CSolver::SetResidual_RMS(const CGeometry *geometry, const CConfig *config, 
   /*--- Set the L2 Norm residual in all the processors. ---*/
 
   vector<su2double> rbuf_res(nVar * nDim);
-  unsigned long Global_nPointDomain = 0;
+  const auto Global_nPointDomain = ResidualPointCount(*geometry, config->GetComm_Level() == COMM_FULL);
 
   if (config->GetComm_Level() == COMM_FULL) {
 
     SU2_MPI::Allreduce(Residual_RMS.data(), rbuf_res.data(), nVar, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
-    Global_nPointDomain = overset ? overset->SolveCount(true) : geometry->GetGlobal_nPointDomain();
   }
   else {
     /*--- Reduced MPI comms have been requested. Use a local residual only. ---*/
 
     for (unsigned short iVar = 0; iVar < nVar; iVar++) rbuf_res[iVar] = Residual_RMS[iVar];
-    Global_nPointDomain = overset ? std::max(1ul, overset->SolveCount(false)) : geometry->GetnPointDomain();
   }
 
   for (unsigned short iVar = 0; iVar < nVar; iVar++) {

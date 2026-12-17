@@ -24,7 +24,9 @@
 #
 # You should have received a copy of the GNU Lesser General Public
 # License along with SU2. If not, see <http://www.gnu.org/licenses/>.
-import os, pprint
+import os
+import pprint
+import re
 
 su2_home = os.environ["SU2_HOME"]
 
@@ -50,24 +52,37 @@ def parse_output(files):
 
     for file in files:
         print("Parsing " + file)
-        f = open(file, "r")
-        while 1:
-            s = f.readline().strip(" ")
-            if not s:
-                break
-            if s.startswith("AddHistoryOutput("):
-                s = s.replace("AddHistoryOutput", "").strip("()").split(",")
-                curOutputField = dict()
-                name = s[0].strip(' ()"\n;')
-                curOutputField["HEADER"] = s[1].strip(' ()"\n;')
-                curOutputField["GROUP"] = s[3].strip(' ()"\n;')
-                curOutputField["DESCRIPTION"] = s[4].strip(' ()"\n;')
-                if len(s) == 6:
-                    curOutputField["TYPE"] = s[5].strip(' ()"\n;').split("::")[1]
-                else:
-                    curOutputField["TYPE"] = "DEFAULT"
-                outputFields[name] = curOutputField
-        f.close()
+        with open(file) as stream:
+            source = re.sub(r"^\s*//.*$", "", stream.read(), flags=re.M)
+
+        # Read complete calls, including wrapped descriptions and field types.
+        for args in re.findall(r'\bAddHistoryOutput\(\s*(".*?)\);', source, re.S):
+            name, header, _, group, description = args.split(",", 4)
+            # The static map uses the first index for runtime-indexed material sensitivities.
+            if name.endswith('" + iVarS'):
+                name = name.replace('" + iVarS', '0"')
+                header = header.split('" + iVarS')[0] + '0]"'
+            text, sep, field_type = description.rpartition(",")
+            if sep and field_type.strip().startswith("HistoryFieldType::"):
+                description = text
+                kind = field_type.split("::")[1].strip()
+            else:
+                kind = "DEFAULT"
+            outputFields[name.strip(' ()"\n')] = {
+                "HEADER": header.strip(' ()"\n'),
+                "GROUP": group.strip(' ()"\n'),
+                "DESCRIPTION": description.strip(' ()"\n'),
+                "TYPE": kind,
+            }
+
+        # ForEachVolumeResidual enumerates every dimension and turbulence model.
+        for name, label in re.findall(r'\bvolumeField\(\s*"([^"]+)",\s*"([^"]+)"', source):
+            outputFields[name] = {
+                "HEADER": f"relVol[{label}]",
+                "GROUP": "RMS_RES_PER_VOLUME",
+                "DESCRIPTION": f"Log10 RMS of {label} residual per volume relative to the first iterate.",
+                "TYPE": "AUTO_RESIDUAL",
+            }
 
     addedOutputFields = dict()
 

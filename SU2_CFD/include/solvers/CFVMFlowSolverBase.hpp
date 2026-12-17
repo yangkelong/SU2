@@ -866,8 +866,7 @@ class CFVMFlowSolverBase : public CSolver {
     const su2double RK_TimeCoeff[] = {0.5, 0.5, 1.0, 1.0};
 
     /*--- Local residual variables for current thread ---*/
-    su2double resMax[MAXNVAR] = {0.0}, resRMS[MAXNVAR] = {0.0};
-    unsigned long idxMax[MAXNVAR] = {0};
+    FVResiduals<MAXNVAR> residuals;
 
     /*--- Update the solution and residuals ---*/
 
@@ -922,12 +921,12 @@ class CFVMFlowSolverBase : public CSolver {
           }
 
           /*--- Update residual information for current thread. ---*/
-          ResidualReductions_PerThread(iPoint, iVar, Res, resRMS, resMax, idxMax);
+          AccumulateFVResidual(geometry, iPoint, iVar, Res, residuals);
         }
       }
       END_SU2_OMP_FOR
       /*--- Reduce residual information over all threads in this rank. ---*/
-      ResidualReductions_FromAllThreads(geometry, config, resRMS, resMax, idxMax);
+      ReduceFVResiduals(geometry, config, residuals);
 
     }
 
@@ -971,8 +970,7 @@ class CFVMFlowSolverBase : public CSolver {
     const bool implicit = (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT);
 
     /*--- Local residual variables for current thread ---*/
-    su2double resMax[MAXNVAR] = {0.0}, resRMS[MAXNVAR] = {0.0};
-    unsigned long idxMax[MAXNVAR] = {0};
+    FVResiduals<MAXNVAR> residuals;
 
     /*--- Add pseudotime term to Jacobian. ---*/
 
@@ -1026,13 +1024,13 @@ class CFVMFlowSolverBase : public CSolver {
         LinSysSol(iPoint, iVar) = 0.0;
 
         /*--- "Add" residual at (iPoint,iVar) to local residual variables. ---*/
-        ResidualReductions_PerThread(iPoint, iVar, LinSysRes(iPoint, iVar), resRMS, resMax, idxMax);
+        AccumulateFVResidual(geometry, iPoint, iVar, LinSysRes(iPoint, iVar), residuals);
       }
     }
     END_SU2_OMP_FOR
 
     /*--- "Add" residuals from all threads to global residual variables. ---*/
-    ResidualReductions_FromAllThreads(geometry, config, resRMS, resMax, idxMax);
+    ReduceFVResiduals(geometry, config, residuals);
 
   }
 

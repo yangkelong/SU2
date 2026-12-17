@@ -33,6 +33,7 @@
 #include "../../../Common/include/geometry/CMultiGridGeometry.hpp"
 
 #include "../../include/solvers/CSolverFactory.hpp"
+#include "../../include/output/CFlowCompOutput.hpp"
 #include "../../include/solvers/CFEM_DG_EulerSolver.hpp"
 
 #include "../../include/output/COutputFactory.hpp"
@@ -1060,8 +1061,13 @@ void CDriver::InitializeSolver(CConfig* config, CGeometry** geometry, CSolver **
 
   solver = new CSolver**[config->GetnMGLevels()+1] ();
 
+  const bool volumeResidual = CFlowCompOutput::RequestsVolumeResidual(*config, *driver_config, nDim);
   for (iMesh = 0; iMesh <= config->GetnMGLevels(); iMesh++){
     solver[iMesh] = CSolverFactory::CreateSolverContainer(kindSolver, config, geometry[iMesh], iMesh);
+    if (volumeResidual && (iMesh == MESH_0 || config->GetMGCycle() == MG_CYCLE::FULL)) {
+      solver[iMesh][FLOW_SOL]->EnableResidualPerVolume();
+      if (solver[iMesh][TURB_SOL]) solver[iMesh][TURB_SOL]->EnableResidualPerVolume();
+    }
   }
 
   /*--- SST needs the wall mask while reconstructing F1 in LoadRestart.

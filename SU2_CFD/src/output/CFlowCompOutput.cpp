@@ -30,6 +30,54 @@
 #include "../../../Common/include/geometry/CGeometry.hpp"
 #include "../../include/solvers/CSolver.hpp"
 
+namespace {
+/// One list for request detection, history registration, Python history metadata and run-time values.
+template <class Visit>
+void ForEachVolumeResidual(unsigned short dim, TURB_MODEL model, Visit volumeField) {
+  volumeField("RMS_DENSITY_PER_VOLUME", "Rho", FLOW_SOL, 0);
+  volumeField("RMS_MOMENTUM-X_PER_VOLUME", "RhoU", FLOW_SOL, 1);
+  volumeField("RMS_MOMENTUM-Y_PER_VOLUME", "RhoV", FLOW_SOL, 2);
+  if (dim == 3) volumeField("RMS_MOMENTUM-Z_PER_VOLUME", "RhoW", FLOW_SOL, 3);
+  volumeField("RMS_ENERGY_PER_VOLUME", "RhoE", FLOW_SOL, dim + 1);
+  switch (TurbModelFamily(model)) {
+    case TURB_FAMILY::SA:
+      volumeField("RMS_NU_TILDE_PER_VOLUME", "nu", TURB_SOL, 0);
+      break;
+    case TURB_FAMILY::KW:
+      volumeField("RMS_TKE_PER_VOLUME", "k", TURB_SOL, 0);
+      volumeField("RMS_DISSIPATION_PER_VOLUME", "w", TURB_SOL, 1);
+      break;
+    case TURB_FAMILY::NONE: break;
+  }
+}
+}  // namespace
+
+bool CFlowCompOutput::RequestsVolumeResidual(const CConfig& zone, const CConfig& driver, unsigned short dim) {
+  const auto kind = zone.GetKind_Solver();
+  if (kind != MAIN_SOLVER::EULER && kind != MAIN_SOLVER::NAVIER_STOKES && kind != MAIN_SOLVER::RANS) return false;
+
+  // Driver fields carry a zone suffix and are deliberately not copied into the zone output lists.
+  const auto selected = [](const CConfig& config, const string& field) {
+    for (unsigned short i = 0; i < config.GetnHistoryOutput(); ++i)
+      if (config.GetHistoryOutput_Field(i) == field) return true;
+    for (unsigned short i = 0; i < config.GetnScreenOutput(); ++i)
+      if (config.GetScreenOutput_Field(i) == field) return true;
+    for (unsigned short i = 0; i < config.GetnConv_Field(); ++i)
+      if (config.GetConv_Field(i) == field) return true;
+    return false;
+  };
+  const string suffix = "[" + PrintingToolbox::to_string(zone.GetiZone()) + "]";
+  const auto requested = [&](const string& name) {
+    return selected(zone, name) || (driver.GetMultizone_Problem() && selected(driver, name + suffix));
+  };
+  bool enabled = requested("RMS_RES_PER_VOLUME");
+  ForEachVolumeResidual(dim, zone.GetKind_Turb_Model(), [&](const char* name, const char*, int, int) {
+    enabled = enabled || requested(name) || zone.GetCustomOutputs().find(name) != string::npos ||
+              zone.GetCustomObjFunc().find(name) != string::npos;
+  });
+  return enabled;
+}
+
 CFlowCompOutput::CFlowCompOutput(const CConfig *config, unsigned short nDim) : CFlowOutput(config, nDim, false) {
 
   turb_model = config->GetKind_Turb_Model();
@@ -112,6 +160,14 @@ void CFlowCompOutput::SetHistoryOutputFields(CConfig *config){
   AddHistoryOutput("RMS_ENERGY",     "rms[RhoE]", ScreenOutputFormat::FIXED, "RMS_RES", "Root-mean square residual of the energy.", HistoryFieldType::RESIDUAL);
 
   AddHistoryOutputFields_ScalarRMS_RES(config);
+
+  /*--- Already relative to the first iterate. AUTO_RESIDUAL enables residual
+   * thresholds without an additional running-maximum normalization. ---*/
+  ForEachVolumeResidual(nDim, turb_model, [this](const char* name, const string& label, int, int) {
+    AddHistoryOutput(name, "relVol[" + label + "]", ScreenOutputFormat::FIXED, "RMS_RES_PER_VOLUME",
+                     "Log10 RMS of " + label + " residual per volume relative to the first iterate.",
+                     HistoryFieldType::AUTO_RESIDUAL);
+  });
   /// END_GROUP
 
   /// BEGIN_GROUP: MAX_RES, DESCRIPTION: The maximum residuals of the SOLUTION variables.
@@ -461,6 +517,25 @@ void CFlowCompOutput::LoadHistoryData(CConfig *config, CGeometry *geometry, CSol
   }
 
   LoadHistoryDataScalar(config, solver);
+
+  // During FULLMG the multizone driver reloads MESH_0 for BGS data after each outer iteration.
+  // Preserve the active level's last sample and reference during that inactive-grid read.
+  if (flow_solver->HasResidualPerVolume() && geometry->GetMGLevel() == config->GetFinestMesh()) {
+    /*--- Hold the first sample even if later residuals increase. Direct physical
+     * stepping has no inner loop, so it keeps one reference across time steps. ---*/
+    const auto mode = config->GetTime_Marching();
+    const bool dual = mode == TIME_MARCHING::DT_STEPPING_1ST || mode == TIME_MARCHING::DT_STEPPING_2ND;
+    const bool reset = (dual && volumeReferenceTime != curTimeIter) || volumeReferenceMesh != geometry->GetMGLevel();
+    volumeReferenceTime = curTimeIter;
+    volumeReferenceMesh = geometry->GetMGLevel();
+    ForEachVolumeResidual(nDim, turb_model, [&](const string& name, const char*, int slot, int var) {
+      const auto rms = solver[slot]->GetResRMSPerVolume(var);
+      const su2double value = log10(max(EPS * EPS, rms));
+      auto ref = initialResiduals.emplace(name, value).first;
+      if (reset) ref->second = value;
+      SetHistoryOutputValue(name, value - ref->second);
+    });
+  }
 
   /*--- Set the analyse surface history values --- */
 

@@ -155,6 +155,15 @@ python3 -B TestCases/overset/cylinder/verify_sst_wall.py "$(command -v SU2_CFD)"
 python3 -B TestCases/overset/cylinder/verify_guards.py "$(command -v SU2_CFD)" --np 4 --mpiexec mpiexec --out /tmp
 ```
 
+## Residuals per control volume
+
+Append `RMS_RES_PER_VOLUME` to `HISTORY_OUTPUT` for the flow and SA or SST equations.
+Select `RMS_DENSITY_PER_VOLUME` in `SCREEN_OUTPUT` to display `relVol[Rho]`.
+Each equation reports the log10 change in RMS of the nodal residual divided by
+its control volume. Only owned SOLVE nodes contribute. The first iteration of
+each run, including a restart, sets the reference. The monitor is optional and
+does not change the default stopping condition. See the [definition and tests](ResidualPerVolume.md).
+
 ## Integrated wall loads and Tecplot output
 
 See [Overset coverage and input format](Overset_Coverage.md) for the full support matrix.

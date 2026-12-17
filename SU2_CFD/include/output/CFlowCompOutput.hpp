@@ -38,9 +38,14 @@ class CVariable;
  */
 class CFlowCompOutput final: public CFlowOutput {
 private:
+  unsigned long volumeReferenceTime = 0;  //!< Reset the fixed reference once per dual-time step.
+  unsigned short volumeReferenceMesh = MESH_0;  //!< Do not compare different full-MG startup grids.
   TURB_MODEL turb_model; //!< Kind of turbulence model
 
 public:
+  /// Check zone selections, expression dependencies and driver requests before the first iteration.
+  static bool RequestsVolumeResidual(const CConfig& zone, const CConfig& driver, unsigned short dim);
+
   /*!
    * \brief Constructor of the class
    * \param[in] config - Definition of the particular problem.
