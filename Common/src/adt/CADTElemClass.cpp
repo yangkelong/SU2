@@ -862,11 +862,12 @@ bool CADTElemClass::CoorInTetrahedron(const unsigned long elemID, const su2doubl
       -detInv * (x1 * y3 * zc - x1 * yc * z3 - x3 * y1 * zc + x3 * yc * z1 + xc * y1 * z3 - xc * y3 * z1) - 1.0;
   parCoor[2] = detInv * (x1 * y2 * zc - x1 * yc * z2 - x2 * y1 * zc + x2 * yc * z1 + xc * y1 * z2 - xc * y2 * z1) - 1.0;
 
-  /* Check if the point resides within the tetrahedron and compute the
-     interpolation weights if it is. */
+  /* The face opposite node 0 has r+s+t = -1. Allow roundoff on the
+     exterior side, as for the other three faces, so the face itself
+     remains eligible for interpolation. */
   bool coorIsInside = false;
   if ((parCoor[0] >= paramLowerBound) && (parCoor[1] >= paramLowerBound) && (parCoor[2] >= paramLowerBound) &&
-      ((parCoor[0] + parCoor[1] + parCoor[2]) <= paramLowerBound)) {
+      ((parCoor[0] + parCoor[1] + parCoor[2]) <= -1.0 + tolInsideElem)) {
     coorIsInside = true;
 
     weightsInterpol[0] = -0.5 * (parCoor[0] + parCoor[1] + parCoor[2] + 1.0);

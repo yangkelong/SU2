@@ -249,6 +249,8 @@ if omp
 endif
 
 if get_option('enable-tecio')
+  assert(get_option('overset-tecio-root') == '',
+         'Use -Denable-tecio=false with -Doverset-tecio-root to avoid linking two TecIO implementations.')
   subdir('externals/tecio')
 endif
 
@@ -461,7 +463,8 @@ message('''---------------------------------------------------------------------
 
          Option          Value
          ---------------------
-         TecIO:          @2@
+         Bundled TecIO:  @2@
+         Overset TecIO:  @17@
          CGNS:           @3@
          AD (reverse):   @4@
          AD (forward):   @5@
@@ -491,7 +494,7 @@ message('''---------------------------------------------------------------------
            get_option('enable-autodiff'), get_option('enable-directdiff'), get_option('enable-pywrapper'), get_option('enable-mkl'),
            get_option('enable-openblas'), get_option('enable-pastix'), get_option('enable-mixedprec'), get_option('enable-librom'), get_option('enable-coolprop'),
            get_option('enable-mlpcpp'), get_option('tracy_enable'), meson.project_build_root().startswith(meson.project_source_root()) ? meson.project_build_root().split('/')[-1] : meson.project_build_root(),
-           get_option('enable-cantera')))
+           get_option('enable-cantera'), get_option('overset-tecio-root') == '' ? 'disabled' : get_option('overset-tecio-root')))
 
 if get_option('enable-mpp')
   if get_option('install-mpp')

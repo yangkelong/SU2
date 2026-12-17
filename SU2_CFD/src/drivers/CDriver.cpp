@@ -1060,6 +1060,17 @@ void CDriver::InitializeSolver(CConfig* config, CGeometry** geometry, CSolver **
     solver[iMesh] = CSolverFactory::CreateSolverContainer(kindSolver, config, geometry[iMesh], iMesh);
   }
 
+  /*--- Build from global point IDs after partitioning, before any restart halo exchange. ---*/
+  std::shared_ptr<CStaticOverset> plan;
+  auto attachOverset = [&]() {
+    solver[MESH_0][FLOW_SOL]->SetOverset(plan);
+    if (solver[MESH_0][TURB_SOL]) solver[MESH_0][TURB_SOL]->SetOverset(plan);
+  };
+  if (config->GetOverset()) {
+    plan = std::make_shared<CStaticOverset>(*geometry[MESH_0], *config);
+    if (!plan->UsesSnapshot()) attachOverset();
+  }
+
   /*--- Count the number of DOFs per solution point. ---*/
 
   DOFsPerPoint = 0;
@@ -1071,6 +1082,10 @@ void CDriver::InitializeSolver(CConfig* config, CGeometry** geometry, CSolver **
    * should always use the undeformed mesh (otherwise the results would not be repeatable). ---*/
 
   if (!fsi) RestartSolver(solver, geometry, config, true);
+
+  /*--- In a lagged operator receiver data are part of the saved state.
+   * Projecting while reading a restart would advance all cycles one step. ---*/
+  if (plan && plan->UsesSnapshot()) attachOverset();
 
   /*--- Set up any necessary inlet profiles ---*/
 

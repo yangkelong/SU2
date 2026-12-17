@@ -59,6 +59,8 @@
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 #include "../limiters/CLimiterDetails.hpp"
 #include "../variables/CVariable.hpp"
+#include "CStaticOverset.hpp"
+#include <memory>
 
 #include "../output/CTurboOutput.hpp"
 
@@ -70,6 +72,14 @@ using namespace std;
 
 class CSolver {
 protected:
+  std::shared_ptr<CStaticOverset> overset;
+
+  inline bool IsOversetConstrained(unsigned long point) const {
+    return overset && overset->IsConstrained(point);
+  }
+
+  /*! Freeze the increment for externally prescribed states in a segregated implicit solve. */
+  void FreezeOversetRow(unsigned long point);
   enum : size_t {OMP_MIN_SIZE = 32}; /*!< \brief Chunk size for small loops. */
 
   int rank,       /*!< \brief MPI Rank. */
@@ -195,6 +205,9 @@ private:
   CVariable* base_nodes;  /*!< \brief Pointer to CVariable to allow polymorphic access to solver nodes. */
 
 public:
+
+  void SetOverset(const std::shared_ptr<CStaticOverset>& plan) { overset = plan; }
+  const CStaticOverset* GetOversetPlan() const { return overset.get(); }
 
   CSysVector<su2double> LinSysSol;    /*!< \brief vector to store iterative solution of implicit linear system. */
   CSysVector<su2double> LinSysRes;    /*!< \brief vector to store iterative residual of implicit linear system. */

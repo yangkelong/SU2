@@ -595,6 +595,7 @@ void CFVMFlowSolverBase<V, R>::CompleteImplicitIteration(CGeometry *geometry, CS
   if (!config->GetContinuous_Adjoint()) {
     SU2_OMP_FOR_STAT(omp_chunk_size)
     for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+      if (IsOversetConstrained(iPoint)) continue;
       for (unsigned short iVar = 0; iVar < nVar; iVar++) {
         nodes->AddSolution(iPoint, iVar, nodes->GetUnderRelaxation(iPoint) * LinSysSol(iPoint, iVar));
       }
@@ -2240,6 +2241,12 @@ void CFVMFlowSolverBase<V, FlowRegime>::Pressure_Forces(const CGeometry* geometr
          halo cells (for visualization purposes), but not the forces ---*/
 
         if ((geometry->nodes->GetDomain(iPoint)) && (Monitoring == YES)) {
+          if (overset && overset->HasMixsur() && config->GetSolid_Wall(iMarker)) {
+            overset->Weight(iMarker, iVertex).Add(-(Pressure - RefPressure) * factor, nullptr, Origin.data(),
+                                                  RefLength, ForceInviscid, MomentInviscid, MomentX_Force,
+                                                  MomentY_Force, MomentZ_Force);
+            continue;
+          }
           const su2double* Normal = geometry->vertex[iMarker][iVertex]->GetNormal();
           const su2double* Coord = geometry->nodes->GetCoord(iPoint);
 
@@ -2699,6 +2706,14 @@ void CFVMFlowSolverBase<V, FlowRegime>::Friction_Forces(const CGeometry* geometr
        halo cells (for visualization purposes), but not the forces ---*/
 
       if ((geometry->nodes->GetDomain(iPoint)) && (Monitoring == YES)) {
+        if (overset && overset->HasMixsur()) {
+          const auto& w = overset->Weight(iMarker, iVertex);
+          w.Add(factor, TauTangent, Origin.data(), RefLength, ForceViscous, MomentViscous, MomentX_Force,
+                MomentY_Force, MomentZ_Force);
+          HF_Visc_Local += HeatFlux[iMarker][iVertex] * w.area;
+          if (w.area > 0) MaxHF_Visc_Local += pow(HeatFlux[iMarker][iVertex], MaxNorm);
+          continue;
+        }
         /*--- Axisymmetric simulations ---*/
 
         const su2double AxiFactor = axisymmetric ? su2double(2.0 * PI_NUMBER * geometry->nodes->GetCoord(iPoint, 1)) : su2double(1.0);

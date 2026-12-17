@@ -186,6 +186,7 @@ private:
   nSpanWiseSections_User,         /*!< \brief Number of spanwise sections to compute 3D BC and Performance for turbomachinery   */
   nMarker_Shroud,                 /*!< \brief Number of shroud markers to set grid velocity to 0.*/
   nMarker_NearFieldBound,         /*!< \brief Number of near field boundary markers. */
+  nMarker_Overset,                /*!< \brief Number of artificial overset boundaries. */
   nMarker_ActDiskInlet,           /*!< \brief Number of actuator disk inlet markers. */
   nMarker_ActDiskOutlet,          /*!< \brief Number of actuator disk outlet markers. */
   nMarker_ActDiskBemInlet_CG,     /*!< \brief Number of actuator disk BEM inlet markers passed to MARKER_ACTDISK_BEM_CG. */
@@ -246,6 +247,7 @@ private:
   *Marker_TurboBoundOut,          /*!< \brief Turbomachinery performance boundary donor markers. */
   *Marker_Turbomachinery,         /*!< \breif Turbomachinery markers */
   *Marker_NearFieldBound,         /*!< \brief Near Field boundaries markers. */
+  *Marker_Overset,                /*!< \brief Artificial overset boundaries (no physical flux condition). */
   *Marker_Deform_Mesh,            /*!< \brief Deformable markers at the boundary. */
   *Marker_Deform_Mesh_Sym_Plane,  /*!< \brief Marker with symmetric deformation. */
   *Marker_Deform_Mesh_Internal,   /*!< \brief Internal marker allowed to freely deform. */
@@ -863,6 +865,10 @@ private:
   short *Mesh_Box_Size;          /*!< \brief Array containing the number of grid points in the x-, y-, and z-directions for the analytic RECTANGLE and BOX grid formats. */
   unsigned short Mesh_Box_PSolFEM; /*!< \brief FEM polynomial degree of the solution for the RECTANGLE and BOX grid formats. */
   string Mesh_FileName,          /*!< \brief Mesh input file. */
+  OversetDCI_FileName,           /*!< \brief Static point-based overset interpolation operator. */
+  OversetDCI_Output,             /*!< \brief Optional export of the assembled interpolation operator. */
+  OversetMixsur_FileName,        /*!< \brief Wall masks and zipper panels on global mesh points. */
+  OversetTecplot_Dir,            /*!< \brief Directory for the final overset PLT pair. */
   Mesh_Out_FileName,             /*!< \brief Mesh output file. */
   Solution_FileName,             /*!< \brief Flow solution input file. */
   Solution_AdjFileName,          /*!< \brief Adjoint solution input file for drag functional. */
@@ -880,6 +886,8 @@ private:
   VolSens_FileName,              /*!< \brief Output file for the sensitivity in the volume (discrete adjoint). */
   ObjFunc_Hess_FileName;         /*!< \brief Hessian approximation obtained by the Sobolev smoothing solver. */
   bool Multizone_Adapt_FileName; /*!< \brief Append zone number to solution and restart file names. */
+  bool VerifyOversetDCI;         /*!< \brief Exercise interpolation on nonuniform test fields at startup. */
+  bool WriteOversetTecplot;      /*!< \brief Write clustered volume and surface at steady solver exit. */
 
   bool
   Wrt_Performance,           /*!< \brief Write the performance summary at the end of a calculation.  */
@@ -5870,6 +5878,14 @@ public:
    * \return <code>TRUE</code> or <code>FALSE</code>  depending if we are computing the equivalent area.
    */
   bool GetInvDesign_HeatFlux(void) const { return InvDesign_HeatFlux; }
+
+  const string& GetOversetDCIFileName() const { return OversetDCI_FileName; }
+  const string& GetOversetDCIOutput() const { return OversetDCI_Output; }
+  const string& GetOversetMixsurFileName() const { return OversetMixsur_FileName; }
+  const string& GetOversetTecplotDir() const { return OversetTecplot_Dir; }
+  bool GetWriteOversetTecplot() const { return WriteOversetTecplot; }
+  bool GetOverset() const { return nMarker_Overset != 0 || OversetDCI_FileName != "NONE"; }
+  bool GetVerifyOversetDCI() const { return VerifyOversetDCI; }
 
   /*!
    * \brief Get name of the input grid.

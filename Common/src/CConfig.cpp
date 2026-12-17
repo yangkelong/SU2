@@ -940,6 +940,7 @@ void CConfig::SetPointersNull() {
   Marker_Euler                = nullptr;    Marker_FarField             = nullptr;    Marker_Custom              = nullptr;
   Marker_SymWall              = nullptr;    Marker_PerBound             = nullptr;
   Marker_PerDonor             = nullptr;    Marker_NearFieldBound       = nullptr;    Marker_Inlet_Turb          = nullptr;
+  Marker_Overset              = nullptr;
   Marker_Deform_Mesh          = nullptr;    Marker_Deform_Mesh_Sym_Plane= nullptr;    Marker_Deform_Mesh_Internal= nullptr;
   Marker_Fluid_Load           = nullptr;
   Marker_Inlet                = nullptr;    Marker_Outlet               = nullptr;    Marker_Inlet_Species       = nullptr;
@@ -1641,6 +1642,7 @@ void CConfig::SetConfig_Options() {
   addStringListOption("MARKER_SYM", nMarker_SymWall, Marker_SymWall);
   /*!\brief MARKER_NEARFIELD\n DESCRIPTION: Near-Field boundary condition \ingroup Config*/
   addStringListOption("MARKER_NEARFIELD", nMarker_NearFieldBound, Marker_NearFieldBound);
+  addStringListOption("MARKER_OVERSET", nMarker_Overset, Marker_Overset);
   /*!\brief MARKER_FLUID_INTERFACE\n DESCRIPTION: Fluid interface boundary marker(s) \ingroup Config*/
   addStringListOption("MARKER_FLUID_INTERFACE", nMarker_Fluid_InterfaceBound, Marker_Fluid_InterfaceBound);
   /*!\brief MARKER_DEFORM_MESH\n DESCRIPTION: Deformable marker(s) at the interface \ingroup Config*/
@@ -2372,6 +2374,12 @@ void CConfig::SetConfig_Options() {
   addEnumOption("MESH_FORMAT", Mesh_FileFormat, Input_Map, ENUM_GRID::SU2);
   /* DESCRIPTION:  Mesh input file */
   addStringOption("MESH_FILENAME", Mesh_FileName, string("mesh"));
+  addStringOption("OVERSET_DCI_FILENAME", OversetDCI_FileName, string("NONE"));
+  addStringOption("OVERSET_DCI_OUTPUT", OversetDCI_Output, string("NONE"));
+  addBoolOption("OVERSET_DCI_VERIFY", VerifyOversetDCI, false);
+  addStringOption("OVERSET_MIXSUR_FILENAME", OversetMixsur_FileName, string("NONE"));
+  addBoolOption("OVERSET_TECPLOT", WriteOversetTecplot, false);
+  addStringOption("OVERSET_TECPLOT_DIR", OversetTecplot_Dir, string("."));
   /*!\brief MESH_OUT_FORMAT \n DESCRIPTION: Mesh output file format \n OPTIONS: see \link OutputMesh_Map \endlink \n DEFAULT: SU2 \ingroup Config*/
   addEnumOption("MESH_OUT_FORMAT", Mesh_Out_FileFormat, OutputMesh_Map, ENUM_GRID::SU2);
   /*!\brief MESH_OUT_FILENAME \n DESCRIPTION: Mesh output file name. Used when converting, scaling, or deforming a mesh. \n DEFAULT: mesh_out \ingroup Config*/
@@ -6134,6 +6142,26 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
 
 void CConfig::SetMarkers(SU2_COMPONENT val_software) {
 
+  if (!GetOverset() && (VerifyOversetDCI || OversetDCI_Output != "NONE" ||
+                        WriteOversetTecplot || OversetMixsur_FileName != "NONE"))
+    SU2_MPI::Error("Overset diagnostics require MARKER_OVERSET or OVERSET_DCI_FILENAME.", CURRENT_FUNCTION);
+  if (OversetMixsur_FileName != "NONE" && OversetMixsur_FileName == OversetDCI_Output)
+    SU2_MPI::Error("OVERSET_DCI_OUTPUT must not overwrite the MIXSUR input.", CURRENT_FUNCTION);
+  if (GetOverset() && (MUSCL_Turb || Kind_ConvNumScheme_Flow != SPACE_UPWIND))
+    SU2_MPI::Error("Static overset requires upwind flow and first-order turbulence (MUSCL_TURB= NO).",
+                   CURRENT_FUNCTION);
+  if (GetOverset() && MUSCL_Flow) {
+    /* The two-layer check covers one-ring gradients and local limiters. The
+     * Wang limiter instead scales every row by extrema over the entire mesh,
+     * which would make the active fluxes depend on frozen hole values. */
+    if (Kind_SlopeLimit_Flow == LIMITER::VENKATAKRISHNAN_WANG)
+      SU2_MPI::Error("Overset MUSCL requires a local flow limiter, e.g. SLOPE_LIMITER_FLOW= VENKATAKRISHNAN.",
+                     CURRENT_FUNCTION);
+    if (Kind_Upwind_Flow == UPWIND::MSW || Kind_RoeLowDiss != NO_ROELOWDISS)
+      SU2_MPI::Error("Overset MUSCL does not support MSW or low-dissipation sensors. "
+                     "Use CONV_NUM_METHOD_FLOW= ROE and ROE_LOW_DISSIPATION= NONE.", CURRENT_FUNCTION);
+  }
+
   unsigned short iMarker_All, iMarker_CfgFile, iMarker_Euler, iMarker_Custom,
   iMarker_FarField, iMarker_SymWall, iMarker_PerBound,
   iMarker_NearFieldBound, iMarker_Fluid_InterfaceBound,
@@ -6154,7 +6182,7 @@ void CConfig::SetMarkers(SU2_COMPONENT val_software) {
 
   /*--- Compute the total number of markers in the config file ---*/
   nMarker_CfgFile = nMarker_Euler + nMarker_FarField + nMarker_SymWall +
-  nMarker_PerBound + nMarker_NearFieldBound + nMarker_Fluid_InterfaceBound +
+  nMarker_PerBound + nMarker_NearFieldBound + nMarker_Overset + nMarker_Fluid_InterfaceBound +
   nMarker_CHTInterface + nMarker_Inlet + nMarker_Riemann + nMarker_Smoluchowski_Maxwell +
   nMarker_Giles + nMarker_Outlet + nMarker_Isothermal +
   nMarker_HeatFlux + nMarker_HeatTransfer +
@@ -6335,6 +6363,11 @@ void CConfig::SetMarkers(SU2_COMPONENT val_software) {
   Outlet_MassFlow = new su2double[nMarker_Outlet] ();
   Outlet_Density  = new su2double[nMarker_Outlet] ();
   Outlet_Area     = new su2double[nMarker_Outlet] ();
+
+  for (unsigned short i = 0; i < nMarker_Overset; ++i) {
+    Marker_CfgFile_TagBound[iMarker_CfgFile] = Marker_Overset[i];
+    Marker_CfgFile_KindBC[iMarker_CfgFile++] = OVERSET_BOUNDARY;
+  }
 
   for (iMarker_NearFieldBound = 0; iMarker_NearFieldBound < nMarker_NearFieldBound; iMarker_NearFieldBound++) {
     Marker_CfgFile_TagBound[iMarker_CfgFile] = Marker_NearFieldBound[iMarker_NearFieldBound];

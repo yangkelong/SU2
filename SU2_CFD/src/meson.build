@@ -113,6 +113,10 @@ su2_cfd_src += files(['solvers/CSolverFactory.cpp',
                       'solvers/CNEMONSSolver.cpp',
                       'solvers/CNSSolver.cpp',
                       'solvers/CSolver.cpp',
+                      'solvers/CStaticOverset.cpp',
+                      'solvers/COversetSurface.cpp',
+                      'output/filewriter/COversetTecplot.cpp',
+                      'solvers/CStaticOversetAssembly.cpp',
                       'solvers/CTemplateSolver.cpp',
                       'solvers/CSpeciesSolver.cpp',
                       'solvers/CSpeciesFlameletSolver.cpp',
@@ -203,6 +207,31 @@ endif
 
 if get_option('enable-normal')
   dependencies_default = [su2_deps, common_dep]
+  cfd_install_rpath = '$ORIGIN/../lib'
+  # Rank zero uses the serial TecIO 142 interface, even in an MPI run.
+  tecio_root = get_option('overset-tecio-root')
+  if tecio_root != ''
+    assert(fsmod.is_absolute(tecio_root) and fsmod.is_file(tecio_root / 'include/TECIO.h'),
+           'Set -Doverset-tecio-root to the absolute Tecplot SDK directory containing include/TECIO.h')
+    tecio_libdir = ''
+    foreach sub : ['bin', 'lib', 'lib64']
+      if fsmod.is_file(tecio_root / sub / 'libtecio.so')
+        tecio_libdir = tecio_root / sub
+        break
+      endif
+    endforeach
+    assert(tecio_libdir != '', 'Cannot find libtecio.so under ' + tecio_root)
+    tecio_cpp = meson.get_compiler('cpp')
+    overset_tecio = declare_dependency(
+      dependencies: tecio_cpp.find_library('tecio', dirs: tecio_libdir, static: false),
+      include_directories: include_directories(tecio_root / 'include'),
+      compile_args: ['-DHAVE_OVERSET_TECIO'])
+    assert(tecio_cpp.links('#include <TECIO.h>\nint main() { return TECEND142(); }',
+                           dependencies: overset_tecio, name: 'TecIO 142 shared library'),
+           'Cannot compile and link against the requested TecIO SDK')
+    dependencies_default += overset_tecio
+    cfd_install_rpath += ':' + tecio_libdir
+  endif
   if get_option('enable-cantera')
     dependencies_default += cantera_dep
   endif
@@ -217,7 +246,7 @@ if get_option('enable-normal')
   su2_cfd = executable('SU2_CFD',
                        'SU2_CFD.cpp',
                        install : true,
-                       install_rpath : '$ORIGIN/../lib',
+                       install_rpath : cfd_install_rpath,
                        dependencies : [su2_cfd_dep, su2_deps, common_dep],
                        cpp_args:  ['-fPIC'] + [default_warning_flags, su2_cpp_args] + profiling_args,
                        link_args: profiling_args)

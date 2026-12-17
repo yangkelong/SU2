@@ -1560,10 +1560,22 @@ namespace CommHelpers {
   }
 }
 
+void CSolver::FreezeOversetRow(unsigned long point) {
+  LinSysRes.SetBlock_Zero(point);
+  LinSysSol.SetBlock_Zero(point);
+  for (unsigned short var = 0; var < nVar; ++var) Jacobian.DeleteValsRowi(point, var);
+}
+
 void CSolver::InitiateComms(CGeometry *geometry,
                             const CConfig *config,
                             MPI_QUANTITIES commType) {
   SU2_ZONE_SCOPED
+
+  /*--- Project current owned values first, so partition halos see the updated fringe. ---*/
+  if (overset && commType == MPI_QUANTITIES::SOLUTION) {
+    SU2_OMP_SAFE_GLOBAL_ACCESS(
+        overset->Apply(base_nodes->GetSolution(), config->GetKind_Turb_Model() == TURB_MODEL::SST && nVar == 2);)
+  }
 
   /*--- Local variables ---*/
 
@@ -2163,13 +2175,13 @@ void CSolver::SetResidual_RMS(const CGeometry *geometry, const CConfig *config, 
   if (config->GetComm_Level() == COMM_FULL) {
 
     SU2_MPI::Allreduce(Residual_RMS.data(), rbuf_res.data(), nVar, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
-    Global_nPointDomain = geometry->GetGlobal_nPointDomain();
+    Global_nPointDomain = overset ? overset->SolveCount(true) : geometry->GetGlobal_nPointDomain();
   }
   else {
     /*--- Reduced MPI comms have been requested. Use a local residual only. ---*/
 
     for (unsigned short iVar = 0; iVar < nVar; iVar++) rbuf_res[iVar] = Residual_RMS[iVar];
-    Global_nPointDomain = geometry->GetnPointDomain();
+    Global_nPointDomain = overset ? std::max(1ul, overset->SolveCount(false)) : geometry->GetnPointDomain();
   }
 
   for (unsigned short iVar = 0; iVar < nVar; iVar++) {

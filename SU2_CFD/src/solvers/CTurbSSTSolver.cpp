@@ -442,8 +442,10 @@ void CTurbSSTSolver::BC_HeatFlux_Wall(CGeometry *geometry, CSolver **solver_cont
     /*--- Check if the node belongs to the domain (i.e, not a halo node) ---*/
     if (!geometry->nodes->GetDomain(iPoint)) continue;
 
-    /*--- distance to closest neighbor ---*/
-    su2double wall_dist = geometry->vertex[val_marker][iVertex]->GetNearestNeighborDistance();
+    /*--- On overlapping grids a different patch may be closer than the local first layer. ---*/
+    const su2double wall_dist = (overset && overset->UsesSnapshot() && !rough_wall)
+                                    ? overset->GetSSTWallSpacing(val_marker, iVertex)
+                                    : geometry->vertex[val_marker][iVertex]->GetNearestNeighborDistance();
 
     su2double solution[MAXNVAR];
 

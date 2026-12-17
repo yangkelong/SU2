@@ -494,6 +494,10 @@ void CScalarSolver<VariableType>::PrepareImplicitIteration(CGeometry* geometry, 
 
   SU2_OMP_FOR_(schedule(static, omp_chunk_size) SU2_NOWAIT)
   for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+    if (IsOversetConstrained(iPoint)) {
+      FreezeOversetRow(iPoint);
+      continue;
+    }
     /*--- Modify matrix diagonal to improve diagonal dominance. ---*/
     const su2double dt = nodes->GetDelta_Time(iPoint);
 
@@ -538,6 +542,7 @@ void CScalarSolver<VariableType>::CompleteImplicitIteration(CGeometry* geometry,
 
       SU2_OMP_FOR_STAT(omp_chunk_size)
       for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+        if (IsOversetConstrained(iPoint)) continue;
         /*--- Multiply the Solution var with density to get the conservative transported quantity, if necessary. ---*/
         /* Note that for consistency with residual and jacobian calaulcations, use of current density for conservative variables
         * of the old solution is used. see pull request https://github.com/su2code/SU2/pull/2458*/
@@ -552,6 +557,7 @@ void CScalarSolver<VariableType>::CompleteImplicitIteration(CGeometry* geometry,
     } else {
       SU2_OMP_FOR_STAT(omp_chunk_size)
       for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+        if (IsOversetConstrained(iPoint)) continue;
         for (unsigned short iVar = 0; iVar < nVar; iVar++) {
           nodes->AddClippedSolution(iPoint, iVar, nodes->GetUnderRelaxation(iPoint) * LinSysSol(iPoint, iVar),
                                     lowerlimit[iVar], upperlimit[iVar]);
@@ -608,6 +614,11 @@ void CScalarSolver<VariableType>::ExplicitEuler_Iteration(CGeometry* geometry, C
 
   SU2_OMP_FOR_STAT(omp_chunk_size)
   for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+    if (IsOversetConstrained(iPoint)) {
+      LinSysRes.SetBlock_Zero(iPoint);
+      LinSysSol.SetBlock_Zero(iPoint);
+      continue;
+    }
     const su2double dt = nodes->GetDelta_Time(iPoint);
     const su2double Vol = geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint);
 
