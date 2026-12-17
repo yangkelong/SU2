@@ -38,6 +38,8 @@ class CVariable;
  */
 class CFlowCompOutput final: public CFlowOutput {
 private:
+  unsigned long volumeReferenceTime = 0;  //!< Reset the fixed reference once per dual-time step.
+  unsigned short volumeReferenceMesh = MESH_0;  //!< Do not compare different full-MG startup grids.
   TURB_MODEL turb_model; //!< Kind of turbulence model
 
 public:

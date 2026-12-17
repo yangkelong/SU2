@@ -27,7 +27,7 @@ template <int D>
 __global__ void decideCfl(Options o, const Report* flow, const ScalarReport* extra, CflHistory* history) {
   auto& d = history->decision;
   const auto it = d.iteration++;
-  const double linear = o.steps ? fmax(flow->linearResidual, extra ? extra->linearResidual : 0.0) : o.epsilon;
+  const double linear = o.steps ? fmax(flow->cflLinearResidual, extra ? extra->cflLinearResidual : 0.0) : o.epsilon;
   const double target = fmax(o.adapt[4], o.tolerance);
   d.reset = linear > 0.99;
   d.reduce = it >= o.adapt[5] && linear > 1.2 * target;

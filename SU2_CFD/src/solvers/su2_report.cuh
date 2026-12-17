@@ -93,10 +93,48 @@ __global__ void finishReport(Options o, const Partial* partial, unsigned blocks,
   report->dtMax = total.dtMax;
   if (data) {
     report->linearSteps = data->iterations;
-    report->linearResidual = data->relative;
+    report->cflLinearResidual = data->relative;
+    report->linearResidual = o.checkLinearResidual && !o.amgx ? data->checkedRelative : data->relative;
     failed |= data->failed || !isfinite(data->relative);
   }
   if (failed) report->failed = 1;
+}
+
+/*--- Optional two-pass sum over owned points only. Reuse the completed flow
+ * reduction's scratch space. Raw sums can be combined across unequal MPI
+ * partitions before dividing by the global point count, with no local floor. ---*/
+template <int K, bool Finish, class Result>
+__global__ void volumeResidualSquares(unsigned count, const double* residual, const double* volume,
+                                      Partial* partial, Result* report) {
+  static_assert(K <= 5, "Partial::squares holds up to five equations");
+  __shared__ double sums[K][statistics::threads];
+  const unsigned t = threadIdx.x;
+  double local[K]{};
+  if constexpr (Finish) {
+    for (unsigned i = t; i < count; i += blockDim.x)
+      for (int k = 0; k < K; ++k) local[k] += partial[i].squares[k];
+  } else {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + t;
+    if (i < count) {
+      const double vol = volume[i];
+      for (int k = 0; k < K; ++k) {
+        const double value = vol > 0 && isfinite(vol) ? residual[i * K + k] / vol : INFINITY;
+        local[k] = value * value;
+      }
+    }
+  }
+  for (int k = 0; k < K; ++k) sums[k][t] = local[k];
+  for (unsigned stride = statistics::threads / 2; stride; stride /= 2) {
+    __syncthreads();
+    if (t < stride)
+      for (int k = 0; k < K; ++k) sums[k][t] += sums[k][t + stride];
+  }
+  if (!t) {
+    for (int k = 0; k < K; ++k) {
+      if constexpr (Finish) report->volumeSquares[k] = sums[k][0];
+      else partial[blockIdx.x].squares[k] = sums[k][0];
+    }
+  }
 }
 
 }  // namespace su2gpu

@@ -489,7 +489,7 @@ void CScalarSolver<VariableType>::PrepareImplicitIteration(CGeometry* geometry, 
 
   SetResToZero();
 
-  su2double resMax[MAXNVAR] = {0.0}, resRMS[MAXNVAR] = {0.0};
+  su2double resMax[MAXNVAR] = {0.0}, resRMS[MAXNVAR] = {0.0}, perVolume[MAXNVAR] = {0.0};
   unsigned long idxMax[MAXNVAR] = {0};
 
   /*--- Build implicit system ---*/
@@ -515,12 +515,13 @@ void CScalarSolver<VariableType>::PrepareImplicitIteration(CGeometry* geometry, 
 
       /*--- "Add" residual at (iPoint,iVar) to local residual variables. ---*/
       ResidualReductions_PerThread(iPoint, iVar, LinSysRes(iPoint, iVar), resRMS, resMax, idxMax);
+      AccumulateResidualPerVolume(geometry, iPoint, iVar, LinSysRes(iPoint, iVar), perVolume);
     }
   }
   END_SU2_OMP_FOR
 
   /*--- "Add" residuals from all threads to global residual variables. ---*/
-  ResidualReductions_FromAllThreads(geometry, config, resRMS, resMax, idxMax);
+  ResidualReductions_FromAllThreads(geometry, config, resRMS, resMax, idxMax, perVolume);
 }
 
 template <class VariableType>
@@ -605,7 +606,7 @@ void CScalarSolver<VariableType>::ExplicitEuler_Iteration(CGeometry* geometry, C
   SU2_ZONE_SCOPED
 
   /*--- Local residual variables for current thread ---*/
-  su2double resMax[MAXNVAR] = {0.0}, resRMS[MAXNVAR] = {0.0};
+  su2double resMax[MAXNVAR] = {0.0}, resRMS[MAXNVAR] = {0.0}, perVolume[MAXNVAR] = {0.0};
   unsigned long idxMax[MAXNVAR] = {0};
 
   SU2_OMP_FOR_STAT(omp_chunk_size)
@@ -616,6 +617,7 @@ void CScalarSolver<VariableType>::ExplicitEuler_Iteration(CGeometry* geometry, C
     for (auto iVar = 0u; iVar < nVar; iVar++) {
       /*--- "Add" residual at (iPoint,iVar) to local residual variables. ---*/
       ResidualReductions_PerThread(iPoint, iVar, LinSysRes(iPoint, iVar), resRMS, resMax, idxMax);
+      AccumulateResidualPerVolume(geometry, iPoint, iVar, LinSysRes(iPoint, iVar), perVolume);
       /*--- Explicit Euler step: ---*/
       LinSysSol(iPoint, iVar) = -dt / Vol * LinSysRes(iPoint, iVar);
     }
@@ -623,7 +625,7 @@ void CScalarSolver<VariableType>::ExplicitEuler_Iteration(CGeometry* geometry, C
   END_SU2_OMP_FOR
 
   /*--- "Add" residuals from all threads to global residual variables. ---*/
-  ResidualReductions_FromAllThreads(geometry, config, resRMS, resMax, idxMax);
+  ResidualReductions_FromAllThreads(geometry, config, resRMS, resMax, idxMax, perVolume);
 
   /*--- Use LinSysSol for solution update. ---*/
   CompleteImplicitIteration(geometry, solver_container, config);

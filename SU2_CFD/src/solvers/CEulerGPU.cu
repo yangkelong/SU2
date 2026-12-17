@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <string>
 #include <limits>
+#include <type_traits>
 #include "../../../Common/include/linear_algebra/GPUComms.cuh"
 
 #ifdef SU2_CUDA_MPI
@@ -470,6 +471,7 @@ __device__ void multiplyAdd(const double* block, const double* x, double sign, d
 #include "su2_turbulence.cuh"
 #include "su2_periodic.cuh"
 #include "su2_ilu.cuh"
+#include "su2_lusgs.cuh"
 
 template <int N, int D>
 __global__ void precondition(unsigned points, View<D> v, const double* x, double* z) {
@@ -650,16 +652,20 @@ class ResidentEuler final : public DeviceEuler {
   }
 
   IluView ilu{};
-  std::vector<unsigned> colors;
+  LuSgsColorView luSgsColor{};
+  LuSgsLevelView luSgsLevel{};
+  std::vector<unsigned> colors, forwardLevels, backwardLevels;
 
-  void setupILU(const Mesh& mesh) {
+  /// Upload the shared owned-row permutation and return the number of local off-diagonal blocks.
+  template <class PatternView>
+  size_t setupColors(const Mesh& mesh, PatternView& target) {
     IluPattern pattern(mesh, o.points);
     colors = std::move(pattern.offsets);
-    ilu.order = upload(pattern.order);
-    ilu.row = upload(pattern.row);
-    ilu.split = upload(pattern.split);
-    ilu.entry = upload(pattern.entry);
-    ilu.factors = allocate<double>(pattern.entry.size() * N * N);
+    target.order = upload(pattern.order);
+    target.row = upload(pattern.row);
+    target.split = upload(pattern.split);
+    target.entry = upload(pattern.entry);
+    return pattern.entry.size();
   }
 
   template <int K>
@@ -676,6 +682,49 @@ class ResidentEuler final : public DeviceEuler {
     for (size_t c = colors.size() - 1; c > 0; --c)
       solveILU<K, false><<<blocks(colors[c] - colors[c - 1]), threads, 0, stream>>>(
           v, ilu, colors[c - 1], colors[c], x, z);
+  }
+
+  /// Build and upload the requested local scheduling data once per partition.
+  void setupLUSGS(const Mesh& mesh) {
+    int device = 0;
+    if (o.mpiRank == 0) gpuErrChk(cudaGetDevice(&device));
+    if (o.luSgs == LuSgs::Multicolor) {
+      setupColors(mesh, luSgsColor);
+      if (o.mpiRank == 0)
+        std::cout << "CUDA LU-SGS MULTICOLOR scheduling, device " << device << ", "
+                  << colors.size() - 1 << " color levels" << std::endl;
+    } else {
+      LuSgsLevelPattern pattern(mesh, o.points);
+      forwardLevels = std::move(pattern.forwardOffsets);
+      backwardLevels = std::move(pattern.backwardOffsets);
+      luSgsLevel.points = o.points;
+      luSgsLevel.forward = upload(pattern.forward);
+      luSgsLevel.backward = upload(pattern.backward);
+      if (o.mpiRank == 0)
+        std::cout << "CUDA LU-SGS LEVEL scheduling, device " << device << ", "
+                  << forwardLevels.size() - 1 << " forward levels, "
+                  << backwardLevels.size() - 1 << " backward levels" << std::endl;
+    }
+  }
+
+  /// Apply both triangular sweeps in stream order, with one kernel launch per independent group.
+  template <int K>
+  void applyLUSGS(const double* x, double* z) {
+    if (o.luSgs == LuSgs::Multicolor) {
+      for (size_t c = 1; c < colors.size(); ++c)
+        solveLUSGS<K, true><<<blocks(colors[c] - colors[c - 1]), threads, 0, stream>>>(
+            v, luSgsColor, colors[c - 1], colors[c], x, z);
+      for (size_t c = colors.size() - 1; c > 0; --c)
+        solveLUSGS<K, false><<<blocks(colors[c] - colors[c - 1]), threads, 0, stream>>>(
+            v, luSgsColor, colors[c - 1], colors[c], x, z);
+      return;
+    }
+    for (size_t level = 1; level < forwardLevels.size(); ++level)
+      solveLUSGS<K, true><<<blocks(forwardLevels[level] - forwardLevels[level - 1]), threads, 0, stream>>>(
+          v, luSgsLevel, forwardLevels[level - 1], forwardLevels[level], x, z);
+    for (size_t level = 1; level < backwardLevels.size(); ++level)
+      solveLUSGS<K, false><<<blocks(backwardLevels[level] - backwardLevels[level - 1]), threads, 0, stream>>>(
+          v, luSgsLevel, backwardLevels[level - 1], backwardLevels[level], x, z);
   }
 
   template <int K>
@@ -699,6 +748,8 @@ class ResidentEuler final : public DeviceEuler {
     if (restart) return;
     if (o.ilu)
       applyILU<K>(basis + offset, v.localZ);
+    else if (o.luSgs != LuSgs::None)
+      applyLUSGS<K>(basis + offset, v.localZ);
     else
       precondition<K><<<blocks(o.points), threads, 0, stream>>>(o.points, v, basis + offset, v.localZ);
   }
@@ -715,7 +766,7 @@ class ResidentEuler final : public DeviceEuler {
         applyTurbulence<K><<<blocks(o.points), threads, 0, stream>>>(o.points, v, v.localZ, w);
     };
     auto each = [&](auto action) { action(system<K>()); };
-    solveFGMRES(o.steps, o.window, o.tolerance, each, apply, [](unsigned, auto) {});
+    solveFGMRES(o.steps, o.window, o.tolerance, o.checkLinearResidual, each, apply, [](unsigned, auto) {});
   }
 
   template <int K>
@@ -807,12 +858,26 @@ class ResidentEuler final : public DeviceEuler {
     finishPeriodicRows<Implicit>();
   }
 
+  template <int K, class Result>
+  void reportPerVolume(const double* residual, Result* result) {
+    const unsigned grid = blocks(o.points);
+    volumeResidualSquares<K, false><<<grid, threads, 0, stream>>>(o.points, residual, v.fullVolume, partial, result);
+    volumeResidualSquares<K, true><<<1, threads, 0, stream>>>(grid, residual, v.fullVolume, partial, result);
+  }
+
+  void reportScalars() {
+    scalarStats<<<o.scalars, threads, 0, stream>>>(o, v);
+    if (o.residualPerVolume && o.sa) reportPerVolume<1>(v.scalarRes, v.stats);
+    if (o.residualPerVolume && o.sst) reportPerVolume<2>(v.scalarRes, v.stats);
+  }
+
   template <bool Implicit>
   void advanceFlow() {
     const unsigned grid = blocks(o.points);
     advance<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
     reducePoints<D><<<grid, threads, 0, stream>>>(o, v.residual, v.rawDt, partial);
     finishReport<D><<<1, threads, 0, stream>>>(o, partial, grid, v.krylov, v.report);
+    if (o.residualPerVolume) reportPerVolume<N>(v.residual, v.report);
     if (!o.partitioned()) {
       if (Implicit && o.periodic)
         for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
@@ -841,7 +906,7 @@ class ResidentEuler final : public DeviceEuler {
         speciesResidual<<<grid, threads, 0, stream>>>(o, v);
         speciesUpdate<<<grid, threads, 0, stream>>>(o, v);
       }
-      if (!o.partitioned()) scalarStats<<<o.scalars, threads, 0, stream>>>(o, v);
+      if (!o.partitioned()) reportScalars();
     }
     if (!o.partitioned() && o.adaptive) {
       decideCfl<D><<<1, 1, 0, stream>>>(o, v.report, v.stats, v.adapt);
@@ -939,13 +1004,14 @@ class ResidentEuler final : public DeviceEuler {
       v.right = allocate<double>(fluxSize * N);
       v.diagonal = allocate<double>(matrixRows * N * N);
       v.inverse = allocate<double>(size * N);
-      v.increment = allocate<double>(o.amgx || o.steps > o.window ? size_t(o.nodes) * N : size);
+      v.increment = allocate<double>(o.amgx || o.checkLinearResidual || o.steps > o.window ? size_t(o.nodes) * N : size);
       // AmgX owns each enabled system's Krylov basis. Keep a shared vector
       // for true residuals and native workspace only for native SA/SST.
       const size_t nativeSize = o.amgx ? (o.amgxTurb ? 0 : size_t(o.points) * o.scalars) : size;
       basis = allocate<double>(std::max(size, nativeSize * (o.window + 1)));
       hessenberg = allocate<double>(size_t(o.window + 1) * o.window);
-      if (o.ilu) setupILU(mesh);
+      if (o.ilu) ilu.factors = allocate<double>(setupColors(mesh, ilu) * N * N);
+      if (o.luSgs != LuSgs::None) setupLUSGS(mesh);
       /*--- A direction only needs ghosts until its matrix product finishes.
        * Borrow the next column's prefix and reserve a tail for the last one. ---*/
       const size_t ghosts = size_t(o.nodes - o.points) * N;

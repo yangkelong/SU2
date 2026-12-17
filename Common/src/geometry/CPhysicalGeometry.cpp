@@ -26,6 +26,9 @@
  */
 
 #include "../../include/geometry/CPhysicalGeometry.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <sstream>
 #include "../../include/adt/CADTPointsOnlyClass.hpp"
 #include "../../include/toolboxes/printing_toolbox.hpp"
 #include "../../include/toolboxes/CLinearPartitioner.hpp"
@@ -7391,6 +7394,44 @@ void CPhysicalGeometry::SetColorGrid_Parallel(const CConfig* config) {
   /*--- Fill the necessary ParMETIS input data arrays. ---*/
 
   vector<real_t> tpwgts(size, 1.0 / size);
+
+  /*--- Optional unequal rank capacities on GPUs with different amounts of free
+   * memory. Rank zero supplies the list in MPI rank order. Defaults preserve
+   * the original ParMETIS target weights exactly. ---*/
+  if (config->GetCudaFlow()) {
+    int weighted = rank == MASTER_NODE && std::getenv("SU2_CUDA_RANK_WEIGHTS") != nullptr;
+    MPI_Bcast(&weighted, 1, MPI_INT, MASTER_NODE, comm);
+    if (weighted) {
+      vector<double> targets(size);
+      if (rank == MASTER_NODE) {
+        std::istringstream input(std::getenv("SU2_CUDA_RANK_WEIGHTS"));
+        double total = 0;
+        for (int i = 0; i < size; ++i) {
+          char separator;
+          if ((i && (!(input >> separator) || separator != ',')) || !(input >> targets[i]) ||
+              !std::isfinite(targets[i]) || targets[i] <= 0)
+            SU2_MPI::Error("SU2_CUDA_RANK_WEIGHTS requires one positive number per rank, separated by commas.",
+                           CURRENT_FUNCTION);
+          total += targets[i];
+        }
+        input >> std::ws;
+        if (!input.eof() || !std::isfinite(total))
+          SU2_MPI::Error("Invalid SU2_CUDA_RANK_WEIGHTS list or sum.", CURRENT_FUNCTION);
+        for (auto& target : targets) target /= total;
+      }
+      MPI_Bcast(targets.data(), size, MPI_DOUBLE, MASTER_NODE, comm);
+      for (int i = 0; i < size; ++i) {
+        tpwgts[i] = static_cast<real_t>(targets[i]);
+        if (tpwgts[i] <= 0)
+          SU2_MPI::Error("SU2_CUDA_RANK_WEIGHTS contains an unrepresentable weight.", CURRENT_FUNCTION);
+      }
+      if (rank == MASTER_NODE) {
+        cout << "CUDA ParMETIS target fractions:";
+        for (const auto weight : tpwgts) cout << " " << weight;
+        cout << endl;
+      }
+    }
+  }
 
   vector<idx_t> vtxdist(size + 1);
   vtxdist[0] = 0;

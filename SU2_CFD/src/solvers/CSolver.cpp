@@ -2146,6 +2146,42 @@ void CSolver::AdaptCFLNumber(CGeometry **geometry,
 
 }
 
+void CSolver::InitResidualPerVolume(const CConfig& config) {
+  const auto kind = config.GetKind_Solver();
+  if (kind != MAIN_SOLVER::EULER && kind != MAIN_SOLVER::NAVIER_STOKES && kind != MAIN_SOLVER::RANS) return;
+  const auto matches = [](const string& name) {
+    return name.find("RMS_") == 0 && name.find("_PER_VOLUME") != string::npos;
+  };
+  // A custom function can read a registered field that is not itself selected for output.
+  const auto& expressions = config.GetCustomOutputs();
+  const auto first = expressions.find("RMS_");
+  bool enabled = first != string::npos && expressions.find("_PER_VOLUME", first) != string::npos;
+  for (unsigned short i = 0; i < config.GetnHistoryOutput(); ++i) enabled |= matches(config.GetHistoryOutput_Field(i));
+  for (unsigned short i = 0; i < config.GetnScreenOutput(); ++i) enabled |= matches(config.GetScreenOutput_Field(i));
+  for (unsigned short i = 0; i < config.GetnConv_Field(); ++i) enabled |= matches(config.GetConv_Field(i));
+  if (enabled) Residual_RMS_PerVolume.resize(nVar, 0.0);
+}
+
+void CSolver::FinishResidualPerVolume(const CGeometry& geometry, const CConfig& config) {
+  if (geometry.GetMGLevel() != config.GetFinestMesh()) return;
+  BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+    auto& sums = Residual_RMS_PerVolume;
+    unsigned long count = geometry.GetnPointDomain();
+    if (config.GetComm_Level() == COMM_FULL) {
+      vector<su2double> global(nVar);
+      SU2_MPI::Allreduce(sums.data(), global.data(), nVar, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
+      sums.swap(global);
+      count = geometry.GetGlobal_nPointDomain();
+    }
+    for (auto& sum : sums) {
+      if (!count || !std::isfinite(SU2_TYPE::GetValue(sum)))
+        SU2_MPI::Error("Invalid control volume or non-finite RMS_RES_PER_VOLUME.", CURRENT_FUNCTION);
+      sum = sqrt(sum / count);
+    }
+  }
+  END_SU2_OMP_SAFE_GLOBAL_ACCESS
+}
+
 void CSolver::SetResidual_RMS(const CGeometry *geometry, const CConfig *config, bool force) {
   SU2_ZONE_SCOPED
 

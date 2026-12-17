@@ -304,7 +304,8 @@ __global__ void scalarStats(Options o, View<D> v) {
   if (!t) {
     if (o.steps && !k) {
       v.stats->linearSteps = v.krylov->iterations;
-      v.stats->linearResidual = v.krylov->relative;
+      v.stats->cflLinearResidual = v.krylov->relative;
+      v.stats->linearResidual = o.checkLinearResidual && !o.amgxTurb ? v.krylov->checkedRelative : v.krylov->relative;
       if (v.krylov->failed || !isfinite(v.krylov->relative)) atomicExch(&v.report->failed, 1);
     }
     if (!isfinite(sum[0])) atomicExch(&v.report->failed, 1);

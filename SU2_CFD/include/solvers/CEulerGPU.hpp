@@ -57,6 +57,7 @@ enum class Gradient { GreenGauss, LeastSquares, Weighted };
 enum class FluxScheme { Roe, Ausm, AusmUp, Hllc, Sw, Msw, Jst, JstKe };
 
 enum class RoeDissipation { Standard, FD, NTS, FDDucros, NTSDucros };
+enum class LuSgs { None, Multicolor, Level };
 
 struct Limiter {
   enum class Kind { None, VanAlbada, Venkat, Wang, Barth, R3, R4, R5, Sharp, Wall };
@@ -79,10 +80,15 @@ struct Options {
   double mach, mswAlpha, jst2, jst4, jstFix, jstStretch;
   unsigned points, edges, faces, monitors, steps, scalars, periodicPairs;
   int mpiComm, mpiRank;
+  bool compactAmgx;  // Disable AmgX buffer over-allocation.
+  unsigned char amgxAggregateSize;  // Aggregation target (2, 4 or 8), shared by flow and turbulence.
+  bool residualPerVolume;  // Optional absolute FV residual statistics.
+  bool checkLinearResidual;  // Re-evaluate b - A*dx after each native implicit solve.
   unsigned amgx;  // 0 native, 1 AmgX block Jacobi, 2 AmgX aggregation AMG
   bool amgxTurb;  // Use the same AmgX preconditioner for SA/SST transport.
   bool partitioned() const { return devices > 1 || amgx; }
   unsigned window;
+  LuSgs luSgs;
   bool ilu, adaptive;
   unsigned historyLength;
   double adapt[6];
@@ -109,15 +115,18 @@ struct CflStats {
 
 struct Report {
   CflStats cfl;
+  double volumeSquares[5];
   double rms[5], maximum[5], dtMin, dtMax, linearResidual;
+  double cflLinearResidual;  //!< Solver estimate, independent of optional true residual reporting.
   unsigned location[5], linearSteps;
   int failed;
 };
 
 struct ScalarReport {
+  double volumeSquares[8];
   double rms[8], maximum[8];
   unsigned location[8], linearSteps;
-  double linearResidual;
+  double linearResidual, cflLinearResidual;
 };
 
 struct Loads {

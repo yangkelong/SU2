@@ -88,12 +88,15 @@ class AmgxResources {
     const unsigned budget = refine ? o.steps / 2 : o.steps;
     std::ostringstream cfg;
     cfg.precision(17);
-    cfg << "config_version=2, solver(main)=FGMRES, main:norm=L2, main:use_scalar_norm=1,"
+    cfg << "config_version=2, ";
+    if (o.compactAmgx) cfg << "device_alloc_scaling_factor=0, ";
+    cfg << "solver(main)=FGMRES, main:norm=L2, main:use_scalar_norm=1,"
            "main:monitor_residual=1, main:convergence=RELATIVE_INI, main:max_iters=" << budget
         << ", main:gmres_n_restart=" << std::min<unsigned>(o.window, budget) << ", main:tolerance=" << o.tolerance;
     if (o.amgx == 2)
-      cfg << ", main:preconditioner(pc)=AMG, pc:algorithm=AGGREGATION, pc:selector=SIZE_2,"
-             "pc:smoother=BLOCK_JACOBI, pc:presweeps=1, pc:postsweeps=1, pc:max_iters=1,"
+      cfg << ", main:preconditioner(pc)=AMG, pc:algorithm=AGGREGATION, pc:selector="
+          << "SIZE_" << static_cast<unsigned>(o.amgxAggregateSize)
+          << ",pc:smoother=BLOCK_JACOBI, pc:presweeps=1, pc:postsweeps=1, pc:max_iters=1,"
              "pc:cycle=V, pc:coarse_solver=NOSOLVER, pc:min_coarse_rows=32, pc:max_levels=10";
     else
       cfg << ", main:preconditioner(pc)=BLOCK_JACOBI, pc:max_iters=1, pc:relaxation_factor=1";

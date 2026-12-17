@@ -106,6 +106,7 @@ __global__ void combinePartitions(Options o, const Report* reports, const Loads*
   r.dtMin = 1e30;
   r.linearSteps = reports[0].linearSteps;
   r.linearResidual = reports[0].linearResidual;
+  r.cflLinearResidual = reports[0].cflLinearResidual;
   ScalarReport scalar{};
   for (unsigned p = 0; p < o.devices; ++p) {
     const auto& a = reports[p];
@@ -116,6 +117,7 @@ __global__ void combinePartitions(Options o, const Report* reports, const Loads*
     r.failed |= a.failed;
     for (unsigned k = 0; k < o.scalars; ++k) {
       const auto& b = stats[p];
+      if (o.residualPerVolume && (o.sa || o.sst)) scalar.volumeSquares[k] += b.volumeSquares[k];
       scalar.rms[k] += (end - begin) * b.rms[k] * b.rms[k];
       if (b.maximum[k] > scalar.maximum[k]) {
         scalar.maximum[k] = b.maximum[k];
@@ -123,6 +125,7 @@ __global__ void combinePartitions(Options o, const Report* reports, const Loads*
       }
     }
     for (int k = 0; k < D + 2; ++k) {
+      if (o.residualPerVolume) r.volumeSquares[k] += a.volumeSquares[k];
       r.rms[k] += (end - begin) * a.rms[k] * a.rms[k];
       if (a.maximum[k] > r.maximum[k]) {
         r.maximum[k] = a.maximum[k];
@@ -136,6 +139,7 @@ __global__ void combinePartitions(Options o, const Report* reports, const Loads*
     for (unsigned k = 0; k < o.scalars; ++k) scalar.rms[k] = sqrt(scalar.rms[k] / o.points);
     scalar.linearSteps = stats[0].linearSteps;
     scalar.linearResidual = stats[0].linearResidual;
+    scalar.cflLinearResidual = stats[0].cflLinearResidual;
     *extra = scalar;
   }
 }
@@ -703,7 +707,7 @@ class PartitionedEuler final : public DeviceEuler {
     auto sum = [&](unsigned count, auto field) {
       reducePeers<false>(count, [&](Solver& local) { return field(local.template system<K>()); });
     };
-    solveFGMRES(global.steps, global.window, global.tolerance, vectors, apply, sum);
+    solveFGMRES(global.steps, global.window, global.tolerance, global.checkLinearResidual, vectors, apply, sum);
   }
 
   template <int K>
@@ -733,7 +737,7 @@ class PartitionedEuler final : public DeviceEuler {
         });
       }
     each([](unsigned, Solver& part) {
-      scalarStats<<<K, threads, 0, part.stream>>>(part.o, part.v);
+      part.reportScalars();
       if constexpr (K == 2) {
         auto owned = part.o;
         owned.nodes = owned.points;

@@ -98,6 +98,12 @@ protected:
   su2double Max_CFL_Local;  /*!< \brief Maximum value of the CFL across all the control volumes. */
   su2double Min_CFL_Local;  /*!< \brief Minimum value of the CFL across all the control volumes. */
   su2double Avg_CFL_Local;  /*!< \brief Average value of the CFL across all the control volumes. */
+  vector<su2double> Residual_RMS_PerVolume;  //!< Optional absolute RMS of local FV defects divided by cell volume.
+  /// Allocate per-equation statistics only for requested compressible finite-volume outputs.
+  void InitResidualPerVolume(const CConfig& config);
+  /// Reduce owned-node squares on the finest active mesh and convert them to absolute RMS values.
+  void FinishResidualPerVolume(const CGeometry& geometry, const CConfig& config);
+
   vector<su2double> Residual_RMS;      /*!< \brief Vector with the mean residual for each variable. */
   vector<su2double> Residual_Max;      /*!< \brief Vector with the maximal residual for each variable. */
   vector<su2double> Residual_BGS;      /*!< \brief Vector with the mean residual for each variable for BGS subiterations. */
@@ -477,6 +483,11 @@ public:
    * \return Value of the biggest residual for the variable in the position <i>val_var</i>.
    */
   inline su2double GetRes_RMS(unsigned short val_var) const { return Residual_RMS[val_var]; }
+
+  /// Whether the current solver accumulates residuals per control volume.
+  inline bool HasResidualPerVolume() const { return !Residual_RMS_PerVolume.empty(); }
+  /// Absolute RMS for equation var. Requires HasResidualPerVolume() and a completed reduction.
+  inline su2double GetResRMSPerVolume(unsigned short var) const { return Residual_RMS_PerVolume[var]; }
 
   /*!
    * \brief Get the maximal residual, this is useful for the convergence history.
@@ -4466,16 +4477,31 @@ protected:
     }
   }
 
+  /*! \brief Accumulate the constrained FV defect, including the physical time term, in a thread-local sum.
+   * Invalid effective volumes propagate to the final reduction. The pseudo-time diagonal is excluded. */
+  inline void AccumulateResidualPerVolume(const CGeometry* geometry, unsigned long point, unsigned short var,
+                                          const su2double& residual, su2double* sum) const {
+    if (!HasResidualPerVolume()) return;
+    const su2double volume = geometry->nodes->GetVolume(point) + geometry->nodes->GetPeriodicVolume(point);
+    if (!(volume > 0) || !std::isfinite(SU2_TYPE::GetValue(volume))) {
+      sum[var] = std::numeric_limits<double>::infinity();
+      return;
+    }
+    const su2double value = residual / volume;
+    sum[var] += value * value;
+  }
+
   /*!
    * \brief "Add" local residual variables of all threads to compute global residual variables.
    */
   inline void ResidualReductions_FromAllThreads(const CGeometry* geometry, const CConfig* config, const su2double* resRMS, const su2double* resMax,
-                                                const unsigned long* idxMax){
+                                                const unsigned long* idxMax, const su2double* perVolume = nullptr){
     SetResToZero();
 
     SU2_OMP_CRITICAL
     for (unsigned short iVar = 0; iVar < nVar; iVar++) {
       Residual_RMS[iVar] += resRMS[iVar];
+      if (perVolume && HasResidualPerVolume()) Residual_RMS_PerVolume[iVar] += perVolume[iVar];
       AddRes_Max(iVar, resMax[iVar], geometry->nodes->GetGlobalIndex(idxMax[iVar]), geometry->nodes->GetCoord(idxMax[iVar]));
     }
     END_SU2_OMP_CRITICAL
@@ -4483,6 +4509,7 @@ protected:
 
     /*--- Compute the root mean square residual ---*/
     SetResidual_RMS(geometry, config);
+    if (perVolume && HasResidualPerVolume()) FinishResidualPerVolume(*geometry, *config);
   }
 
   /*!
@@ -4491,6 +4518,7 @@ protected:
   inline void SetResToZero() {
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
       for (auto& r : Residual_RMS) r = 0;
+      for (auto& r : Residual_RMS_PerVolume) r = 0;
       for (auto& r : Residual_Max) r = 0;
       for (auto& p : Point_Max) p = 0;
     }

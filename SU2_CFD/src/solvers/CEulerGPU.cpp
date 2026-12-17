@@ -99,10 +99,11 @@ void CheckOptions(const CConfig* c) {
     const auto prec = c->GetKind_Linear_Solver_Prec();
     const auto steps = c->GetLinear_Solver_Iter();
     const auto window = solver == RESTARTED_FGMRES ? std::min(steps, c->GetLinear_Solver_Restart_Frequency()) : steps;
-    if ((solver != FGMRES && solver != RESTARTED_FGMRES) || (prec != JACOBI && prec != ILU) ||
+    if ((solver != FGMRES && solver != RESTARTED_FGMRES) ||
+        (prec != JACOBI && prec != ILU && prec != LU_SGS) ||
         c->GetKind_Linear_Solver_Inner() != LINEAR_SOLVER_INNER::NONE)
-      SU2_MPI::Error("Implicit CUDA_FLOW requires FGMRES or RESTARTED_FGMRES, JACOBI or ILU(0), no inner solver.",
-                     CURRENT_FUNCTION);
+      SU2_MPI::Error("Implicit CUDA_FLOW requires FGMRES or RESTARTED_FGMRES, JACOBI, ILU(0) or LU-SGS, "
+                     "no inner solver.", CURRENT_FUNCTION);
     if (!window || window > 1000 || steps > USHRT_MAX)
       SU2_MPI::Error("CUDA_FLOW needs 1-65535 linear iterations and a Krylov subspace of 1-1000 vectors.",
                      CURRENT_FUNCTION);
@@ -227,7 +228,16 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   o.steps = config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT ? config->GetLinear_Solver_Iter() : 0;
   const bool restarted = config->GetKind_Linear_Solver() == RESTARTED_FGMRES;
   o.window = restarted ? std::min<unsigned long>(o.steps, config->GetLinear_Solver_Restart_Frequency()) : o.steps;
-  o.ilu = o.steps && config->GetKind_Linear_Solver_Prec() == ILU;
+  const auto precision = config->GetKind_Linear_Solver_Prec();
+  o.ilu = o.steps && precision == ILU;
+  o.luSgs = o.steps && precision == LU_SGS ? su2gpu::LuSgs::Multicolor : su2gpu::LuSgs::None;
+  if (const char* requested = std::getenv("SU2_CUDA_LU_SGS")) {
+    const std::string mode(requested);
+    if (mode != "MULTICOLOR" && mode != "LEVEL")
+      SU2_MPI::Error("SU2_CUDA_LU_SGS must be MULTICOLOR or LEVEL.", CURRENT_FUNCTION);
+    if (o.luSgs != su2gpu::LuSgs::None)
+      o.luSgs = mode == "LEVEL" ? su2gpu::LuSgs::Level : su2gpu::LuSgs::Multicolor;
+  }
   o.devices = 1;
   if (const char* count = std::getenv("SU2_CUDA_GPUS")) {
     char* end = nullptr;
@@ -243,8 +253,29 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     if (std::string(requested) == "JACOBI") o.amgx = 1;
     else if (std::string(requested) == "AMG") o.amgx = 2;
     else SU2_MPI::Error("SU2_CUDA_AMGX must be JACOBI or AMG.", CURRENT_FUNCTION);
-    if (!o.steps || o.ilu || inc || o.devices != 1 || config->GetKind_Species_Model() != SPECIES_MODEL::NONE)
+    if (!o.steps || o.ilu || o.luSgs != su2gpu::LuSgs::None || inc || o.devices != 1 ||
+        config->GetKind_Species_Model() != SPECIES_MODEL::NONE)
       SU2_MPI::Error("AmgX requires implicit compressible flow, JACOBI and one GPU per process.", CURRENT_FUNCTION);
+  }
+  if (const char* profile = std::getenv("SU2_CUDA_AMGX_PROFILE")) {
+    if (o.amgx != 2 || (std::string(profile) != "DEFAULT" && std::string(profile) != "COMPACT"))
+      SU2_MPI::Error("SU2_CUDA_AMGX_PROFILE accepts DEFAULT or COMPACT and requires SU2_CUDA_AMGX=AMG.",
+                     CURRENT_FUNCTION);
+    o.compactAmgx = std::string(profile) == "COMPACT";
+  }
+  o.amgxAggregateSize = o.compactAmgx ? 8 : 2;
+  if (const char* selector = std::getenv("SU2_CUDA_AMGX_SELECTOR")) {
+    const std::string value(selector);
+    if (o.amgx != 2 || (value != "SIZE_2" && value != "SIZE_4" && value != "SIZE_8"))
+      SU2_MPI::Error("SU2_CUDA_AMGX_SELECTOR accepts SIZE_2, SIZE_4 or SIZE_8 and requires SU2_CUDA_AMGX=AMG.",
+                     CURRENT_FUNCTION);
+    o.amgxAggregateSize = value == "SIZE_2" ? 2 : (value == "SIZE_4" ? 4 : 8);
+  }
+  o.checkLinearResidual = false;
+  if (const char* check = std::getenv("SU2_CUDA_TRUE_RESIDUAL")) {
+    if (std::string(check) != "0" && std::string(check) != "1")
+      SU2_MPI::Error("SU2_CUDA_TRUE_RESIDUAL accepts 0 or 1.", CURRENT_FUNCTION);
+    o.checkLinearResidual = o.steps && std::string(check) == "1";
   }
   o.amgxTurb = o.amgx && turb;
   if (const char* requested = std::getenv("SU2_CUDA_AMGX_TURB")) {
@@ -255,11 +286,26 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     o.amgxTurb = false;
   }
 #ifdef HAVE_MPI
-  unsigned backend = o.amgx, turbBackend = o.amgxTurb;
+  unsigned backend = o.amgx, turbBackend = o.amgxTurb, luSgs = static_cast<unsigned>(o.luSgs);
   MPI_Bcast(&backend, 1, MPI_UNSIGNED, 0, SU2_MPI::GetComm());
   MPI_Bcast(&turbBackend, 1, MPI_UNSIGNED, 0, SU2_MPI::GetComm());
+  MPI_Bcast(&luSgs, 1, MPI_UNSIGNED, 0, SU2_MPI::GetComm());
   if (backend != o.amgx) SU2_MPI::Error("Inconsistent SU2_CUDA_AMGX across ranks.", CURRENT_FUNCTION);
   if (turbBackend != o.amgxTurb) SU2_MPI::Error("Inconsistent SU2_CUDA_AMGX_TURB across ranks.", CURRENT_FUNCTION);
+  if (luSgs != static_cast<unsigned>(o.luSgs))
+    SU2_MPI::Error("Inconsistent SU2_CUDA_LU_SGS across ranks.", CURRENT_FUNCTION);
+  int compactAmgx = o.compactAmgx;
+  MPI_Bcast(&compactAmgx, 1, MPI_INT, 0, SU2_MPI::GetComm());
+  if (compactAmgx != o.compactAmgx)
+    SU2_MPI::Error("Inconsistent SU2_CUDA_AMGX_PROFILE across ranks.", CURRENT_FUNCTION);
+  unsigned aggregateSize = o.amgxAggregateSize;
+  MPI_Bcast(&aggregateSize, 1, MPI_UNSIGNED, 0, SU2_MPI::GetComm());
+  if (aggregateSize != o.amgxAggregateSize)
+    SU2_MPI::Error("Inconsistent SU2_CUDA_AMGX_SELECTOR across ranks.", CURRENT_FUNCTION);
+  int checkResidual = o.checkLinearResidual;
+  MPI_Bcast(&checkResidual, 1, MPI_INT, 0, SU2_MPI::GetComm());
+  if (checkResidual != o.checkLinearResidual)
+    SU2_MPI::Error("Inconsistent SU2_CUDA_TRUE_RESIDUAL across ranks.", CURRENT_FUNCTION);
   su2gpu::MpiMesh partition(geometry, distributed || o.amgx);
   if (distributed) {
     if (o.devices > 1) SU2_MPI::Error("Use SU2_CUDA_GPUS=1 per MPI rank.", CURRENT_FUNCTION);
@@ -319,6 +365,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   o.maxUpdate = config->GetMaxUpdateFractionFlow();
   o.tolerance = config->GetLinear_Solver_Error();
   o.epsilon = EPS;
+  o.residualPerVolume = flow.HasResidualPerVolume();
   o.rhoInf = flow.GetDensity_Inf();
   o.pInf = flow.GetPressure_Inf();
   for (unsigned d = 0; d < dim; ++d) o.velInf[d] = flow.GetVelocity_Inf(d);
@@ -687,7 +734,12 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   device = su2gpu::MakeEuler(dim, mesh, o, initial);
   if (!device) SU2_MPI::Error("Insufficient visible CUDA devices or unsupported partition.", CURRENT_FUNCTION);
   if (SU2_MPI::GetRank() != MASTER_NODE) return;
+  if (o.checkLinearResidual) std::cout << "CUDA true linear residual check enabled" << std::endl;
   if (o.amgx) {
+    if (o.amgx == 2)
+      std::cout << "CUDA AmgX " << (o.compactAmgx ? "COMPACT" : "DEFAULT") << ": SIZE_"
+                << static_cast<unsigned>(o.amgxAggregateSize) << ", device_alloc_scaling_factor="
+                << (o.compactAmgx ? "0" : "default") << std::endl;
     const char* preconditioner = o.amgx == 2 ? "AMG" : "block Jacobi";
     std::cout << "CUDA AmgX flow FGMRES/" << preconditioner;
     if (turb) {
@@ -708,8 +760,16 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
             << (inc ? "FDS" : fluxNames[static_cast<unsigned>(o.scheme)]) << ", "
             << (o.steps ? (restarted ? "implicit RESTARTED_FGMRES" : "implicit FGMRES") : "explicit");
   if (o.steps) {
-    std::cout << (o.amgx == 2 ? "/AmgX AMG" : o.ilu ? (o.devices > 1 ? "/partition block-Jacobi ILU(0)" : "/ILU(0)") : "/Jacobi")
-              << ", window " << o.window << ", max " << o.steps;
+    if (o.amgx == 2)
+      std::cout << "/AmgX AMG";
+    else if (o.ilu)
+      std::cout << (o.devices > 1 ? "/partition block-Jacobi ILU(0)" : "/ILU(0)");
+    else if (o.luSgs != su2gpu::LuSgs::None)
+      std::cout << (o.devices > 1 ? "/partition block-Jacobi LU-SGS(" : "/LU-SGS(")
+                << (o.luSgs == su2gpu::LuSgs::Level ? "LEVEL)" : "MULTICOLOR)");
+    else
+      std::cout << "/Jacobi";
+    std::cout << ", window " << o.window << ", max " << o.steps;
   }
   if (o.adaptive) std::cout << ", adaptive CFL";
   std::cout << (o.muscl ? ", MUSCL" : "")
@@ -741,6 +801,12 @@ void CEulerGPU::Step() {
     auto& solver = k < nf ? flow : *aux;
     const unsigned v = k < nf ? k : k - nf;
     solver.Residual_RMS[v] = k < nf ? r.rms[v] : extra.rms[v];
+    if (solver.HasResidualPerVolume()) {
+      const double squares = k < nf ? r.volumeSquares[v] : extra.volumeSquares[v];
+      if (!std::isfinite(squares))
+        SU2_MPI::Error("Invalid control volume or non-finite CUDA RMS_RES_PER_VOLUME.", CURRENT_FUNCTION);
+      solver.Residual_RMS_PerVolume[v] = std::sqrt(squares / geometry->GetGlobal_nPointDomain());
+    }
     solver.Residual_Max[v] = k < nf ? r.maximum[v] : extra.maximum[v];
     solver.Point_Max[v] = static_cast<unsigned long>(maxima[k][0]);
     for (unsigned d = 0; d < geometry->GetnDim(); ++d) solver.Point_Max_Coord(v,d) = maxima[k][d+1];

@@ -16,7 +16,7 @@ namespace su2gpu {
 struct KrylovData {
   static constexpr unsigned maxSteps = 1000;  // Same subspace limit as CPU SU2.
   unsigned iterations, cycle;
-  double relative;
+  double relative, checkedRelative;  //!< Keep the Krylov estimate intact for adaptive CFL.
   int failed;
   bool done;
 
@@ -178,13 +178,27 @@ static __global__ void update(unsigned long size, const double* directions, doub
     increment[j] = combination(size, j, data->cycle, directions, data->g, increment[j], false);
 }
 
+// An early-exit flag suppresses all subsequent matrix products. Clear it
+// for this one final multiplication without touching the actual increment.
+static __global__ void beginCheck(KrylovData* data) {
+  data->done = false;
+  data->squared = 0.0;
+}
+
+static __global__ void finishCheck(KrylovData* data) {
+  const double norm = sqrt(data->squared);
+  data->checkedRelative = data->norm0 > 0.0 ? norm / data->norm0 : norm;
+  data->failed |= !isfinite(data->checkedRelative);
+  data->done = true;
+}
+
 }  // namespace fgmres
 
 /*--- Both single-device graph capture and partitioned execution use the
  * same Arnoldi recurrence. apply(i, true) multiplies the accumulated solution
  * without preconditioning it, including the halo exchange at each restart. ---*/
 template <class Each, class Apply, class Sum>
-void solveFGMRES(unsigned steps, unsigned window, double tol, Each each, Apply apply, Sum sum) {
+void solveFGMRES(unsigned steps, unsigned window, double tol, bool check, Each each, Apply apply, Sum sum) {
   constexpr unsigned t = fgmres::threads;
   each([](KrylovSystem s) {
     gpuErrChk(cudaMemsetAsync(s.data, 0, sizeof(KrylovData), s.stream));
@@ -237,6 +251,16 @@ void solveFGMRES(unsigned steps, unsigned window, double tol, Each each, Apply a
       fgmres::update<<<s.grid, t, 0, s.stream>>>(s.size, s.directions, s.increment, s.data);
     });
     remaining -= length;
+  }
+  if (check) {
+    each([](KrylovSystem s) { fgmres::beginCheck<<<1, 1, 0, s.stream>>>(s.data); });
+    apply(0, true);
+    each([](KrylovSystem s) {
+      fgmres::residual<<<s.grid, t, 0, s.stream>>>(s.size, s.rhs, s.basis, s.basis, s.data);
+      fgmres::dot<<<s.grid, t, 0, s.stream>>>(s.size, s.basis, s.basis, &s.data->squared, s.data);
+    });
+    sum(1, [](KrylovSystem s) { return &s.data->squared; });
+    each([](KrylovSystem s) { fgmres::finishCheck<<<1, 1, 0, s.stream>>>(s.data); });
   }
   gpuErrChk(cudaPeekAtLastError());
 }

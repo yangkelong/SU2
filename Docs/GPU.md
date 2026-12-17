@@ -48,7 +48,7 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 
 | 物理模型 | GPU 上的离散与推进 | 边界和示例 |
 | --- | --- | --- |
-| 可压缩无黏流 `EULER` | 六种迎风或两种中心格式，显式 Euler 或隐式 Euler。隐式用普通或重启 FGMRES，块 Jacobi 或 ILU(0)，无嵌套求解 | 滑移壁、对称、远场、总状态或质量流量入口、静压出口和超声速进出口。支持定常和非定常的多对平移或旋转周期面。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
+| 可压缩无黏流 `EULER` | 六种迎风或两种中心格式，显式 Euler 或隐式 Euler。隐式用普通或重启 FGMRES，块 Jacobi、ILU(0) 或分块 LU-SGS，无嵌套求解 | 滑移壁、对称、远场、总状态或质量流量入口、静压出口和超声速进出口。支持定常和非定常的多对平移或旋转周期面。[二维翼型](../QuickStart/inv_NACA0012_cuda.cfg) 和 [三维箱体](../QuickStart/euler_box_cuda.cfg) |
 | 不可压缩无黏流 `INC_EULER` | 常密度、人工可压缩法，`KIND_INCOMP_SYSTEM= DENSITY_BASED`，一阶 FDS，显式 Euler，关闭能量方程 | 滑移壁、对称、远场。[不可压缩箱体](../QuickStart/inc_euler_box_cuda.cfg) |
 | 可压缩层流 `NAVIER_STOKES` | 六种迎风或两种中心格式，Green–Gauss 或加权最小二乘原始变量梯度，边方向修正、牛顿黏性应力和傅里叶热传导，显式或隐式 Euler | 对称面、滑移壁、光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。支持定常和非定常的多对平移或旋转周期面。[黏性箱体](../QuickStart/navier_stokes_box_cuda.cfg) |
 | 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 对称面、滑移壁、光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。支持定常和非定常的多对平移或旋转周期面。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
@@ -173,7 +173,14 @@ mpiexec -n 2 python3 TestCases/su2_gpu_rank.py --cpus 0,1 --gpus 0,1 -- \
 - 使用 MPI_DIRECT 时，启动器保持各进程可见的 GPU 顺序一致，SU2 按节点内进程号选卡并检查 UUID。若调度器已限定每进程仅一张 GPU，启动器保留分配范围，并默认设置 `MPIR_CVAR_CH4_IPC_GPU_P2P_THRESHOLD=2147483647`，避免 MPICH 4.3.2 访问掩码以外的 CUDA IPC 设备。可预先设定该变量覆盖默认值。
 - `SU2_CUDA_PARTITION` 只控制下节的单进程分区。MPI 模式下让 `SU2_CUDA_GPUS` 保持 1 或不设置。多节点未验证。CPU 组装的混合线性求解路径、不可压缩和组分输运仍限单进程。
 - 正确性回归使用 `python3 TestCases/cuda_mpi_regression.py /path/to/mpi/SU2_CFD --serial /path/to/original/SU2_CFD --mpiexec mpiexec.mpich --gpus 1 2 4 6 --extended`。在同一节点比较 CPU、原单进程 GPU 和 MPI 的非计时历史列及按坐标匹配的重启场。分区 ILU 的线性步数可变，单独核对线性收敛容差。
+- 可压缩流可选 [首步归一化的单位体积残差](ResidualPerVolume.md)。将 `RMS_RES_PER_VOLUME` 加入 `HISTORY_OUTPUT`，双时间步在每个物理步重新取首个内迭代作参考。
 - 选择 `HISTORY_OUTPUT=(ITER,FLOW_ITER_TIME,RMS_RES)` 可记录每步最慢进程的求解时间。计时前同步，区间包含 GPU 计算和求解内通信，排除初始化、监控与写文件。强扩展统计应使用各步 `FlowIterTime(s)` 的和。
+
+### 不同显存容量的 MPI 分区
+
+启用 `CUDA_FLOW` 并使用 ParMETIS 划分有限体积网格时，默认各进程等权。可在 MPI 第 0 进程的环境中设置 `SU2_CUDA_RANK_WEIGHTS=60,40`，为两张卡请求 60% 和 40% 的图负载。权重按全局 MPI 进程编号依次给出，每项须为有限正数，个数必须与进程数一致。第 0 进程归一化后广播，各进程从同一目标划分图。用 `cuda_preconditioners.py` 时传入 `--counts 2 --weights 60 40`。
+
+目标负载使用 SU2 对点和边的组合权重。实际拥有的点数以 `CUDA MPI rank` 日志为准。幽灵层、矩阵格式与多重网格层次会额外占用显存。该选项不探测可用容量，也不保证显存充足。改变权重会改变分区边界及分区局部预条件器，性能结果应与等权结果分开列出。
 
 ### AmgX 分布式流动与湍流方程求解
 
@@ -189,9 +196,11 @@ unset SU2_CUDA_AMGX SU2_CUDA_COMM
 
 | 选择方式 | 隐式流动方程 | SA 和 SST 输运方程 |
 | --- | --- | --- |
-| 不设置 `SU2_CUDA_AMGX` | 原生 FGMRES 或重启 FGMRES，Jacobi 或 ILU(0) | 原生求解器 |
+| 不设置 `SU2_CUDA_AMGX` | 原生 FGMRES 或重启 FGMRES，Jacobi、ILU(0) 或分块 LU-SGS | 原生求解器 |
 | `SU2_CUDA_AMGX=JACOBI` | AmgX FGMRES，块 Jacobi | AmgX FGMRES，块 Jacobi |
 | `SU2_CUDA_AMGX=AMG` | AmgX FGMRES，聚合 AMG 的 V 循环，块 Jacobi 平滑 | AmgX FGMRES，聚合 AMG |
+| 另设 `SU2_CUDA_AMGX_PROFILE=COMPACT` | 关闭 AmgX 设备缓冲区额外预留，默认使用 SIZE_8 | 同步应用于 AmgX 湍流求解 |
+| 另设 `SU2_CUDA_AMGX_SELECTOR=SIZE_2`、`SIZE_4` 或 `SIZE_8` | 仅覆盖聚合大小，保留当前显存分配策略 | 同步应用于 AmgX 湍流求解 |
 | 另设 `SU2_CUDA_AMGX_TURB=NATIVE` | 保持所选 AmgX 后端 | 原生 FGMRES，Jacobi |
 
 AmgX 模式需要 `TIME_DISCRE_FLOW=EULER_IMPLICIT`、`LINEAR_SOLVER_PREC=JACOBI`、`LINEAR_SOLVER=FGMRES` 或 `RESTARTED_FGMRES`。环境变量决定流动和输运块的实际预条件器。迭代上限、重启窗口与容差来自 SU2 配置。在线性迭代数耗尽时保留当前近似解，检查历史列 `LinSolRes` 和 `LinSolResTurb` 确认是否达到目标。库报错或发散会中止。单进程多卡、不可压缩和组分输运不能启用本选项。
@@ -199,6 +208,16 @@ AmgX 模式需要 `TIME_DISCRE_FLOW=EULER_IMPLICIT`、`LINEAR_SOLVER_PREC=JACOBI
 [适配代码](../SU2_CFD/src/solvers/su2_amgx.cuh)使用双精度块 CSR，流动方程二维为 4×4，三维为 5×5。SA 为 1×1，SST 为 2×2。两个系统复用通信域、AmgX 资源和分区索引，各自持有矩阵、向量、求解器和预条件器。按每个进程的拥有行数做前缀和，把邻点映射到全局列号。稀疏结构只上传一次，GPU 每步按壁面和周期约束打包矩阵值，更新系数并重新建立预条件器。每次解出增量后用 SU2 的分布式算子独立复算 `||b − AΔU||₂ / ||b||₂`，历史输出是该值的十进对数。零右端使用绝对残差。
 
 当前需要额外的块矩阵和 AmgX 工作区。AmgX 仅负责隐式线性系统，通量、湍流源项和物理更新仍由 SU2 的 GPU 内核完成。AmgX 调用和复算残差的成本均在迭代计时内。
+
+仅在 `SU2_CUDA_AMGX=AMG` 时可设置 `SU2_CUDA_AMGX_PROFILE` 和 `SU2_CUDA_AMGX_SELECTOR`。省略 PROFILE 或指定 `DEFAULT` 使用库的默认分配策略，默认聚合为 SIZE_2。`COMPACT` 设置 `device_alloc_scaling_factor=0`，默认聚合为 SIZE_8。显式 SELECTOR 优先，例如设置 `SU2_CUDA_AMGX_PROFILE=COMPACT SU2_CUDA_AMGX_SELECTOR=SIZE_4` 可关闭额外预留并使用 SIZE_4。所有 MPI 进程的分配策略和实际聚合大小须一致。聚合改变会影响粗网格、迭代次数和峰值显存。此选项不能单独保证消除显存不足。
+
+**千万节点复测条件**　使用以 `-DUSE_CUDAMALLOCASYNC` 编译的独立 AmgX 2.5.0 库，配合 `COMPACT`，多卡设置 `SU2_CUDA_COMM=NCCL` 与 `SU2_CUDA_AMGX_COMM=MPI`，后者为 AmgX 内部的主机缓冲通信。此编译开关由 AmgX 控制，SU2 的配置不会自动切换库。当前机器上异步分配库配合 AmgX MPI_DIRECT 的双卡小网格复现了段错误。默认分配库与 MPI_DIRECT 在小网格、百万节点测试通过。以下命令假设已经选择异步分配版本的库并正确设置 MPI 路径。
+
+```bash
+python3 TestCases/cuda_preconditioners.py ./build/SU2_CFD/src/SU2_CFD ./amgx-10m \
+  --methods amg --amgx-compact --transport NCCL --grids 10M --steps 40 --target 0.4 \
+  --counts 2 --ids 5 4 --cpus 42 43 --weights 82 18
+```
 
 - `SU2_CUDA_AMGX_COMM=MPI_DIRECT` 选择 AmgX 库内的 CUDA-aware MPI，`MPI` 选择主机缓冲。省略时仅在 `SU2_CUDA_COMM=MPI_DIRECT` 下自动启用前者。可显式组合 SU2 的 NCCL 和 AmgX 的 MPI_DIRECT。
 - 当前 AmgX 的双精度 RELATIVE_INI 判据存在 1e-12 的提前收敛阈值。若 `LINEAR_SOLVER_ERROR < 1e-12` 且线性迭代上限至少为 2，先按全局右端范数进行二次幂缩放，避免极小输运残差触发 AmgX 的绝对停机阈值。第一轮完成后，从其解重新计算残差，第二轮沿用同一预条件器，求解结束后撤销缩放。每轮预算为总上限的一半向下取整，历史记录两轮迭代数之和及最终真实残差。较松容差仍使用单轮。全局范数收敛不能保证近壁 ω 的逐点相对误差。
@@ -270,7 +289,7 @@ unset SU2_CUDA_GPUS
 | `MUSCL_TURB= YES` | SA、SST 的 `SCALAR_UPWIND` 重构。`SLOPE_LIMITER_TURB` 与流动方程的选项相同，可独立选择。组分输运仍为一阶 |
 | `NUM_METHOD_GRAD` | 常规梯度可选 `GREEN_GAUSS`、`WEIGHTED_LEAST_SQUARES` |
 | `NUM_METHOD_GRAD_RECON` | 迎风格式重构可另选 `LEAST_SQUARES`、`WEIGHTED_LEAST_SQUARES` 或 `GREEN_GAUSS`。支持 `MUSCL_KAPPA_FLOW` 和 `MUSCL_KAPPA_TURB`，不开启重构渐增 |
-| `TIME_DISCRE_FLOW= EULER_IMPLICIT` | RANS 同时设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。`FGMRES` 或 `RESTARTED_FGMRES` 配合 `JACOBI` 或 `ILU`，无内层求解器 |
+| `TIME_DISCRE_FLOW= EULER_IMPLICIT` | RANS 同时设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。`FGMRES` 或 `RESTARTED_FGMRES` 配合 `JACOBI`、`ILU` 或 `LU_SGS`，无内层求解器 |
 | `HISTORY_OUTPUT= (ITER, FLOW_ITER_TIME, RMS_RES, LINSOL, AERO_COEFF)` | 同时检查流动和湍流两次求解的迭代数、相对残差以及整步时间 |
 
 [限制器选项表](GPU_Coverage.md#muscl-限制器)列出了每种方法的作用。例如，可对流动方程和 SST 使用不同的限制器。
@@ -332,6 +351,37 @@ LINEAR_SOLVER_ILU_FILL_IN= 0
 - `FGMRES` 的窗口等于总迭代上限。`RESTARTED_FGMRES` 取重启频率与总上限中的较小值，重启时用累计解重新计算 `b − Ax`。有效窗口为 1～1000，重启总上限 65535。提前收敛后内核跳过有效计算，仍有图调度及多卡通信开销。建议按需要设置上限。
 - [ILU(0)](../SU2_CFD/src/solvers/su2_ilu.cuh) 在初始化阶段由 CPU 建立局部稀疏结构并着色。GPU 每次组装后进行数值分解、前代和回代。多卡采用无重叠的分区块 Jacobi，每卡仅分解本地子矩阵。矩阵向量乘法保留跨区耦合。不同着色或分区的线性步数可不同，比较时需检查线性收敛阈值和物理量。正填充级数和全局跨分区消元尚未实现。
 - 双向平移以及扇区旋转与轴向平移相交的回归见 [多对周期测试](../TestCases/cuda_multi_periodic_regression.py)。匹配点按配置顺序逐对处理，周期供体与普通邻点使用独立的交换索引。
+
+### 常驻分块 LU-SGS
+
+在隐式 `CUDA_FLOW` 中设置 `LINEAR_SOLVER_PREC= LU_SGS`，可搭配 `FGMRES` 或 `RESTARTED_FGMRES`。RANS 还需设置 `TIME_DISCRE_TURB= EULER_IMPLICIT`。使用原生求解器时不设置 `SU2_CUDA_AMGX`。
+
+| 环境变量 | 执行顺序 |
+| --- | --- |
+| `SU2_CUDA_LU_SGS=MULTICOLOR`（默认） | 在分区内复用 ILU 的图着色，按颜色前代，按逆序回代。重排行会改变预条件器 |
+| `SU2_CUDA_LU_SGS=LEVEL` | 对本地编号的下三角与上三角分别计算依赖层。保持原行序的代数结果，深度大的网格将启动更多内核 |
+| `SU2_CUDA_TRUE_RESIDUAL=1` | 解出增量后重新计算 `‖b−AΔx‖₂/‖b‖₂`，右端为零时记录绝对范数。检查包括通信并计入迭代时间。原生求解器保留迭代估算值判断 Krylov 停止和自适应 CFL，复算值用于历史输出 |
+
+[LU-SGS 内核](../SU2_CFD/src/solvers/su2_lusgs.cuh)以原始对角块 D、下三角 L、上三角 U 顺序求解 `(D+L)y=r` 和 `(D+U)z=Dy`。复用边矩阵和边界行约束，流动块为 4×4 或 5×5，SA 为 1×1，SST 为 2×2。单进程多卡和每进程一卡均采用分区块 Jacobi 组合，每张卡独立完成前后代，跨区耦合留在分布式 FGMRES 的矩阵向量乘中。构建求解器时只做一次符号调度，MPI 日志仅显示第 0 分区的层数。
+
+从仓库根目录运行下列检查。将 GPU 编号、CPU 亲和性及可执行文件路径换成实际环境值。
+
+- 已有 `CUDA_VISIBLE_DEVICES` 时，`--ids` 用从零开始的逻辑位置。比如可见列表为 `5,4` 时，`--ids 0 --counts 1` 选择列表中的第一张卡。空列表、重复编号和越界请求会在启动前报错。未设置可见列表时可指定设备编号或 UUID。
+- 默认每进程一卡。使用 `--local` 时，一个进程驱动多卡，只需要一个 CPU 编号。默认跳过不支持的单进程多卡 AmgX 组合，手动要求该组合会报错。`command.json` 分别记录进程数和卡数。
+- `--amgx-profile`、`--amgx-selector`、`--amgx-comm` 优先于对应的 `SU2_CUDA_AMGX_*` 环境变量。`--amgx-compact` 等价于 `--amgx-profile COMPACT`。脚本核对实际模型、求解后端、聚合设置及多卡通信方式。SA、SST 历史必须含有湍流线性迭代数和残差。线性残差的对数为负无穷时按零处理。
+- 单独运行 `python3 TestCases/test_cuda_preconditioners.py` 可在不使用 GPU 的情况下检查脚本。CUDA 测试同时覆盖链式依赖、跨线程块宽层以及真残差复算对自适应 CFL 的影响。
+
+MPI_DIRECT 需要 CUDA-aware MPI，脚本将配置、命令、日志、逐步历史与统计保存在新目录。
+
+```bash
+nvcc -std=c++17 -O1 -arch=native TestCases/cuda_lusgs_test.cu -o /tmp/check_lusgs
+/tmp/check_lusgs
+python3 TestCases/cuda_preconditioners.py ./build/SU2_CFD/src/SU2_CFD ./prec-results \
+  --ids 0 1 2 3 --cpus 0 1 2 3 --counts 1 2 4 --grids 1M 10M \
+  --families euler sst --steps 40 --target 0.4 --budget 8 --window 4 --cfl 2 --tol 1e-3
+```
+
+`--target` 表示相对首步密度 RMS 下降的十进制数量级，脚本继续完成全部固定步数。短程测试用于比较预条件器及强扩展性能，不能替代气动力稳态收敛验证。脚本仅累加 `FlowIterTime(s)`，保留首步、求解期间的矩阵更新、预条件构建、通信和真残差重算。
 
 ### 自适应隐式迭代计时
 

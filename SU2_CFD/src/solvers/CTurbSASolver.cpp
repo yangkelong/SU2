@@ -69,6 +69,7 @@ CTurbSASolver::CTurbSASolver(CGeometry *geometry, CConfig *config, const CSolver
     /*--- Define some auxiliar vector related with the residual ---*/
 
     Residual_RMS.resize(nVar,0.0);
+    InitResidualPerVolume(*config);
     Residual_Max.resize(nVar,0.0);
     Point_Max.resize(nVar,0);
     Point_Max_Coord.resize(nVar,nDim) = su2double(0.0);
