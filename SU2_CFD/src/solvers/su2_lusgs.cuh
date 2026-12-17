@@ -46,7 +46,6 @@ struct LuSgsLevelPattern {
     schedule(backwardLevel, backward, backwardOffsets);
   }
 
- private:
   /// Group rows by level into contiguous ranges with an exclusive end offset.
   static void schedule(const std::vector<unsigned>& level, std::vector<unsigned>& order,
                        std::vector<unsigned>& offsets) {

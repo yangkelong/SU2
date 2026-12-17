@@ -360,28 +360,41 @@ LINEAR_SOLVER_ILU_FILL_IN= 0
 | --- | --- |
 | `SU2_CUDA_LU_SGS=MULTICOLOR`（默认） | 在分区内复用 ILU 的图着色，按颜色前代，按逆序回代。重排行会改变预条件器 |
 | `SU2_CUDA_LU_SGS=LEVEL` | 对本地编号的下三角与上三角分别计算依赖层。保持原行序的代数结果，深度大的网格将启动更多内核 |
+| [`SU2_CUDA_LU_SGS=LINE`](../SU2_CFD/src/solvers/su2_lusgs_line.cuh) | 按几何耦合提取强连接线，线内求解块三对角系统，线间按颜色前代和回代 |
+| [`SU2_CUDA_LU_SGS=JACOBI`](../SU2_CFD/src/solvers/su2_lusgs_jacobi.cuh) | 并行近似两个三角求解。`SU2_CUDA_LU_SGS_SWEEPS` 指定每个方向的 Jacobi 次数，默认 3，范围 1–64 |
+| [`SU2_CUDA_LU_SGS=RAS`](../SU2_CFD/src/solvers/su2_lusgs_ras.cuh) | 每个 GPU 的自有点分为多个逻辑子域，扩展一环并分别做多色 LU-SGS，只回写核心区。`SU2_CUDA_RAS_DOMAINS` 默认 4，范围 2–64 |
 | `SU2_CUDA_TRUE_RESIDUAL=1` | 解出增量后重新计算 `‖b−AΔx‖₂/‖b‖₂`，右端为零时记录绝对范数。检查包括通信并计入迭代时间。原生求解器保留迭代估算值判断 Krylov 停止和自适应 CFL，复算值用于历史输出 |
 
 [LU-SGS 内核](../SU2_CFD/src/solvers/su2_lusgs.cuh)以原始对角块 D、下三角 L、上三角 U 顺序求解 `(D+L)y=r` 和 `(D+U)z=Dy`。复用边矩阵和边界行约束，流动块为 4×4 或 5×5，SA 为 1×1，SST 为 2×2。单进程多卡和每进程一卡均采用分区块 Jacobi 组合，每张卡独立完成前后代，跨区耦合留在分布式 FGMRES 的矩阵向量乘中。构建求解器时只做一次符号调度，MPI 日志仅显示第 0 分区的层数。
+
+**三种扩展方法**　均用于原生 FGMRES，流动、SA 和 SST 共用拓扑，各自使用本方程的块系数。多卡时每个分区内部独立使用这些预条件器，跨 GPU 的矩阵项保留在外层矩阵向量乘中。三种扩展的多卡执行路径尚待实机验证。
+
+- LINE 以对偶面面积除以点间距离估计强度。候选边至少达到两个端点各自最强连接的一半。按强度贪心建线，限制每条线最多 32 个节点，不成线的点保留为单点块。线内仅保留相邻线点构成的块三对角，其他同线边仍参与外层算子。线之间着色，正向和反向逐色扫掠。每次线性求解重新分解当前对角线块，开销计入迭代。
+- JACOBI 在前代从零开始计算 `y ← D⁻¹(r−Ly)`，在回代从最终的 y 开始计算 `z ← y−D⁻¹Uz`。每次更新只读取上一轮结果。基准脚本以 `tri` 表示该方法，以 `jacobi` 表示原生块 Jacobi。
+- RAS 按本地连续编号分核心区，只向本 GPU 持有的邻点扩一层。子域数最多等于本地自有点数。重复点只在局部求解时使用，回写时每个节点只写一次。日志打印子域数、重叠层数和重复点总数。未实现跨 MPI 进程重叠。单域或无重叠的结果不能用来验证 RAS，基准脚本会拒绝这种结果。
 
 从仓库根目录运行下列检查。将 GPU 编号、CPU 亲和性及可执行文件路径换成实际环境值。
 
 - 已有 `CUDA_VISIBLE_DEVICES` 时，`--ids` 用从零开始的逻辑位置。比如可见列表为 `5,4` 时，`--ids 0 --counts 1` 选择列表中的第一张卡。空列表、重复编号和越界请求会在启动前报错。未设置可见列表时可指定设备编号或 UUID。
 - 默认每进程一卡。使用 `--local` 时，一个进程驱动多卡，只需要一个 CPU 编号。默认跳过不支持的单进程多卡 AmgX 组合，手动要求该组合会报错。`command.json` 分别记录进程数和卡数。
 - `--amgx-profile`、`--amgx-selector`、`--amgx-comm` 优先于对应的 `SU2_CUDA_AMGX_*` 环境变量。`--amgx-compact` 等价于 `--amgx-profile COMPACT`。脚本核对实际模型、求解后端、聚合设置及多卡通信方式。SA、SST 历史必须含有湍流线性迭代数和残差。线性残差的对数为负无穷时按零处理。
-- 单独运行 `python3 TestCases/test_cuda_preconditioners.py` 可在不使用 GPU 的情况下检查脚本。CUDA 测试同时覆盖链式依赖、跨线程块宽层以及真残差复算对自适应 CFL 的影响。
+- 默认比较八种方法。可加 `--methods line tri ras --tri-sweeps 3 --ras-domains 4` 单独比较三种扩展。单独运行 `python3 TestCases/test_cuda_preconditioners.py` 可在不使用 GPU 的情况下检查脚本。CUDA 测试同时覆盖链式依赖、跨线程块宽层以及真残差复算对自适应 CFL 的影响。
 
 MPI_DIRECT 需要 CUDA-aware MPI，脚本将配置、命令、日志、逐步历史与统计保存在新目录。
 
 ```bash
 nvcc -std=c++17 -O1 -arch=native TestCases/cuda_lusgs_test.cu -o /tmp/check_lusgs
 /tmp/check_lusgs
+for method in line jacobi ras; do
+  nvcc -std=c++17 -O1 -arch=native "TestCases/cuda_${method}_check.cu" -o "/tmp/check_${method}" || exit 1
+  "/tmp/check_${method}" || exit 1
+done
 python3 TestCases/cuda_preconditioners.py ./build/SU2_CFD/src/SU2_CFD ./prec-results \
   --ids 0 1 2 3 --cpus 0 1 2 3 --counts 1 2 4 --grids 1M 10M \
   --families euler sst --steps 40 --target 0.4 --budget 8 --window 4 --cfl 2 --tol 1e-3
 ```
 
-`--target` 表示相对首步密度 RMS 下降的十进制数量级，脚本继续完成全部固定步数。短程测试用于比较预条件器及强扩展性能，不能替代气动力稳态收敛验证。脚本仅累加 `FlowIterTime(s)`，保留首步、求解期间的矩阵更新、预条件构建、通信和真残差重算。
+`--target` 表示相对首步密度 RMS 下降的十进制数量级，脚本继续完成全部固定步数。`hit_step` 记录首次达标。`--hold` 指定连续达标步数，默认为 20。`sustained_step` 和 `sustained_seconds` 记录首个完整窗口结束的步号及从首步开始的累计迭代时间，缺少完整窗口时均为 `null`。`ending_streak` 记录末段连续达标步数，便于识别反弹。短程测试用于比较预条件器及强扩展性能，不能替代气动力稳态收敛验证。脚本仅累加 `FlowIterTime(s)`，保留首步、求解期间的矩阵更新、预条件构建、通信和真残差重算。
 
 ### 自适应隐式迭代计时
 

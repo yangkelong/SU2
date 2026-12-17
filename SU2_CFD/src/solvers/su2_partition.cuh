@@ -293,7 +293,7 @@ class PartitionedEuler final : public DeviceEuler {
         if (o.sst) local.blend.push_back(mesh.blend[j]);
         for (unsigned k = 0; k < o.scalars; ++k) local.scalar.push_back(mesh.scalar[j * o.scalars + k]);
       }
-      if (o.viscous || o.muscl)
+      if (o.viscous || o.muscl || o.luSgs == LuSgs::Line)
         local.coord.insert(local.coord.end(), &mesh.coord[j * D], &mesh.coord[j * D] + D);
       std::copy_n(solution + j * N, N, state.data() + i * N);
     }

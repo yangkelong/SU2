@@ -57,7 +57,7 @@ enum class Gradient { GreenGauss, LeastSquares, Weighted };
 enum class FluxScheme { Roe, Ausm, AusmUp, Hllc, Sw, Msw, Jst, JstKe };
 
 enum class RoeDissipation { Standard, FD, NTS, FDDucros, NTSDucros };
-enum class LuSgs { None, Multicolor, Level };
+enum class LuSgs { None, Multicolor, Level, Line, Jacobi, Ras };
 
 struct Limiter {
   enum class Kind { None, VanAlbada, Venkat, Wang, Barth, R3, R4, R5, Sharp, Wall };
@@ -89,6 +89,8 @@ struct Options {
   bool partitioned() const { return devices > 1 || amgx; }
   unsigned window;
   LuSgs luSgs;
+  unsigned luSgsSweeps;  //!< Parallel Jacobi updates per triangular sweep.
+  unsigned rasDomains;   //!< Logical one-ring subdomains per GPU partition.
   bool ilu, adaptive;
   unsigned historyLength;
   double adapt[6];

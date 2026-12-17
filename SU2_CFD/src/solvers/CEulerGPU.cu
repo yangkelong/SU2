@@ -472,6 +472,9 @@ __device__ void multiplyAdd(const double* block, const double* x, double sign, d
 #include "su2_periodic.cuh"
 #include "su2_ilu.cuh"
 #include "su2_lusgs.cuh"
+#include "su2_lusgs_line.cuh"
+#include "su2_lusgs_jacobi.cuh"
+#include "su2_lusgs_ras.cuh"
 
 template <int N, int D>
 __global__ void precondition(unsigned points, View<D> v, const double* x, double* z) {
@@ -653,6 +656,11 @@ class ResidentEuler final : public DeviceEuler {
 
   IluView ilu{};
   LuSgsColorView luSgsColor{};
+  LuSgsRasView luSgsRas{};
+  LuSgsLineView luSgsLine{};
+  std::vector<std::vector<unsigned>> rasColors;
+  std::vector<unsigned> rasOffsets, rasCoreOffsets;
+  double *luSgsForward = nullptr, *luSgsWork = nullptr;
   LuSgsLevelView luSgsLevel{};
   std::vector<unsigned> colors, forwardLevels, backwardLevels;
 
@@ -693,6 +701,38 @@ class ResidentEuler final : public DeviceEuler {
       if (o.mpiRank == 0)
         std::cout << "CUDA LU-SGS MULTICOLOR scheduling, device " << device << ", "
                   << colors.size() - 1 << " color levels" << std::endl;
+    } else if (o.luSgs == LuSgs::Line) {
+      LuSgsLinePattern<D> pattern(mesh, o.points);
+      forwardLevels = std::move(pattern.forwardOffsets);
+      backwardLevels = std::move(pattern.backwardOffsets);
+      luSgsLine = {upload(pattern.offsets), upload(pattern.rows), upload(pattern.rowLine), upload(pattern.forward),
+                   upload(pattern.backward), o.points};
+      luSgsWork = allocate<double>(size_t(o.points) * N);
+      if (o.mpiRank == 0)
+        std::cout << "CUDA LU-SGS LINE, device " << device << ", lines " << pattern.lines()
+                  << ", singletons " << pattern.singletonLines << ", mean length " << pattern.meanLength()
+                  << ", max length " << pattern.maxLength << ", colors " << forwardLevels.size() - 1 << std::endl;
+    } else if (o.luSgs == LuSgs::Jacobi) {
+      luSgsForward = allocate<double>(size_t(o.points) * N);
+      luSgsWork = allocate<double>(size_t(o.points) * N);
+      if (o.mpiRank == 0)
+        std::cout << "CUDA LU-SGS JACOBI, device " << device << ", sweeps per triangle " << o.luSgsSweeps << std::endl;
+    } else if (o.luSgs == LuSgs::Ras) {
+      LuSgsRasPattern pattern(mesh, o.points, o.rasDomains);
+      rasColors = std::move(pattern.colors);
+      luSgsRas.domainOffsets = upload(pattern.domainOffsets);
+      rasOffsets = std::move(pattern.domainOffsets);
+      rasCoreOffsets = std::move(pattern.coreOffsets);
+      luSgsRas.points = upload(pattern.points);
+      luSgsRas.order = upload(pattern.order);
+      luSgsRas.row = upload(pattern.row);
+      luSgsRas.split = upload(pattern.split);
+      luSgsRas.entry = upload(pattern.entry);
+      luSgsWork = allocate<double>(size_t(pattern.scratchPoints) * N);
+      if (o.mpiRank == 0)
+        std::cout << "CUDA LU-SGS RAS partition-local scheduling, device " << device << ", subdomains "
+                  << pattern.domains << ", overlap layers " << LuSgsRasPattern::overlapLayers
+                  << ", repeated points " << pattern.repeatedPoints << std::endl;
     } else {
       LuSgsLevelPattern pattern(mesh, o.points);
       forwardLevels = std::move(pattern.forwardOffsets);
@@ -710,6 +750,33 @@ class ResidentEuler final : public DeviceEuler {
   /// Apply both triangular sweeps in stream order, with one kernel launch per independent group.
   template <int K>
   void applyLUSGS(const double* x, double* z) {
+    if (o.luSgs == LuSgs::Line) {
+      for (size_t c = 1; c < forwardLevels.size(); ++c)
+        solveLUSGSLine<K, true><<<blocks(forwardLevels[c] - forwardLevels[c - 1]), threads, 0, stream>>>(
+            v, luSgsLine, forwardLevels[c - 1], forwardLevels[c], x, z, luSgsWork);
+      for (size_t c = 1; c < backwardLevels.size(); ++c)
+        solveLUSGSLine<K, false><<<blocks(backwardLevels[c] - backwardLevels[c - 1]), threads, 0, stream>>>(
+            v, luSgsLine, backwardLevels[c - 1], backwardLevels[c], x, z, luSgsWork);
+      return;
+    }
+    if (o.luSgs == LuSgs::Jacobi) {
+      solveLUSGSJacobi<K>(v, o.points, o.luSgsSweeps, x, z, luSgsForward, luSgsWork, threads, stream);
+      return;
+    }
+    if (o.luSgs == LuSgs::Ras) {
+      for (unsigned d = 0; d < rasColors.size(); ++d) {
+        const auto& offsets = rasColors[d];
+        const unsigned base = rasOffsets[d], core = rasCoreOffsets[d + 1] - rasCoreOffsets[d];
+        for (size_t c = 1; c < offsets.size(); ++c)
+          solveLUSGS<K, true><<<blocks(offsets[c] - offsets[c - 1]), threads, 0, stream>>>(
+              v, luSgsRas, d, base + offsets[c - 1], base + offsets[c], x, luSgsWork);
+        for (size_t c = offsets.size() - 1; c > 0; --c)
+          solveLUSGS<K, false><<<blocks(offsets[c] - offsets[c - 1]), threads, 0, stream>>>(
+              v, luSgsRas, d, base + offsets[c - 1], base + offsets[c], x, luSgsWork);
+        restrictLUSGS<K><<<blocks(core), threads, 0, stream>>>(v, luSgsRas, d, core, luSgsWork, z);
+      }
+      return;
+    }
     if (o.luSgs == LuSgs::Multicolor) {
       for (size_t c = 1; c < colors.size(); ++c)
         solveLUSGS<K, true><<<blocks(colors[c] - colors[c - 1]), threads, 0, stream>>>(
@@ -739,6 +806,10 @@ class ResidentEuler final : public DeviceEuler {
   template <int K>
   void prepareLinear() {
     if (o.ilu) buildILU<K>();
+    if (o.luSgs == LuSgs::Line) {
+      const unsigned lines = forwardLevels.back();
+      buildLUSGSLine<K><<<blocks(lines), threads, 0, stream>>>(v, luSgsLine, lines);
+    }
   }
 
   template <int K>

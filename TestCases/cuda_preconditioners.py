@@ -14,7 +14,8 @@ import time
 from cuda_extended_regression import options
 from su2_gpu_rank import visible_devices
 
-METHODS = ('jacobi', 'ilu', 'amg', 'multicolor', 'level')
+LU_SGS = {'multicolor': 'MULTICOLOR', 'level': 'LEVEL', 'line': 'LINE', 'tri': 'JACOBI', 'ras': 'RAS'}
+METHODS = ('jacobi', 'ilu', 'amg', *LU_SGS)
 GRIDS = {'mini': (17, 13, 11), 'plane': (17, 13, 1), '1M': (125, 100, 80), '10M': (250, 200, 200)}
 
 
@@ -68,15 +69,21 @@ def read_history(path, family):
     return rows
 
 
-def metrics(rows, tol, target):
+def metrics(rows, tol, target, hold=20):
+    """Time first crossing and completion of a consecutive window, counting from the first outer step."""
     seconds = 0.0
-    reached = {'hit_step': None, 'hit_seconds': None}
+    streak = 0
+    reached = dict(hit_step=None, hit_seconds=None, sustained_step=None, sustained_seconds=None)
     start = rows[0]['rms[Rho]']
     for i, row in enumerate(rows):
         seconds += row['FlowIterTime(s)']
-        if reached['hit_step'] is None and start - row['rms[Rho]'] >= target:
-            reached = {'hit_step': i + 1, 'hit_seconds': seconds}
-    result = dict(seconds=seconds, steps=len(rows), drop=start - rows[-1]['rms[Rho]'],
+        streak = streak + 1 if start - row['rms[Rho]'] >= target else 0
+        if streak and reached['hit_step'] is None:
+            reached.update(hit_step=i + 1, hit_seconds=seconds)
+        if streak == hold and reached['sustained_step'] is None:
+            reached.update(sustained_step=i + 1, sustained_seconds=seconds)
+    result = dict(seconds=seconds, steps=len(rows), hold=hold, ending_streak=streak,
+                  drop=start - rows[-1]['rms[Rho]'],
                   rms0=start, rms_end=rows[-1]['rms[Rho]'], CL=rows[-1]['CL'], CD=rows[-1]['CD'], **reached)
     for suffix, it, res in LINEAR_FIELDS:
         if it not in rows[0]:
@@ -128,8 +135,12 @@ def run(args, family, grid, method, n):
         env['SU2_CUDA_AMGX'] = 'AMG'
         env.update(SU2_CUDA_AMGX_COMM=args.amgx_comm, SU2_CUDA_AMGX_SELECTOR=args.amgx_selector,
                    SU2_CUDA_AMGX_PROFILE=args.amgx_profile)
-    if method in ('multicolor','level'):
-        env['SU2_CUDA_LU_SGS'] = method.upper()
+    if method in LU_SGS:
+        env['SU2_CUDA_LU_SGS'] = LU_SGS[method]
+    if method == 'tri':
+        env['SU2_CUDA_LU_SGS_SWEEPS'] = str(args.tri_sweeps)
+    if method == 'ras':
+        env['SU2_CUDA_RAS_DOMAINS'] = str(args.ras_domains)
     cmd = [str(args.solver.resolve()), '-t', '1', 'run.cfg']
     if args.local:
         cmd = ['taskset', '-c', args.cpus[0]] + cmd
@@ -138,7 +149,7 @@ def run(args, family, grid, method, n):
                '--cpus', ','.join(args.cpus[:n]), '--gpus', ','.join(map(str,range(n))), '--'] + cmd
     settings = {k:v for k,v in env.items() if k.startswith(('OMP_', 'CUDA_', 'SU2_CUDA_'))}
     meta = dict(family=family, grid=grid, dims=dims, points=math.prod(dims), cells=math.prod(x-1 for x in dims if x>1),
-                method=method, ranks=1 if args.local else n, gpus=n, command=cmd, env=settings, target=args.target, tol=args.tol)
+                method=method, ranks=1 if args.local else n, gpus=n, command=cmd, env=settings, target=args.target, hold=args.hold, tol=args.tol)
     (out/'command.json').write_text(json.dumps(meta, indent=2))
     print(time.strftime('%T'), grid, family, method, n, flush=True)
     with (out/'log').open('w') as log:
@@ -163,18 +174,27 @@ def run(args, family, grid, method, n):
             raise RuntimeError(f'Expected AmgX communicator {args.amgx_comm} at {out}')
         if family != 'euler':
             required.append('AmgX ' + family.upper() + ' turbulence FGMRES/AMG')
+    elif method in LU_SGS:
+        required.append(f'LU-SGS({LU_SGS[method]})')
+        if method == 'tri':
+            required.append(f'sweeps per triangle {args.tri_sweeps}')
+        if method == 'ras':
+            pattern = rf'subdomains {args.ras_domains}, overlap layers 1, repeated points ([1-9][0-9]*)'
+            if not re.search(pattern, log):
+                raise RuntimeError(f'RAS did not report the requested subdomains with nonempty overlap at {out}')
     else:
-        required.append({'jacobi':'/Jacobi','ilu':'ILU(0)','level':'LU-SGS(LEVEL)','multicolor':'LU-SGS(MULTICOLOR)'}[method])
+        required.append({'jacobi': '/Jacobi', 'ilu': 'ILU(0)'}[method])
     for marker in required:
         if marker not in log:
             raise RuntimeError('Backend marker missing ' + marker + ' at ' + str(out))
     rows = read_history(out/'history.csv', family)
     if len(rows) != args.steps:
         raise ValueError('Incomplete run ' + str(out))
-    data = metrics(rows, args.tol, args.target)
+    data = metrics(rows, args.tol, args.target, args.hold)
     (out/'metrics.json').write_text(json.dumps(data, indent=2))
-    print('iter %.4fs, drop %.3f, hit %s, mean inner %.2f, misses %d, max %.3g' %
-          (data['seconds'],data['drop'],data['hit_step'],data['mean_it'],data['miss'],data['max_res']),flush=True)
+    print('iter %.4fs, drop %.3f, hit %s, sustained %s, mean inner %.2f, misses %d, max %.3g' %
+          (data['seconds'],data['drop'],data['hit_step'],data['sustained_step'],
+           data['mean_it'],data['miss'],data['max_res']),flush=True)
 
 
 def parse_args(argv=None):
@@ -195,9 +215,12 @@ def parse_args(argv=None):
     p.add_argument('--families',nargs='+',choices=['euler','sa','sst'],default=['euler','sst'])
     p.add_argument('--grids',nargs='+',choices=GRIDS,default=['1M','10M'])
     p.add_argument('--methods',nargs='+',choices=METHODS)
+    p.add_argument('--tri-sweeps', type=int, default=3, help='Jacobi updates for each triangle (tri)')
+    p.add_argument('--ras-domains', type=int, default=4, help='Logical subdomains per GPU partition (ras)')
     p.add_argument('--counts',type=int,nargs='+',default=[1,2,4])
     p.add_argument('--steps',type=int,default=20)
     p.add_argument('--target',type=float,default=.5,help='log10 density RMS decrease')
+    p.add_argument('--hold', type=int, default=20, help='Consecutive steps required at or below the density target')
     p.add_argument('--budget',type=int,default=8)
     p.add_argument('--window',type=int,default=4)
     p.add_argument('--cfl',type=float,default=2.)
@@ -206,6 +229,10 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if min(args.counts) < 1 or args.steps < 1:
         p.error('GPU counts and steps must be positive')
+    if args.hold < 1 or not math.isfinite(args.target) or args.target <= 0:
+        p.error('The consecutive window and density RMS decrease must be positive')
+    if not 1 <= args.tri_sweeps <= 64 or not 2 <= args.ras_domains <= 64:
+        p.error('Expected 1-64 Jacobi sweeps and 2-64 RAS subdomains')
     count = max(args.counts)
     if args.local and count > 1 and args.methods and 'amg' in args.methods:
         p.error('AmgX requires one GPU per process. Remove --local or choose native methods.')

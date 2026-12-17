@@ -84,6 +84,19 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(meta['env']['CUDA_VISIBLE_DEVICES'], 'GPU-B')
         self.assertEqual(meta['env']['CUDA_DEVICE_ORDER'], 'FASTEST_FIRST')
 
+    def test_ras_requires_overlap(self):
+        markers = ('CUDA resident RANS-SST (3D, 2431 points, implicit RESTARTED_FGMRES/LU-SGS(RAS))'
+                   ' subdomains 4, overlap layers 1, repeated points 0')
+        with self.assertRaisesRegex(RuntimeError, 'nonempty overlap'):
+            self.simulate(self.args(), 'ras', 1, markers, '')
+
+    def test_tri_sweeps(self):
+        meta = self.simulate(self.args('--tri-sweeps', '2'), 'tri', 1,
+                             'CUDA resident RANS-SST (3D, 2431 points, implicit RESTARTED_FGMRES/LU-SGS(JACOBI))'
+                             ' sweeps per triangle 2', HEADER + TURB + '\n' + FLOW + ',2,-5')
+        self.assertEqual(meta['env']['SU2_CUDA_LU_SGS_SWEEPS'], '2')
+        self.assertEqual(meta['env']['SU2_CUDA_LU_SGS'], 'JACOBI')
+
     def test_wrong_communicator(self):
         args = self.args('--counts', '2', '--amgx-comm', 'MPI')
         with self.assertRaisesRegex(RuntimeError, 'communicator MPI '):
@@ -92,6 +105,22 @@ class BenchmarkTests(unittest.TestCase):
     def test_model_checked(self):
         with self.assertRaisesRegex(RuntimeError, 'RANS-SST'):
             self.simulate(self.args(), 'jacobi', 1, 'CUDA resident Euler (3D, 2431 points)', '')
+
+    def test_sustained_target(self):
+        rows = [{'rms[Rho]': value, 'FlowIterTime(s)': 0.25, 'CL': 0., 'CD': 0.}
+                for value in (0., -1., -0.5, -1., -1.5, -1., 0.)]
+        data = bench.metrics(rows, 1e-3, 1., hold=3)
+        self.assertEqual((data['hit_step'], data['hit_seconds']), (2, 0.5))
+        self.assertEqual((data['sustained_step'], data['sustained_seconds']), (6, 1.5))
+        self.assertEqual((data['ending_streak'], data['seconds']), (0, 1.75))
+        short = bench.metrics(rows[:5], 1e-3, 1., hold=3)
+        self.assertEqual((short['sustained_step'], short['sustained_seconds'], short['ending_streak']), (None, None, 2))
+
+    def test_target_options(self):
+        self.assertEqual(self.args('--hold', '5').hold, 5)
+        for option in [('--hold', '0'), ('--target', 'nan'), ('--target', '-1')]:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.args(*option)
 
     def test_history(self):
         path = self.path / 'history.csv'

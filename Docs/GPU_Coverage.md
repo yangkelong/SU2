@@ -252,6 +252,9 @@
 | 带填充的 ILU | ❌ | 不接受正填充级数 |
 | [多色分块 LU-SGS](../SU2_CFD/src/solvers/su2_lusgs.cuh) | ✅ | `LINEAR_SOLVER_PREC= LU_SGS`，默认 `SU2_CUDA_LU_SGS=MULTICOLOR` |
 | LU-SGS 依赖分层 | ✅ | `SU2_CUDA_LU_SGS=LEVEL`，保留分区内原始行序 |
+| [Line LU-SGS](../SU2_CFD/src/solvers/su2_lusgs_line.cuh) | ⚠️ | `LINE`，子域内强连接线和线间多色扫掠，多卡待测 |
+| [Jacobi 近似三角求解](../SU2_CFD/src/solvers/su2_lusgs_jacobi.cuh) | ⚠️ | `JACOBI`，可指定前后代各自执行的相同扫掠次数，多卡待测 |
+| [一层重叠 Schwarz + LU-SGS](../SU2_CFD/src/solvers/su2_lusgs_ras.cuh) | ⚠️ | `RAS`，分区内逻辑子域重叠，无跨 GPU 重叠，多卡待测 |
 | 跨分区全局 LU-SGS 扫掠 | ❌ | 多卡仅在分区内前后代入，跨区项由全局 FGMRES 处理 |
 | 重算线性真残差 | ✅ | `SU2_CUDA_TRUE_RESIDUAL=1`，每次求解后以原始矩阵重算，AmgX 默认重算 |
 | BiCGSTAB | ❌ | 当前仅使用 FGMRES 系列 |
@@ -488,7 +491,15 @@ CPU 与 GPU 同步修正了层流 FD 所需的壁距计算，以及 `FD_DUCROS` 
 
 ## 15. 性能测试与并行效率
 
-[分块 LU-SGS 单元测试](../TestCases/cuda_lusgs_test.cu)覆盖 2D/3D 流动、SA 和 SST，两种调度及两种规模共 24 组，同排序 CPU 三角求解与 CUDA 的最大绝对差为 1.67 × 10⁻¹⁶。另有 [36 组端到端测试](../TestCases/cuda_preconditioners.py)，包含单卡、MPI 双卡和单进程双卡。多卡各自执行局部扫掠，比较线性真残差与收敛结果时应保留分区信息。
+[分块 LU-SGS 单元测试](../TestCases/cuda_lusgs_test.cu)覆盖 2D/3D 流动、SA 和 SST，两种调度及三种依赖图共 36 组，含宽度为 387 的同层并行任务。同排序 CPU 三角求解与 CUDA 的最大绝对差为 1.56 × 10⁻¹⁵。另有 [36 组端到端测试](../TestCases/cuda_preconditioners.py)，包含单卡、MPI 双卡和单进程双卡。多卡各自执行局部扫掠，比较线性真残差与收敛结果时应保留分区信息。
+
+三种新增调度在单卡上按相同分块和顺序与 CPU 参考解比较。测试涵盖二维、三维的流动、SA、SST 块，最大绝对误差见下表。另用二维、三维 Euler、SA、SST 小网格完成 18 组端到端测试，并在三维 SST 上运行全部 8 种预条件器。新增调度尚未做多卡实测。
+
+| 核验 | 系统数 | 最大绝对误差 | Compute Sanitizer 内存错误 |
+| --- | ---: | ---: | ---: |
+| [Line LU-SGS](../TestCases/cuda_line_check.cu)，块三对角与单点混合，独立稠密参考解 | 6 | 2.23 × 10⁻¹⁶ 以下 | 0 |
+| [三角 Jacobi](../TestCases/cuda_jacobi_check.cu)，每个方向 1～4 次扫掠，检查前代结果保留 | 72 | 1.67 × 10⁻¹⁶ 以下 | 0 |
+| [重叠 Schwarz](../TestCases/cuda_ras_check.cu)，检查一环邻接、非空子域及核心回写 | 19 | 8.89 × 10⁻¹⁶ 以下 | 0 |
 
 [自适应隐式迭代计时](GPU.md#自适应隐式迭代计时)列出重启 FGMRES 配合 Jacobi 和分区 ILU(0) 的 1、2、4 卡加速比、效率及达到同一密度残差降幅的耗时。千万点 ILU(0) 在第 20 步完成后触发不同的下一步 CFL 判断，复算过程见该节。
 
@@ -527,7 +538,7 @@ CPU 为 Xeon Gold 6530 的 8 个物理核，GPU 为 RTX 6000D。两组网格分�
 | 优先级 | 工作项 | 当前状态 | 难度估计 | 主要价值与验收重点 |
 | --- | --- | :---: | :---: | --- |
 | P0 | 入口剖面文件 | ❌ | 中 | 支持非均匀来流及湍流剖面 |
-| P1 | 跨分区全局 LU-SGS | ❌ | 高 | 当前已支持分区局部多色和依赖分层两种调度 |
+| P1 | 跨分区全局 LU-SGS | ❌ | 高 | 多卡使用分区内求解，跨区耦合由外层 FGMRES 保留 |
 | P1 | 几何多重网格 | ❌ | 高 | 检查层间守恒、限制和延拓 |
 | P1 | 不可压缩 NS | ❌ | 高 | 覆盖低速黏性内外流 |
 | P1 | 不可压缩 RANS-SA | ❌ | 高 | 验证单方程湍流输运和壁面处理 |

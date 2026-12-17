@@ -34,6 +34,32 @@ su2gpu::Gradient gradientMethod(unsigned short method) {
 
 using su2gpu::FluxScheme;
 using su2gpu::Limiter;
+using su2gpu::LuSgs;
+
+/// Common spelling for option parsing and the reported active preconditioner.
+const char* luSgsName(LuSgs method) {
+  switch (method) {
+    case LuSgs::Multicolor: return "MULTICOLOR";
+    case LuSgs::Level: return "LEVEL";
+    case LuSgs::Line: return "LINE";
+    case LuSgs::Jacobi: return "JACOBI";
+    case LuSgs::Ras: return "RAS";
+    default: return "NONE";
+  }
+}
+
+/// Validate tuning values before allocating any schedule or capturing the CUDA graph.
+unsigned luSgsParameter(const char* name, bool applicable, unsigned fallback, unsigned minimum, unsigned maximum) {
+  const char* value = std::getenv(name);
+  if (!value) return fallback;
+  char* end = nullptr;
+  const long n = std::strtol(value, &end, 10);
+  if (!applicable || *end || n < minimum || n > maximum)
+    SU2_MPI::Error(std::string("Incompatible or invalid ") + name + " (range " + std::to_string(minimum) + " to " +
+                       std::to_string(maximum) + " for the selected LU-SGS method).", CURRENT_FUNCTION);
+  return static_cast<unsigned>(n);
+}
+
 using su2gpu::RoeDissipation;
 
 RoeDissipation roeDissipation(const CConfig* c) {
@@ -228,16 +254,20 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   o.steps = config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT ? config->GetLinear_Solver_Iter() : 0;
   const bool restarted = config->GetKind_Linear_Solver() == RESTARTED_FGMRES;
   o.window = restarted ? std::min<unsigned long>(o.steps, config->GetLinear_Solver_Restart_Frequency()) : o.steps;
-  const auto precision = config->GetKind_Linear_Solver_Prec();
-  o.ilu = o.steps && precision == ILU;
-  o.luSgs = o.steps && precision == LU_SGS ? su2gpu::LuSgs::Multicolor : su2gpu::LuSgs::None;
+  const auto prec = config->GetKind_Linear_Solver_Prec();
+  o.ilu = o.steps && prec == ILU;
+  o.luSgs = o.steps && prec == LU_SGS ? LuSgs::Multicolor : LuSgs::None;
   if (const char* requested = std::getenv("SU2_CUDA_LU_SGS")) {
     const std::string mode(requested);
-    if (mode != "MULTICOLOR" && mode != "LEVEL")
-      SU2_MPI::Error("SU2_CUDA_LU_SGS must be MULTICOLOR or LEVEL.", CURRENT_FUNCTION);
-    if (o.luSgs != su2gpu::LuSgs::None)
-      o.luSgs = mode == "LEVEL" ? su2gpu::LuSgs::Level : su2gpu::LuSgs::Multicolor;
+    LuSgs selected = LuSgs::None;
+    for (const auto method : {LuSgs::Multicolor, LuSgs::Level, LuSgs::Line, LuSgs::Jacobi, LuSgs::Ras})
+      if (mode == luSgsName(method)) selected = method;
+    if (selected == LuSgs::None)
+      SU2_MPI::Error("SU2_CUDA_LU_SGS must be MULTICOLOR, LEVEL, LINE, JACOBI or RAS.", CURRENT_FUNCTION);
+    if (o.luSgs != LuSgs::None) o.luSgs = selected;
   }
+  o.luSgsSweeps = luSgsParameter("SU2_CUDA_LU_SGS_SWEEPS", o.luSgs == LuSgs::Jacobi, 3, 1, 64);
+  o.rasDomains = luSgsParameter("SU2_CUDA_RAS_DOMAINS", o.luSgs == LuSgs::Ras, 4, 2, 64);
   o.devices = 1;
   if (const char* count = std::getenv("SU2_CUDA_GPUS")) {
     char* end = nullptr;
@@ -294,6 +324,10 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   if (turbBackend != o.amgxTurb) SU2_MPI::Error("Inconsistent SU2_CUDA_AMGX_TURB across ranks.", CURRENT_FUNCTION);
   if (luSgs != static_cast<unsigned>(o.luSgs))
     SU2_MPI::Error("Inconsistent SU2_CUDA_LU_SGS across ranks.", CURRENT_FUNCTION);
+  unsigned localOptions[] = {o.luSgsSweeps, o.rasDomains};
+  MPI_Bcast(localOptions, 2, MPI_UNSIGNED, 0, SU2_MPI::GetComm());
+  if (localOptions[0] != o.luSgsSweeps || localOptions[1] != o.rasDomains)
+    SU2_MPI::Error("Inconsistent LU-SGS tuning parameters across MPI ranks.", CURRENT_FUNCTION);
   int compactAmgx = o.compactAmgx;
   MPI_Bcast(&compactAmgx, 1, MPI_INT, 0, SU2_MPI::GetComm());
   if (compactAmgx != o.compactAmgx)
@@ -395,7 +429,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     if (!(validMu && o.pr > 0 && o.prt > 0 && o.gas > 0))
       SU2_MPI::Error("CUDA_FLOW requires positive transport coefficients.", CURRENT_FUNCTION);
   }
-  if (viscous || o.muscl || o.partitioned()) mesh.coord.resize(size_t(o.points) * dim);
+  if (viscous || o.muscl || o.partitioned() || o.luSgs == LuSgs::Line) mesh.coord.resize(size_t(o.points) * dim);
   if (turb || config->GetKind_Species_Model() == SPECIES_MODEL::SPECIES_TRANSPORT) {
     aux = solvers[turb ? TURB_SOL : SPECIES_SOL];
     o.scalars = aux->GetnVar();
@@ -766,7 +800,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       std::cout << (o.devices > 1 ? "/partition block-Jacobi ILU(0)" : "/ILU(0)");
     else if (o.luSgs != su2gpu::LuSgs::None)
       std::cout << (o.devices > 1 ? "/partition block-Jacobi LU-SGS(" : "/LU-SGS(")
-                << (o.luSgs == su2gpu::LuSgs::Level ? "LEVEL)" : "MULTICOLOR)");
+                << luSgsName(o.luSgs) << ")";
     else
       std::cout << "/Jacobi";
     std::cout << ", window " << o.window << ", max " << o.steps;
