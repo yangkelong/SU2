@@ -5,6 +5,7 @@
  */
 #include "../../include/solvers/CStaticOverset.hpp"
 #include "../../../Common/include/geometry/CGeometry.hpp"
+#include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 
 #include <climits>
 #include <fstream>
@@ -48,6 +49,76 @@ struct Vertex {
   bool symmetry = false;
   Weight* local = nullptr;
 };
+
+/* A marker can contain several planes and an open edge can be a MIXSUR
+ * stitch between grids. Keep the incident face normals at each open end,
+ * without averaging across corners or requiring matching marker names. */
+void CheckSymmetryEdges(const CGeometry& geo, const CConfig& cfg, const std::unordered_map<Id, Vertex>& vertices,
+                        const vector<std::pair<Id, Id>>& open) {
+  if (open.empty()) return;
+  using namespace GeometryToolbox;
+  struct Side {
+    Id next;
+    Vec normal;
+  };
+  std::unordered_map<Id, vector<Side>> sides;
+  for (const auto& edge : open) {
+    sides.try_emplace(edge.first);
+    sides.try_emplace(edge.second);
+  }
+  vector<double> local;
+  const auto nodes = geo.nodes;
+  for (unsigned short m = 0; m < geo.GetnMarker(); ++m) {
+    if (cfg.GetMarker_All_KindBC(m) != SYMMETRY_PLANE) continue;
+    for (Id i = 0; i < geo.GetnElem_Bound(m); ++i) {
+      const auto* face = geo.bound[m][i];
+      const auto n = face->GetnNodes();
+      for (unsigned j = 0; j < n; ++j) {
+        const auto p = face->GetNode(j);
+        if (p >= geo.GetnPointDomain()) continue;
+        const auto id = nodes->GetGlobalIndex(p);
+        if (!sides.count(id)) continue;
+        const auto q = face->GetNode((j+1)%n), r = face->GetNode((j+n-1)%n);
+        Vec u, v, normal;
+        for (unsigned d = 0; d < 3; ++d) {
+          u[d] = SU2_TYPE::GetValue(nodes->GetCoord(q,d) - nodes->GetCoord(p,d));
+          v[d] = SU2_TYPE::GetValue(nodes->GetCoord(r,d) - nodes->GetCoord(p,d));
+        }
+        CrossProduct(u.data(), v.data(), normal.data());
+        const auto length = Norm(3, normal.data());
+        if (!(length > 0 && std::isfinite(length))) Fail("degenerate symmetry face at " + std::to_string(id));
+        local.push_back(id);
+        local.push_back(nodes->GetGlobalIndex(q));
+        for (auto x : normal) local.push_back(x / length);
+      }
+    }
+  }
+  const auto records = Collect(local, MPI_DOUBLE);
+  for (Id k = 0; k < records.size(); k += 5)
+    sides.at(static_cast<Id>(records[k])).push_back(
+        {static_cast<Id>(records[k+1]), {records[k+2], records[k+3], records[k+4]}});
+
+  auto onSymmetry = [&](Id a, Id b) {
+    const auto& x = vertices.at(a).xyz;
+    const auto& y = vertices.at(b).xyz;
+    Vec delta;
+    Distance(3, x.data(), y.data(), delta.data());
+    const double roundoff = 64 * std::numeric_limits<double>::epsilon() * std::max(Norm(3, x.data()), Norm(3, y.data()));
+    const double tolerance = roundoff + 1.e-9 * Norm(3, delta.data());
+    for (const auto& u : sides.at(a)) {
+      for (const auto& v : sides.at(b)) {
+        if (u.next == b || v.next == a) return true;
+        if (std::abs(DotProduct(3, u.normal.data(), v.normal.data())) >= 1 - 1.e-12 &&
+            std::abs(DotProduct(3, u.normal.data(), delta.data())) <= tolerance &&
+            std::abs(DotProduct(3, v.normal.data(), delta.data())) <= tolerance) return true;
+      }
+    }
+    return false;
+  };
+  for (const auto& edge : open)
+    if (!onSymmetry(edge.first, edge.second))
+      Fail("open edge away from symmetry " + std::to_string(edge.first) + " " + std::to_string(edge.second));
+}
 
 /* Integrate shape functions times dS, n dS and their first moments. Here
  * n points from solid to fluid. Use the same nodes for plotting and loads. */
@@ -202,6 +273,9 @@ void CStaticOverset::InitializeSurface(const CGeometry& geo, const CConfig& cfg)
     last = end;
   }
   if (nr && last != ne) Fail("incomplete cell-to-block mapping");
+#ifdef HAVE_OVERSET_TECIO
+  if (nb && cfg.GetWriteOversetTecplot()) InitializeTecplotZones(geo);
+#endif
 
   /* Match SU2's surface field convention: at shared vertices use the last
    * viscous marker, once. Ownership is independent of the MPI partition. */
@@ -209,7 +283,7 @@ void CStaticOverset::InitializeSurface(const CGeometry& geo, const CConfig& cfg)
   std::set<Id> symmetry;
   wallWeights.resize(geo.GetnMarker());
   for (unsigned short m = 0; m < geo.GetnMarker(); ++m) {
-    const bool sym = cfg.GetMarker_All_KindBC(m) == SYMMETRY_PLANE;
+    const bool sym = dim == 2 && cfg.GetMarker_All_KindBC(m) == SYMMETRY_PLANE;
     if (!sym && !cfg.GetSolid_Wall(m)) continue;
     if (!sym) {
       if (!cfg.GetMarker_All_Monitoring(m)) Fail("include all solid markers in MARKER_MONITORING for MIXSUR");
@@ -226,7 +300,7 @@ void CStaticOverset::InitializeSurface(const CGeometry& geo, const CConfig& cfg)
   for (const auto& point : owned) {
     const auto p = point.first;
     local.push_back(nodes->GetGlobalIndex(p));
-    local.push_back(symmetry.count(p));
+    if (dim == 2) local.push_back(symmetry.count(p));
     for (unsigned d = 0; d < dim; ++d) local.push_back(SU2_TYPE::GetValue(nodes->GetCoord(p,d)));
   }
   const auto coords = Collect(local, MPI_DOUBLE);
@@ -234,7 +308,7 @@ void CStaticOverset::InitializeSurface(const CGeometry& geo, const CConfig& cfg)
   for (Id i = 0; i < coords.size();) {
     const Id id = coords[i++];
     auto& v = vertices[id];
-    v.symmetry = coords[i++] != 0;
+    if (dim == 2) v.symmetry = coords[i++] != 0;
     for (unsigned d = 0; d < dim; ++d) v.xyz[d] = coords[i++];
   }
   for (const auto& p : owned) vertices.at(nodes->GetGlobalIndex(p.first)).local = p.second;
@@ -287,11 +361,10 @@ void CStaticOverset::InitializeSurface(const CGeometry& geo, const CConfig& cfg)
     }
   }
   if (file >> tag || seen.empty()) Fail("trailing data or empty MIXSUR surface");
-  for (const auto& edge : edges) {
-    const Id a = edge.first, b = edge.second;
-    if (!edges.count({b,a}) && !(vertices.at(a).symmetry && vertices.at(b).symmetry))
-      Fail("open edge away from symmetry " + std::to_string(a) + " " + std::to_string(b));
-  }
+  vector<std::pair<Id, Id>> open;
+  for (const auto& edge : edges)
+    if (!edges.count({edge.second, edge.first})) open.push_back(edge);
+  CheckSymmetryEdges(geo, cfg, vertices, open);
   for (const auto& node : endpoints)
     if (node.second[0] != node.second[1] && !vertices.at(node.first).symmetry) Fail("open wall line away from symmetry");
   if (master) {

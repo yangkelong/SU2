@@ -47,6 +47,12 @@ MUSCL_TURB= NO
 
 Set `OVERSET_DCI_FILENAME= assembled.dci` and `OVERSET_DCI_OUTPUT= NONE` to replay an exported operator on the same grid. File input bypasses geometric search. Retain the overset marker for boundary tags. The file can be reused with a different MPI partition, provided the grid and global point ordering stay unchanged. Use a separate output path if you export the operator. There is no geometry checksum in the file.
 
+Keep DCI and dedicated PLT destinations separate from each other, configuration,
+mesh, DCI, MIXSUR, restart inputs, history and conventional SU2 outputs.
+Before opening history, the driver checks normalized paths and existing file
+identities, including hard links. A destination may be a regular file but
+must not be a symbolic link. Assign a separate working directory to each run.
+
 The file is whitespace-delimited. This example shows the layout with two receptors and a single hole. Actual constraints must also pass mesh adjacency checks.
 
 ```text
@@ -61,7 +67,7 @@ The three counts are global points, holes and receptors. The hole IDs come first
 
 - `SU2_DCI 1` is the default strict operator. Only active points can donate. Weights must be nonnegative.
 - `SU2_DCI_LAGGED 1` explicitly opts into signed weights and receptor donors. Each projection reads all donors before committing any receiver. Cycles advance by one simultaneous update per projection. This preserves the supplied stencil without solving an algebraic fixed-point problem. Contraction and positivity are the responsibility of the operator designer. A saved receiver value is part of the restart state. For steady explicit Euler, each step takes one snapshot and reloading a checkpoint takes none.
-- Both formats reject invalid or repeated IDs, empty stencils, hole donors, nonfinite weights, sums differing from one by more than `1e-12`, unmasked artificial boundary points, and holes on solid walls. Active points cannot touch holes across an edge. Viscous or MUSCL runs also reject a receptor touching both a hole and an active node. The reader cannot establish that a supplied donor cell geometrically contains a receptor.
+- Both formats reject invalid or repeated IDs, empty stencils, hole donors, nonfinite weights, sums differing from one by more than `1e-12`, unmasked artificial boundary points, and holes on solid walls. Active points cannot touch holes across an edge. Viscous, MUSCL and first-order MSW runs also reject a receptor touching both a hole and an active node. The MSW pressure sensor samples the direct neighbors of both flux endpoints. First-order inviscid Roe still permits one layer. The reader cannot establish that a supplied donor cell geometrically contains a receptor.
 - Solid walls normally require active nodes. A viscous `SU2_DCI_LAGGED 1` case can put a receptor at the intersection of an overset boundary and a stationary zero-heat-flux wall, or on an overlapping wall patch. Every donor of that receptor must be an active zero-heat-flux wall node with nonnegative weight. This preserves the wall state under interpolation. Exclude covered wall patches from force integration and check the surface coverage independently.
 
 ## Second-order flow reconstruction
@@ -129,13 +135,24 @@ SU2's standard distance. Volume wall distances for blending and source
 terms remain unchanged. This wall-spacing treatment is intended for
 body-fitted layers and should be checked on skewed grids.
 
+For a smooth adiabatic wall receiver, use the near-wall limit F1 = 1 on the
+owner and its halo copies. This avoids forcing F1 to zero when the prescribed
+k is exactly zero. The mask is available during restart postprocessing.
+Reading the saved snapshot refreshes partition halos without advancing any
+lagged interpolation chain. For both SA and SST, `TURB_FIXED_VALUES= YES`
+sets only active nodes to freestream turbulence values.
+
 From the repository root, run the following regression with an MPI build.
 It alternates wall and symmetry edges, shifts the marker pattern by one
 edge and skews the first layer to check the inverse-square dependence of
-omega on the local edge length. Use `--np 1` for a serial build.
+omega on the local edge length. The restart test checks a fixed-value region,
+a lagged donor chain and wall k initialized at zero or the SST floor. The
+second script checks output collisions and the MSW and Roe layer requirements.
+Use `--np 1` for a serial build.
 
 ```bash
 python3 -B TestCases/overset/cylinder/verify_sst_wall.py "$(command -v SU2_CFD)" --np 4 --mpiexec mpiexec --out /tmp
+python3 -B TestCases/overset/cylinder/verify_guards.py "$(command -v SU2_CFD)" --np 4 --mpiexec mpiexec --out /tmp
 ```
 
 ## Integrated wall loads and Tecplot output
@@ -145,7 +162,9 @@ Set `OVERSET_MIXSUR_FILENAME= wall.mixsur` to integrate the active panels,
 zipper triangles and closure faces during each force evaluation. All solid
 markers must be monitored. The file contains static geometry on global SU2
 point IDs. It can be reused after repartitioning the same mesh. No flow
-solution or quadrature weights are read from this file.
+solution or quadrature weights are read from this file. In 3D each open edge
+must be a symmetry edge or a stitch lying in a common incident symmetry plane.
+Check complete surface coverage independently.
 
 Set `OVERSET_TECPLOT= YES` and `OVERSET_TECPLOT_DIR= final` for binary
 `volume.plt` and `wall.plt` at the last steady iteration. Build SU2_CFD with
@@ -157,7 +176,10 @@ Only rank zero writes the files through the TecIO 142 API. Builds without
 this SDK can still use MIXSUR integration with `OVERSET_TECPLOT= NO`.
 For disjoint solid surfaces the writer can
 export the original boundary without a MIXSUR file. Overlapping wall
-receivers require the file. These options default to off.
+receivers require the file. With explicit block ranges and PLT enabled, every
+block must contain cells and belong to one face-connected zone. This check
+runs before the first iteration. Several blocks may share a zone.
+These options default to off.
 
 ## Solver behavior and limitations
 

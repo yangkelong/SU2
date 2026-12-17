@@ -108,6 +108,10 @@ CDriverBase(confFile, val_nZone, MPICommunicator), StopCalc(false), fsi(false), 
 
   PreprocessInput(config_container, driver_config);
 
+  /*--- History output is opened before the solver reads the DCI and restart. ---*/
+  if (rank == MASTER_NODE && config_container[ZONE_0]->GetOverset())
+    CStaticOverset::ValidateOutputPaths(*config_container[ZONE_0], config_file_name);
+
   /*--- Retrieve dimension from mesh file ---*/
 
   nDim = CConfig::GetnDim(config_container[ZONE_0]->GetMesh_FileName(),
@@ -1060,15 +1064,14 @@ void CDriver::InitializeSolver(CConfig* config, CGeometry** geometry, CSolver **
     solver[iMesh] = CSolverFactory::CreateSolverContainer(kindSolver, config, geometry[iMesh], iMesh);
   }
 
-  /*--- Build from global point IDs after partitioning, before any restart halo exchange. ---*/
+  /*--- SST needs the wall mask while reconstructing F1 in LoadRestart.
+   * Expose the plan now, but do not advance a saved lagged snapshot. ---*/
   std::shared_ptr<CStaticOverset> plan;
-  auto attachOverset = [&]() {
-    solver[MESH_0][FLOW_SOL]->SetOverset(plan);
-    if (solver[MESH_0][TURB_SOL]) solver[MESH_0][TURB_SOL]->SetOverset(plan);
-  };
   if (config->GetOverset()) {
     plan = std::make_shared<CStaticOverset>(*geometry[MESH_0], *config);
-    if (!plan->UsesSnapshot()) attachOverset();
+    plan->SetRestoringSnapshot(true);
+    solver[MESH_0][FLOW_SOL]->SetOverset(plan);
+    if (solver[MESH_0][TURB_SOL]) solver[MESH_0][TURB_SOL]->SetOverset(plan);
   }
 
   /*--- Count the number of DOFs per solution point. ---*/
@@ -1083,9 +1086,7 @@ void CDriver::InitializeSolver(CConfig* config, CGeometry** geometry, CSolver **
 
   if (!fsi) RestartSolver(solver, geometry, config, true);
 
-  /*--- In a lagged operator receiver data are part of the saved state.
-   * Projecting while reading a restart would advance all cycles one step. ---*/
-  if (plan && plan->UsesSnapshot()) attachOverset();
+  if (plan) plan->SetRestoringSnapshot(false);
 
   /*--- Set up any necessary inlet profiles ---*/
 

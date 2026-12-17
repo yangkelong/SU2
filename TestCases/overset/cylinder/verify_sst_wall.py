@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check lagged SST wall spacing across MPI cuts and on skewed first layers."""
+"""Check lagged SST wall spacing, fixed turbulence and wall blending across MPI cuts."""
 
 import argparse
 import math
@@ -45,6 +45,14 @@ def mesh(path, shift, phase):
                 print(3, a, b, file=f)
 
 
+def solve(args, work, ranks):
+    cmd = [args.mpiexec, '-n', str(ranks)] if ranks > 1 else []
+    with (work/'solver.log').open('w') as log:
+        subprocess.run(cmd + [str(args.binary), 'case.cfg'], cwd=work, env=dict(os.environ, OMP_NUM_THREADS='1'),
+                       stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+    require('Overset snapshot update' in (work/'solver.log').read_text(), 'Lagged DCI was not active')
+
+
 def run(args, root, ranks, shift, phase):
     work = root / f'np{ranks}-shift{shift}-phase{phase}'
     work.mkdir()
@@ -61,11 +69,7 @@ def run(args, root, ranks, shift, phase):
     }
     cfg = Path(__file__).with_name('sst.cfg').read_text().splitlines()
     (work/'case.cfg').write_text(''.join(options.get(line.split('=')[0].strip(), line)+'\n' for line in cfg))
-    cmd = [args.mpiexec, '-n', str(ranks)] if ranks > 1 else []
-    with (work/'solver.log').open('w') as log:
-        subprocess.run(cmd + [str(args.binary), 'case.cfg'], cwd=work, env=dict(os.environ, OMP_NUM_THREADS='1'),
-                       stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
-    require('Overset snapshot update' in (work/'solver.log').read_text(), 'Lagged DCI was not active')
+    solve(args, work, ranks)
     with (work/'restart_sst.dat').open('rb') as f:
         magic, width, count, precision, _ = struct.unpack('=5i', f.read(20))
         require((magic, count, precision) == (535532, (NX+1)*(NY+1), 8), 'Unexpected restart format')
@@ -73,6 +77,58 @@ def run(args, root, ranks, shift, phase):
         omega = names.index('Omega')
         row = struct.Struct(f'={width}d')
         return [row.unpack(f.read(row.size))[omega] for _ in range(NX+1)]
+
+
+def check_restart(args, root, ranks):
+    # Keep the hole and its two receiver layers in the fixed half-space.
+    # An external receiver reads the saved value of one of these receivers.
+    source = root / 'np1-shift0.0-phase0'
+    cfg = (source/'case.cfg').read_text().replace('RESTART_SOL= NO', 'RESTART_SOL= YES')
+    cfg = cfg.replace('SOLUTION_FILENAME= restart_sst', 'SOLUTION_FILENAME= input')
+    cfg = cfg.replace('CFL_NUMBER= 0.0001', 'CFL_NUMBER= 0.05')
+    cfg += '\nTURB_FIXED_VALUES= YES\nTURB_FIXED_VALUES_DOMAIN= 0.0095\n'
+    stride = NX+1
+    hole = 10*stride+5
+    outer = hole+60
+    wall = [30, 31, 60, 61, 90, 91]
+    donors = {hole+i+j*stride: hole+70 for i in range(-2, 3) for j in range(-2, 3) if 0 < abs(i)+abs(j) <= 2}
+    donors[outer] = hole+1
+    donors.update({p: 10 for p in wall})
+    initial = bytearray((source/'restart_sst.dat').read_bytes())
+    _, width, count, _, _ = struct.unpack_from('=5i', initial)
+    names = [initial[20+i*33:20+(i+1)*33].split(b'\0')[0].decode() for i in range(width)]
+
+    def offset(p, field):
+        return 20 + 33*width + 8*(p*width + names.index(field))
+
+    struct.pack_into('=d', initial, offset(hole, 'Omega'), 6000.)
+    struct.pack_into('=d', initial, offset(hole+1, 'Omega'), 5000.)
+    states = []
+    for k in (0., 1e-10):
+        work = root / f'restart-np{ranks}-k{k}'
+        work.mkdir()
+        mesh(work/'mesh.su2', 0., 0)
+        (work/'case.cfg').write_text(cfg)
+        with (work/'input.dci').open('w') as f:
+            print('SU2_DCI_LAGGED 1', file=f)
+            print(count, 1, len(donors), file=f)
+            print(hole, file=f)
+            for receiver, donor in donors.items():
+                print(receiver, 1, donor, 1, file=f)
+        for p in wall:
+            struct.pack_into('=d', initial, offset(p, 'Turb_Kin_Energy'), k)
+        (work/'input.dat').write_bytes(initial)
+        solve(args, work, ranks)
+        state = (work/'restart_sst.dat').read_bytes()
+        omega = [struct.unpack_from('=d', state, offset(p, 'Omega'))[0] for p in range(count)]
+        require(omega[hole] == 6000. and omega[outer] == 5000., 'Fixed values changed the hole or lagged snapshot')
+        require(all(struct.unpack_from('=d', state, offset(p, 'Turb_Kin_Energy'))[0] == 0. for p in wall),
+                'The local wall condition must preserve exact zero k')
+        states.append(omega)
+    # The same near-wall F1 limit must apply to both restart representations.
+    require(all(math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-9) for a, b in zip(*states)),
+            'Wall receiver k changed the neighboring omega update')
+    print(f'PASS ranks={ranks} fixed turbulence, lagged restart and wall F1')
 
 
 def main():
@@ -97,6 +153,8 @@ def main():
             bad = [(p, w) for p, w in enumerate(values) if not math.isclose(w, expected, rel_tol=1e-10)]
             require(not bad, f'{ranks} ranks, shift={shift}, phase={phase}, expected {expected}, mismatches {bad[:8]}')
             print(f'PASS ranks={ranks} shift={shift} phase={phase} wall points={len(values)} omega={expected:.12g}')
+    for ranks in sorted({1, args.np}):
+        check_restart(args, root, ranks)
 
 
 if __name__ == '__main__':

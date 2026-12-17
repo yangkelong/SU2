@@ -31,7 +31,7 @@ class CStaticOverset final {
   std::vector<su2double> sendBuffer, recvBuffer;
   Index nOwned = 0, globalSolve = 0, localSolve = 0;
   unsigned short bufferWidth = 0;
-  bool lagged = false;
+  bool lagged = false, restoringSnapshot = false;
   std::vector<bool> sstWall;
   std::vector<std::vector<su2double>> sstWallSpacing;
 
@@ -50,6 +50,9 @@ class CStaticOverset final {
   std::vector<Part> parts;
   std::vector<std::string> blockNames;
   std::vector<std::pair<Index, Index>> blockRanges;
+  std::vector<int> blockZones;  ///< Root-only Tecplot zone for each explicitly mapped source block.
+  /*! \brief Check source blocks against global face connectivity before starting the solver. */
+  void InitializeTecplotZones(const CGeometry& geometry);
   void InitializeSurface(const CGeometry& geometry, const CConfig& config);
 
  public:
@@ -64,11 +67,17 @@ class CStaticOverset final {
   std::vector<std::vector<WallWeight>> wallWeights;
 
  public:
+  /*! \brief Validate overset destinations on the master before opening any run files. */
+  static void ValidateOutputPaths(const CConfig& config, const std::string& configPath);
   bool HasMixsur() const { return !wallWeights.empty(); }
   const WallWeight& Weight(Index marker, Index vertex) const { return wallWeights[marker][vertex]; }
   void WriteTecplot(const CGeometry& geometry, const CConfig& config, CSolver** solvers) const;
   CStaticOverset(const CGeometry& geometry, const CConfig& config);
   bool UsesSnapshot() const { return lagged; }
+  /*! \brief During restart exchange the saved halo values without advancing lagged donor chains. */
+  void SetRestoringSnapshot(bool loading) { restoringSnapshot = loading && lagged; }
+  /*! \brief A lagged adiabatic wall receiver, including partition halo copies. */
+  bool IsSSTWallReceiver(Index point) const { return !sstWall.empty() && sstWall[point]; }
   /*!
    * \brief Return the local wall spacing used by the lagged SST omega condition.
    * \param[in] marker - Local viscous wall marker.

@@ -249,6 +249,8 @@ void CTurbSolver::Impose_Fixed_Values(const CGeometry *geometry, const CConfig *
 
     SU2_OMP_FOR_DYN(omp_chunk_size)
     for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+      /*--- Preserve frozen holes and the receiver snapshot used by lagged donors. ---*/
+      if (IsOversetConstrained(iPoint)) continue;
       if( GeometryToolbox::DotProduct(nDim, geometry->nodes->GetCoord(iPoint), unit_velocity_inf)
         < config->GetTurb_Fixed_Values_MaxScalarProd() ) {
         /*--- Set the solution values and zero the residual ---*/

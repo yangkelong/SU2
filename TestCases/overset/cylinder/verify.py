@@ -141,8 +141,9 @@ def audit_assembly(points, quads, topology, holes, rows):
     field = lambda x, y: 1.375 + .5*x - 3.25*y
     for r, row in rows.items():
         require(row.keys() <= (fg if r in bg else bg) & solve, f"Donor not active on opposite grid at {r}")
-        require(all(isfinite(w) and -1e-12 <= w <= 1.0+1e-12 for w in row.values()),
+        require(all(isfinite(w) and 0 <= w <= 1.0+1e-12 for w in row.values()),
                 f"Invalid donor weight at {r}")
+        require(abs(fsum(row.values()) - 1.0) <= 1e-12, f"Weights do not sum to one at {r}")
         common = set.intersection(*(incidence[d] for d in row))
         require(any(all(orientation(points[a], points[b], points[r]) >= -1e-12
                         for a, b in zip(quads[k], quads[k][1:]+quads[k][:1])) for k in common),

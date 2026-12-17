@@ -85,7 +85,9 @@ def exercise(args, base, name, model='rans', mix=True, plot=True, bad=None):
         segs = [(b, a) for a, b in markers['cylinder']]
         with (root/'wall.mixsur').open('w') as f:
             print('SU2_MIXSUR 1', len(points), len(cells), 3, 3, 1, file=f)
-            print('south north ring', N*N//2, 1, N*N, 2, len(cells), 3, file=f)
+            north = 1 if bad == 'empty' else 2
+            ring = 1 if bad == 'disconnected' else 3
+            print('south north ring', N*N//2, 1, N*N, north, len(cells), ring, file=f)
             print('cylinder skin 2', len(segs)+1, file=f)
             print(3 if bad == 'duplicate' else 1, *segs[0], file=f)
             for k, edge in enumerate(segs):
@@ -99,8 +101,10 @@ def exercise(args, base, name, model='rans', mix=True, plot=True, bad=None):
                                 stdout=log, stderr=subprocess.STDOUT, timeout=120)
     log = (root/'solver.log').read_text()
     if bad:
-        expected = 'duplicate active panel' if bad == 'duplicate' else 'open wall line'
+        expected = {'duplicate': 'duplicate active panel', 'gap': 'open wall line',
+                    'disconnected': 'disconnected block south', 'empty': 'empty source block north'}[bad]
         require(result.returncode and expected in log and not (root/'final').exists(), log[-1000:])
+        require('Begin Solver' not in log and not (root/'restart_rans.dat').exists(), 'Late geometry rejection')
         return 'rejected'
     require(not result.returncode and 'Exit Success' in log, log[-1500:])
     if not plot:
@@ -160,7 +164,7 @@ def main():
     results['plain'] = exercise(args, base, 'plain', mix=False)
     results['loads'] = exercise(args, base, 'loads', plot=False)
     results['off'] = exercise(args, base, 'off', mix=False, plot=False)
-    for name in ('duplicate', 'gap'):
+    for name in ('duplicate', 'gap', 'disconnected', 'empty'):
         results[name] = exercise(args, base, name, bad=name)
     for a, b in [('rans','loads'), ('plain','off')]:
         for filename in ['restart_rans.dat', 'history_rans.csv']:

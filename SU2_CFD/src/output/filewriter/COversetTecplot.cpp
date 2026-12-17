@@ -67,6 +67,41 @@ struct Components {
   }
 };
 
+/* A face shared across an MPI partition is still an interior face. Neither
+ * shared corners nor interpolation rows connect volume zones. Only rank 0
+ * keeps the global labels, numbered in order of first global element ID. */
+vector<int> CellZones(const CGeometry& geo) {
+  const Id ne = geo.GetGlobal_nElemDomain();
+  if (!ne || ne > INT_MAX) Fail("mesh exceeds 32-bit PLT limits");
+  Components clusters(SU2_MPI::GetRank() == MASTER_NODE ? ne : 0);
+  vector<Id> links;
+  for (Id i = 0; i < geo.GetnElem(); ++i) {
+    const auto* e = geo.elem[i];
+    const auto id = e->GetGlobalIndex();
+    if (id >= ne) Fail("invalid global cell index");
+    for (unsigned j = 0; j < e->GetnFaces(); ++j) {
+      const long other = e->GetNeighbor_Elements(j);
+      if (other < 0) continue;
+      const auto nb = geo.elem[other]->GetGlobalIndex();
+      if (nb >= ne) Fail("invalid face neighbor");
+      if (id < nb) {
+        links.push_back(id);
+        links.push_back(nb);
+      }
+    }
+  }
+  Gather(links, MPI_UNSIGNED_LONG, [&](const vector<Id>& chunk) {
+    for (Id k = 0; k < chunk.size(); k += 2) clusters.Join(chunk[k], chunk[k+1]);
+  });
+  vector<int> zones(clusters.parent.size());
+  int count = 0;
+  for (Id i = 0; i < zones.size(); ++i) {
+    const auto first = clusters.Find(i);  // Join always selects the smaller root.
+    zones[i] = first == static_cast<int>(i) ? count++ : zones[first];
+  }
+  return zones;
+}
+
 enum Field { X, Y, Z, ID, STATUS, RHO, U, V, W, PRESSURE, TEMP, MACH, CP, TURB0, TURB1, MUT, ENERGY,
              CFX, CFY, CFZ, YPLUS, HEAT, COUNT };
 using Data = std::array<double, COUNT>;
@@ -174,6 +209,25 @@ void AppendCell(Zone& zone, const Cell& c, const vector<Data>& field, int block,
 }
 }  // namespace
 
+void CStaticOverset::InitializeTecplotZones(const CGeometry& geo) {
+  const auto zones = CellZones(geo);
+  if (SU2_MPI::GetRank() != MASTER_NODE) return;
+  blockZones.assign(blockNames.size(), -1);
+  Id i = 0;
+  for (const auto& range : blockRanges) {
+    const auto block = range.second;
+    auto& zone = blockZones[block];
+    for (; i < range.first; ++i) {
+      if (zone >= 0 && zone != zones[i])
+        Fail("disconnected block " + blockNames[block] + " (BlockID " + std::to_string(block+1) +
+             ", zones " + std::to_string(zone+1) + " and " + std::to_string(zones[i]+1) + ")");
+      zone = zones[i];
+    }
+  }
+  for (Id b = 0; b < blockZones.size(); ++b)
+    if (blockZones[b] < 0) Fail("empty source block " + blockNames[b] + " (BlockID " + std::to_string(b+1) + ")");
+}
+
 void CStaticOverset::WriteTecplot(const CGeometry& geo, const CConfig& cfg, CSolver** solvers) const {
   const bool root = SU2_MPI::GetRank() == MASTER_NODE;
   const auto dim = geo.GetnDim();
@@ -235,26 +289,16 @@ void CStaticOverset::WriteTecplot(const CGeometry& geo, const CConfig& cfg, CSol
     if (root && std::find(seen.begin(), seen.end(), false) != seen.end()) Fail("incomplete point data");
   }
 
-  /* Face neighbors come from SU2's volume connectivity. Every rank holding
-   * a face contributes its link, so a cut through an MPI partition is not a
-   * zone boundary. Neither shared corners nor interpolation rows join zones. */
+  /* Explicit block tables were checked and mapped at initialization. With
+   * no source blocks there is no mapping to validate, so label cells here. */
+  const auto implicitZones = blockRanges.empty() ? CellZones(geo) : vector<int>{};
   vector<Cell> cells(root ? ne : 0);
-  Components clusters(root ? ne : 0);
   {
-    vector<Id> local, links;
+    vector<Id> local;
     for (Index i = 0; i < geo.GetnElem(); ++i) {
       const auto* e = geo.elem[i];
       const auto id = e->GetGlobalIndex();
       if (id >= ne || e->GetnNodes() > 8) Fail("invalid cell index or type");
-      for (unsigned j = 0; j < e->GetnFaces(); ++j) {
-        const long other = e->GetNeighbor_Elements(j);
-        if (other < 0) continue;
-        const auto nb = geo.elem[other]->GetGlobalIndex();
-        if (id < nb) {
-          links.push_back(id);
-          links.push_back(nb);
-        }
-      }
       auto first = e->GetNode(0);
       for (unsigned j = 1; j < e->GetnNodes(); ++j) {
         const auto p = e->GetNode(j);
@@ -278,35 +322,24 @@ void CStaticOverset::WriteTecplot(const CGeometry& geo, const CConfig& cfg, CSol
         }
       }
     });
-    Gather(links, MPI_UNSIGNED_LONG, [&](const vector<Id>& chunk) {
-      for (Id k = 0; k < chunk.size(); k += 2) clusters.Join(chunk[k], chunk[k+1]);
-    });
   }
   if (!root) return;
 
   vector<Zone> volume, wall;
-  vector<int> lookup(np, -1), group(ne, -1);
+  vector<int> lookup(np, -1);
   vector<std::set<int>> members;
   Index run = 0;
-  vector<int> blockZone(blockNames.size(), -1);
   for (Id i = 0; i < ne; ++i) {
-    auto& zone = group[clusters.Find(i)];
-    if (zone < 0) {
-      zone = volume.size();
+    if (!blockRanges.empty() && i >= blockRanges[run].first) ++run;
+    const int block = blockRanges.empty() ? implicitZones[i] : static_cast<int>(blockRanges[run].second);
+    const int zone = blockRanges.empty() ? block : blockZones[block];
+    if (zone == static_cast<int>(volume.size())) {
       volume.emplace_back("", dim == 3 ? 8 : 4, 4);
       members.emplace_back();
-    }
-    int block = zone;
-    if (!blockRanges.empty()) {
-      if (i >= blockRanges[run].first) ++run;
-      block = blockRanges[run].second;
-      if (blockZone[block] >= 0 && blockZone[block] != zone) Fail("disconnected block " + blockNames[block]);
-      blockZone[block] = zone;
     }
     members[zone].insert(block);
     AppendCell(volume[zone], cells[i], data, block, i);
   }
-  if (std::find(blockZone.begin(), blockZone.end(), -1) != blockZone.end()) Fail("empty source block");
   for (Id i = 0; i < volume.size(); ++i) {
     std::ostringstream name;
     name << 'C' << std::setfill('0') << std::setw(2) << i+1;
@@ -351,14 +384,16 @@ void CStaticOverset::WriteTecplot(const CGeometry& geo, const CConfig& cfg, CSol
   const auto stage = dir / ".su2-overset-writing";
   std::error_code ec;
   fs::create_directories(dir, ec);
+  if (ec) Fail("cannot create output directory " + dir.string() + " " + ec.message());
+  /* Aliases are checked before opening the history file. Recheck the
+   * destination type at publication in case it changed during the run. */
   for (const auto* name : {"volume.plt","wall.plt"}) {
     const auto target = dir/name;
-    if (!fs::exists(target)) continue;
-    if (!fs::is_regular_file(target) || fs::is_symlink(target)) Fail("invalid destination " + target.string());
-    for (const auto& input : {cfg.GetMesh_FileName(), cfg.GetOversetDCIFileName(), cfg.GetOversetMixsurFileName()})
-      if (input != "NONE" && fs::equivalent(target, input, ec)) Fail("PLT output aliases an input file");
+    const auto status = fs::symlink_status(target, ec);
+    if (status.type() != fs::file_type::not_found && !fs::is_regular_file(status))
+      Fail("invalid destination " + target.string());
   }
-  if (ec || !fs::create_directory(stage, ec)) Fail("cannot reserve output staging directory " + stage.string());
+  if (!fs::create_directory(stage, ec)) Fail("cannot reserve output staging directory " + stage.string());
   WritePlt(stage/"volume.plt", "SU2 overset volume", body, {"BlockID","CellID","SU2Type","HasHole"}, volume, data);
   WritePlt(stage/"wall.plt", "SU2 overset wall", surface, {"PatchID","Corners"}, wall, data);
   for (const auto* name : {"volume.plt","wall.plt"}) {

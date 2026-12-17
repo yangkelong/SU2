@@ -9,6 +9,7 @@
 #include "../../include/solvers/CStaticOversetAssembly.hpp"
 
 #include <climits>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <numeric>
@@ -79,6 +80,77 @@ int Displacements(const vector<int>& counts, vector<int>& offsets) {
 }
 }  // namespace
 
+void CStaticOverset::ValidateOutputPaths(const CConfig& cfg, const string& configPath) {
+  namespace fs = std::filesystem;
+  if (cfg.GetOversetDCIOutput() == "NONE" && !cfg.GetWriteOversetTecplot()) return;
+
+  /* Check only the additional overset destinations. SU2 permits reading a
+   * restart and writing its successor to the same conventional file. */
+  vector<fs::path> reserved{configPath, cfg.GetMesh_FileName(), cfg.GetHistory_FileName()};
+  for (unsigned short i = 0; i < cfg.GetnConfigFiles(); ++i) reserved.emplace_back(cfg.GetConfigFilename(i));
+  for (const auto& input : {cfg.GetOversetDCIFileName(), cfg.GetOversetMixsurFileName()})
+    if (input != "NONE") reserved.emplace_back(input);
+  if (cfg.GetRestart() || cfg.GetRestart_Flow())
+    reserved.emplace_back(cfg.GetFilename(cfg.GetSolution_FileName(), cfg.GetRead_Binary_Restart() ? ".dat" : ".csv", 0));
+  if (cfg.GetInlet_Profile_From_File()) reserved.emplace_back(cfg.GetInlet_FileName());
+  if (cfg.GetWrt_ForcesBreakdown()) reserved.emplace_back(cfg.GetFilename(cfg.GetBreakdown_FileName(), ".dat", 0));
+
+  /* Main steady-state filenames used by COutput::WriteToFile. */
+  const auto restart = cfg.GetRestart_FileName(), volume = cfg.GetVolume_FileName(), surface = cfg.GetSurfCoeff_FileName();
+  for (unsigned short i = 0; i < cfg.GetnVolumeOutputFiles(); ++i) {
+    using Type = OUTPUT_TYPE;
+    switch (cfg.GetVolumeOutputFiles()[i]) {
+      case Type::RESTART_BINARY: reserved.emplace_back(restart + ".dat"); break;
+      case Type::RESTART_ASCII:
+      case Type::CSV: reserved.emplace_back(restart + ".csv"); break;
+      case Type::SURFACE_CSV: reserved.emplace_back(surface + ".csv"); break;
+      case Type::MESH: reserved.emplace_back(volume + ".su2"); break;
+      case Type::MESH_BINARY: reserved.emplace_back(volume + ".su2b"); break;
+      case Type::TECPLOT_ASCII: reserved.emplace_back(volume + ".dat"); break;
+      case Type::TECPLOT_BINARY: reserved.emplace_back(volume + ".szplt"); break;
+      case Type::SURFACE_TECPLOT_ASCII: reserved.emplace_back(surface + ".dat"); break;
+      case Type::SURFACE_TECPLOT_BINARY: reserved.emplace_back(surface + ".szplt"); break;
+      case Type::PARAVIEW_XML: reserved.emplace_back(volume + ".vtu"); break;
+      case Type::SURFACE_PARAVIEW_XML: reserved.emplace_back(surface + ".vtu"); break;
+      case Type::PARAVIEW_MULTIBLOCK: reserved.emplace_back(volume + ".vtm"); break;
+      case Type::PARAVIEW_ASCII:
+      case Type::PARAVIEW_LEGACY_BINARY: reserved.emplace_back(volume + ".vtk"); break;
+      case Type::SURFACE_PARAVIEW_ASCII:
+      case Type::SURFACE_PARAVIEW_LEGACY_BINARY: reserved.emplace_back(surface + ".vtk"); break;
+      case Type::CGNS: reserved.emplace_back(volume + ".cgns"); break;
+      case Type::SURFACE_CGNS: reserved.emplace_back(surface + ".cgns"); break;
+      case Type::STL_ASCII: reserved.emplace_back(surface + ".stl"); break;
+      default: break;
+    }
+  }
+
+  /* weakly_canonical resolves symlinked parents even for future files.
+   * Existing hard links additionally require a filesystem identity check.
+   * Refuse symlink destinations, including ones with a missing referent. */
+  auto reserve = [&](const fs::path& path) {
+    const auto status = fs::symlink_status(path);
+    if (path.filename().empty() || (fs::exists(status) && !fs::is_regular_file(status)))
+      Fail("invalid overset output destination " + path.string());
+    const auto normalized = fs::weakly_canonical(fs::absolute(path));
+    for (const auto& other : reserved) {
+      if (normalized == fs::weakly_canonical(fs::absolute(other)) ||
+          (fs::exists(status) && fs::exists(other) && fs::equivalent(path, other)))
+        Fail("overset output " + path.string() + " conflicts with " + other.string() + ". Choose distinct paths.");
+    }
+    reserved.push_back(path);
+  };
+  try {
+    if (cfg.GetOversetDCIOutput() != "NONE") reserve(cfg.GetOversetDCIOutput());
+    if (cfg.GetWriteOversetTecplot()) {
+      const fs::path dir(cfg.GetOversetTecplotDir());
+      reserve(dir / "volume.plt");
+      reserve(dir / "wall.plt");
+    }
+  } catch (const fs::filesystem_error& error) {
+    Fail("cannot validate output paths: " + string(error.what()));
+  }
+}
+
 CStaticOverset::CStaticOverset(const CGeometry& geometry, const CConfig& config)
     : nOwned(geometry.GetnPointDomain()) {
   const auto solver = config.GetKind_Solver();
@@ -130,11 +202,12 @@ CStaticOverset::CStaticOverset(const CGeometry& geometry, const CConfig& config)
   for (auto& r : owner)
     if (--r < 0) Fail("missing owner for a global point.");
 
-  /* A SOLVE--receiver flux reconstructs from both endpoints. The receiver's
-   * native gradient and local limiter use its direct neighbors, so require
-   * two layers even for inviscid MUSCL. Check the middle vertex on its owner,
+  /* A SOLVE--receiver flux uses both endpoints. The receiver's gradient,
+   * local limiter and MSW pressure sensor use its direct neighbors, even
+   * for first-order MSW. Check the middle vertex on its owner,
    * whose adjacency includes halo points on either side of an MPI cut. */
-  const bool needsTwoLayers = config.GetViscous() || config.GetMUSCL_Flow();
+  const bool needsTwoLayers =
+      config.GetViscous() || config.GetMUSCL_Flow() || config.GetKind_Upwind_Flow() == UPWIND::MSW;
   for (Index p = 0; p < nOwned; ++p) {
     if (kind[p] == Kind::Hole) continue;
     bool hole = false, solve = false;
@@ -144,7 +217,7 @@ CStaticOverset::CStaticOverset(const CGeometry& geometry, const CConfig& config)
     }
     if (hole && kind[p] == Kind::Solve) Fail("SOLVE-HOLE edge at point " + to_string(nodes->GetGlobalIndex(p)));
     if (hole && solve && needsTwoLayers)
-      Fail("viscous fluxes and MUSCL reconstruction need two receiver layers next to holes. "
+      Fail("viscous fluxes, MUSCL and MSW need two receiver layers next to holes. "
            "Receiver touching both SOLVE and HOLE at point " + to_string(nodes->GetGlobalIndex(p)));
   }
   /* At a wall/overset intersection the two prescriptions must agree.
@@ -166,7 +239,6 @@ CStaticOverset::CStaticOverset(const CGeometry& geometry, const CConfig& config)
       if (artificial && !IsConstrained(p)) Fail("uncovered MARKER_OVERSET boundary.");
       if (artificial) continue;
       if (flags) local[nodes->GetGlobalIndex(p)] |= flags;
-      if (sst && wallTransfer && kind[p] == Kind::Receiver) sstWall[p] = true;
       if (IsConstrained(p) && !(wallTransfer && kind[p] == Kind::Receiver))
         Fail("solid wall point " + to_string(nodes->GetGlobalIndex(p)) + " must remain active.");
     }
@@ -181,7 +253,12 @@ CStaticOverset::CStaticOverset(const CGeometry& geometry, const CConfig& config)
           Fail("adiabatic wall receiver requires active wall donors and nonnegative weights at " +
                to_string(row.receiver));
     }
-    if (sst) CacheSSTWallSpacing(geometry, config, wall);
+    if (sst) {
+      /* A halo may not have the marker locally. Use the same classification for F1 and projection. */
+      for (Index p = 0; p < kind.size(); ++p)
+        sstWall[p] = kind[p] == Kind::Receiver && (wall[nodes->GetGlobalIndex(p)] & adiabaticWallBit);
+      CacheSSTWallSpacing(geometry, config, wall);
+    }
   }
 
   /* Unique remote point requests, grouped by their owning rank. Keep the
@@ -247,13 +324,10 @@ CStaticOverset::CStaticOverset(const CGeometry& geometry, const CConfig& config)
     if (lagged)
       std::cout << "Overset snapshot update: fringe_terms=" << fringeTerms << " negative_terms=" << negativeTerms
                 << std::endl;
-    if (output != "NONE") {
-      if (output == input || output == config.GetMesh_FileName()) Fail("choose an output file distinct from the inputs.");
-      WriteConnectivity(output, n, data, lagged);
-    }
   }
   if (config.GetOversetMixsurFileName() != "NONE" || config.GetWriteOversetTecplot())
     InitializeSurface(geometry, config);
+  if (rank == MASTER_NODE && output != "NONE") WriteConnectivity(output, n, data, lagged);
   if (!config.GetVerifyOversetDCI()) return;
 
   /* Exercise the actual schedule twice, including cross-rank donors. The
@@ -311,6 +385,7 @@ void CStaticOverset::CacheSSTWallSpacing(const CGeometry& geometry, const CConfi
 }
 
 void CStaticOverset::Apply(su2activematrix& solution, bool sst) {
+  if (restoringSnapshot) return;
   const auto width = solution.cols();
   if (sst && width != 2) Fail("SST overset requires exactly two transported variables.");
   /* Match CTurbSSTSolver bounds for the non-DIMENSIONLESS_LIMIT model. */

@@ -6145,8 +6145,6 @@ void CConfig::SetMarkers(SU2_COMPONENT val_software) {
   if (!GetOverset() && (VerifyOversetDCI || OversetDCI_Output != "NONE" ||
                         WriteOversetTecplot || OversetMixsur_FileName != "NONE"))
     SU2_MPI::Error("Overset diagnostics require MARKER_OVERSET or OVERSET_DCI_FILENAME.", CURRENT_FUNCTION);
-  if (OversetMixsur_FileName != "NONE" && OversetMixsur_FileName == OversetDCI_Output)
-    SU2_MPI::Error("OVERSET_DCI_OUTPUT must not overwrite the MIXSUR input.", CURRENT_FUNCTION);
   if (GetOverset() && (MUSCL_Turb || Kind_ConvNumScheme_Flow != SPACE_UPWIND))
     SU2_MPI::Error("Static overset requires upwind flow and first-order turbulence (MUSCL_TURB= NO).",
                    CURRENT_FUNCTION);

@@ -244,6 +244,10 @@ void CTurbSSTSolver::Postprocessing(CGeometry *geometry, CSolver **solver_contai
     const su2double StrainMag = max(flowNodes->GetStrainMag(iPoint), 1e-12);
     nodes->SetBlendingFunc(iPoint, mu, dist, rho, config->GetKind_Trans_Model());
 
+    /*--- Wall receivers retain exact k = 0, making the cross-diffusion bound in F1 zero.
+     * Use the smooth-wall limit on both owned and halo copies without changing k or omega. ---*/
+    if (overset && overset->IsSSTWallReceiver(iPoint)) nodes->SetF1blending(iPoint, 1.0);
+
     const su2double F2 = nodes->GetF2blending(iPoint);
 
     /*--- Compute the eddy viscosity ---*/
