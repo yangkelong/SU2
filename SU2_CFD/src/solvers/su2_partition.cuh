@@ -591,7 +591,7 @@ class PartitionedEuler final : public DeviceEuler {
     auto& v = local.v;
     double* w = local.basis + size_t(column) * local.o.points * K;
     if constexpr (K == N) {
-      applyMatrix<<<blocks(count), threads, 0, local.stream>>>(count, v, v.localZ, w, rows);
+      multiplyFlow(count, v, v.localZ, w, local.stream, rows, local.flowIndex);
     } else {
       applyTurbulence<K><<<blocks(count), threads, 0, local.stream>>>(count, v, v.localZ, w, rows);
     }

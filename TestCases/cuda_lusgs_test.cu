@@ -54,6 +54,8 @@ double verify(bool level, unsigned n, bool wide) {
       if (e.left==i) m.incident.push_back(j);
       if (e.right==i) m.incident.push_back(-j);
     }
+    // Force a higher column before a lower one, including a cut edge.
+    if (i == 5) std::reverse(m.incident.begin() + m.row.back(), m.incident.end());
     m.row.push_back(m.incident.size());
     Face f{};
     f.passive=i==2;
@@ -85,6 +87,49 @@ double verify(bool level, unsigned n, bool wide) {
   v.left=buf.copy(left); v.right=buf.copy(right); v.inverse=buf.copy(inv);
   auto* x=buf.copy(rhs);
   auto* z=buf.copy(std::vector<double>((n+2)*K,1.e6));
+  flow_rows::Index cached{};
+  if constexpr (K == 5) {
+    const size_t entries = m.row[n];
+    auto* column = buf.copy(std::vector<unsigned>(entries + n));
+    auto* split = column + entries;
+    flow_rows::buildIndex<<<blocks(n), threads>>>(v, n, column, split);
+    gpuErrChk(cudaDeviceSynchronize());
+    if (split[5] != ~0u || split[0] != 0 || split[n-1] != entries)
+      throw std::runtime_error("Incorrect flow triangle boundaries");
+    cached = {column, split};
+    // A nontrivial diagonal and halo values distinguish a projected sum from
+    // a projection of the complete product. Exercise irregular row lists too.
+    v.diagonal=v.inverse;
+    auto ext=rhs;
+    for (unsigned i=0;i<2*K;++i) ext.push_back(.12*i-.35);
+    auto* input=buf.copy(ext);
+    auto* expected=buf.copy(std::vector<double>(n*K));
+    auto* actual=buf.copy(std::vector<double>(n*K));
+    std::vector<unsigned> subset;
+    for (unsigned i=n;i-->0;) if (i%4!=0 || i==4) subset.push_back(i);
+    auto* indices=buf.copy(subset);
+    for (bool subsetOnly:{true,false}) {
+      const unsigned count=subsetOnly?subset.size():n;
+      auto* rows=subsetOnly?indices:nullptr;
+      applyMatrix<<<blocks(count), threads>>>(count,v,input,expected,rows);
+      gpuErrChk(cudaDeviceSynchronize());
+      for (const auto index : {flow_rows::Index{}, cached}) {
+        std::fill(actual,actual+n*K,0.);
+        multiplyFlow(count,v,input,actual,nullptr,rows,index);
+        gpuErrChk(cudaDeviceSynchronize());
+        for (unsigned a=0;a<n*K;++a)
+          if (!std::isfinite(actual[a]) || actual[a]!=expected[a]) throw std::runtime_error("Flow SpMV mismatch");
+      }
+    }
+    // A captured Krylov column may be submitted after an earlier one converged.
+    v.krylov->done=true;
+    std::fill(actual,actual+n*K,-17.);
+    multiplyFlow(n,v,input,actual,nullptr,nullptr,cached);
+    gpuErrChk(cudaDeviceSynchronize());
+    if (!std::all_of(actual,actual+n*K,[](double a){return a==-17.;}))
+      throw std::runtime_error("Completed flow solve modified the output");
+    v.krylov->done=false;
+  }
   std::vector<unsigned> order(n), rank(n);
   std::iota(order.begin(),order.end(),0u);
   if (level) {
@@ -101,6 +146,20 @@ double verify(bool level, unsigned n, bool wide) {
     for (size_t i=1;i<p.backwardOffsets.size();++i)
       solveLUSGS<K,false><<<blocks(p.backwardOffsets[i]-p.backwardOffsets[i-1]),threads>>>(
           v,f,p.backwardOffsets[i-1],p.backwardOffsets[i],x,z);
+    if constexpr (K==5) {
+      gpuErrChk(cudaDeviceSynchronize());
+      std::vector<double> expected(z,z+n*K);
+      using namespace flow_rows;
+      for (const auto index : {Index{}, cached}) {
+        std::fill(z,z+n*K,-17.);
+        for (size_t i=1;i<p.forwardOffsets.size();++i)
+          launch<Operation::Forward>(v,index,f.forward,p.forwardOffsets[i-1],p.forwardOffsets[i],n,x,z,nullptr);
+        for (size_t i=1;i<p.backwardOffsets.size();++i)
+          launch<Operation::Backward>(v,index,f.backward,p.backwardOffsets[i-1],p.backwardOffsets[i],n,x,z,nullptr);
+        gpuErrChk(cudaDeviceSynchronize());
+        if (!std::equal(expected.begin(),expected.end(),z)) throw std::runtime_error("Flow LU-SGS mismatch");
+      }
+    }
   } else {
     IluPattern p(m,n);
     order=p.order;

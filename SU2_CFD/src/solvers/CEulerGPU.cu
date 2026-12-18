@@ -512,6 +512,17 @@ __global__ void applyMatrix(unsigned points, View<D> v, const double* x, double*
   for (int k = 0; k < N; ++k) y[i * N + k] = result[k];
 }
 
+#include "su2_flow_rows.cuh"
+
+template <int D>
+void multiplyFlow(unsigned count, View<D> v, const double* x, double* y, cudaStream_t stream,
+                  const unsigned* rows = nullptr, flow_rows::Index index = {}) {
+  if constexpr (D == 3)
+    flow_rows::launch<flow_rows::Operation::Multiply>(v, index, rows, 0, count, count, x, y, stream);
+  else
+    applyMatrix<<<blocks(count), threads, 0, stream>>>(count, v, x, y, rows);
+}
+
 template <int D, bool Implicit>
 __global__ void advance(Options o, View<D> v) {
   constexpr int N = D + 2;
@@ -662,6 +673,7 @@ class ResidentEuler final : public DeviceEuler {
   std::vector<unsigned> rasOffsets, rasCoreOffsets;
   double *luSgsForward = nullptr, *luSgsWork = nullptr;
   LuSgsLevelView luSgsLevel{};
+  flow_rows::Index flowIndex{};
   std::vector<unsigned> colors, forwardLevels, backwardLevels;
 
   /// Upload the shared owned-row permutation and return the number of local off-diagonal blocks.
@@ -786,12 +798,21 @@ class ResidentEuler final : public DeviceEuler {
             v, luSgsColor, colors[c - 1], colors[c], x, z);
       return;
     }
-    for (size_t level = 1; level < forwardLevels.size(); ++level)
-      solveLUSGS<K, true><<<blocks(forwardLevels[level] - forwardLevels[level - 1]), threads, 0, stream>>>(
-          v, luSgsLevel, forwardLevels[level - 1], forwardLevels[level], x, z);
-    for (size_t level = 1; level < backwardLevels.size(); ++level)
-      solveLUSGS<K, false><<<blocks(backwardLevels[level] - backwardLevels[level - 1]), threads, 0, stream>>>(
-          v, luSgsLevel, backwardLevels[level - 1], backwardLevels[level], x, z);
+    auto sweep = [&](auto direction, const auto& levels) {
+      constexpr bool forward = decltype(direction)::value;
+      for (size_t level = 1; level < levels.size(); ++level) {
+        const unsigned begin = levels[level - 1], end = levels[level];
+        if constexpr (K == 5) {
+          constexpr auto op = forward ? flow_rows::Operation::Forward : flow_rows::Operation::Backward;
+          const auto* rows = forward ? luSgsLevel.forward : luSgsLevel.backward;
+          flow_rows::launch<op>(v, flowIndex, rows, begin, end, o.points, x, z, stream);
+        } else {
+          solveLUSGS<K, forward><<<blocks(end - begin), threads, 0, stream>>>(v, luSgsLevel, begin, end, x, z);
+        }
+      }
+    };
+    sweep(std::true_type{}, forwardLevels);
+    sweep(std::false_type{}, backwardLevels);
   }
 
   template <int K>
@@ -832,7 +853,7 @@ class ResidentEuler final : public DeviceEuler {
       direction<K>(i, restart);
       auto* w = basis + (restart ? 0 : size_t(i + 1) * o.points * K);
       if constexpr (K == N)
-        applyMatrix<<<blocks(o.points), threads, 0, stream>>>(o.points, v, v.localZ, w);
+        multiplyFlow(o.points, v, v.localZ, w, stream, nullptr, flowIndex);
       else
         applyTurbulence<K><<<blocks(o.points), threads, 0, stream>>>(o.points, v, v.localZ, w);
     };
@@ -1096,6 +1117,20 @@ class ResidentEuler final : public DeviceEuler {
     /*--- Capture the fixed sequence once. Krylov convergence and all scalar
      * dependencies are on the device, so no host reads interrupt the graph. ---*/
     gpuErrChk(cudaStreamCreate(&stream));
+    if constexpr (D == 3) {
+      const char* setting = std::getenv("SU2_CUDA_FLOW_INDEX");
+      if (o.steps && !o.amgx && o.luSgs == LuSgs::Level && o.points && (!setting || std::string(setting) != "0")) {
+        const size_t entries = mesh.row[o.points];
+        auto* column = allocate<unsigned>(entries + o.points);
+        auto* split = column + entries;
+        flowIndex = {column, split};
+        flow_rows::buildIndex<<<blocks(o.points), threads, 0, stream>>>(v, o.points, column, split);
+        gpuErrChk(cudaPeekAtLastError());
+        if (o.mpiRank == 0)
+          std::cout << "CUDA shared flow index for SpMV and LEVEL LU-SGS, " << entries << " entries, "
+                    << (entries + o.points) * sizeof(unsigned) << " bytes" << std::endl;
+      }
+    }
     if (o.adaptive) {
       v.localCfl = allocate<double>(o.points);
       v.relax = allocate<double>(o.points);
