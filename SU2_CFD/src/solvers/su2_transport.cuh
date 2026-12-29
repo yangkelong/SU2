@@ -279,11 +279,12 @@ __global__ void scalarStats(Options o, View<D> v) {
   __shared__ unsigned id[128];
   const unsigned t = threadIdx.x, k = blockIdx.x;
   double norm = 0, maximum = 0;
-  unsigned location = 0;
+  unsigned location = o.overset ? ~0u : 0;
   for (size_t i = t; i < o.points; i += blockDim.x) {
+    if (v.overset && v.overset[i]) continue;
     const double r = fabs(v.scalarRes[i * o.scalars + k]);
     norm += r * r;
-    if (r > maximum) {
+    if (r > maximum || location == ~0u) {
       maximum = r;
       location = i;
     }
@@ -295,7 +296,8 @@ __global__ void scalarStats(Options o, View<D> v) {
     __syncthreads();
     if (t < stride) {
       sum[t] += sum[t + stride];
-      if (peak[t + stride] > peak[t]) {
+      if (peak[t + stride] > peak[t] ||
+          (o.overset && peak[t + stride] == peak[t] && id[t + stride] < id[t])) {
         peak[t] = peak[t + stride];
         id[t] = id[t + stride];
       }
@@ -309,8 +311,10 @@ __global__ void scalarStats(Options o, View<D> v) {
       if (v.krylov->failed || !isfinite(v.krylov->relative)) atomicExch(&v.report->failed, 1);
     }
     if (!isfinite(sum[0])) atomicExch(&v.report->failed, 1);
-    v.stats->rms[k] = fmax(o.epsilon * o.epsilon, sqrt(sum[0] / o.points));
-    v.stats->maximum[k] = fmax(o.epsilon * o.epsilon, peak[0]);
-    v.stats->location[k] = id[0];
+    const auto count = o.overset ? o.solvePoints : o.points;
+    const double floor = o.overset && (o.devices > 1 || o.amgx) ? 0.0 : o.epsilon * o.epsilon;
+    v.stats->rms[k] = fmax(floor, count ? sqrt(sum[0] / count) : 0.0);
+    v.stats->maximum[k] = fmax(floor, peak[0]);
+    v.stats->location[k] = count ? id[0] : 0;
   }
 }

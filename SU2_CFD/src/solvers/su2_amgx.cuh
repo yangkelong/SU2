@@ -6,18 +6,7 @@
  */
 #pragma once
 
-// Keep SU2's original edge Jacobians. AmgX expects one dense block per
-// directed entry, including constrained wall/periodic rows.
-template <int K, int D>
-__global__ void packAmgx(unsigned rows, View<D> v, double* values) {
-  const size_t i = blockDim.x * blockIdx.x + threadIdx.x;
-  if (i >= rows) return;
-  constexpr int B = K * K;
-  double* diag = values + (i + v.row[i]) * B;
-  for (int k = 0; k < B; ++k) diag[k] = v.diagonal[i * B + k];
-  for (unsigned a = v.row[i]; a < v.row[i+1]; ++a)
-    iluBlock<K>(v, i, a, values + (i + a + 1) * B);
-}
+#include "su2_amgx_rows.cuh"
 
 // Verify the downloaded increment using SU2's own distributed matrix product.
 // The library's estimated Krylov residual need not be the true residual.
@@ -220,6 +209,8 @@ class AmgxMatrix {
     }
     check(AMGX_vector_download(x, v.increment));
     gpuErrChk(cudaDeviceSynchronize());
+    if (v.overset)
+      constrainAmgxIncrement<K><<<blocks(n), threads, 0, stream>>>(n, v.overset, v.increment);
     return iterations;
   }
 };

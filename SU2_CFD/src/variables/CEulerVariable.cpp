@@ -51,8 +51,8 @@ unsigned long EulerNSecVar(const CConfig *config) {
 }
 
 CEulerVariable::CEulerVariable(su2double density, const su2double *velocity, su2double energy, unsigned long npoint,
-                               unsigned long ndim, unsigned long nvar, const CConfig *config)
-  : CFlowVariable(npoint, ndim, nvar, ndim + 9, EulerNPrimVarGrad(config, ndim), config),
+                               unsigned long ndim, unsigned long nvar, const CConfig *config, bool residentOutput)
+  : CFlowVariable(npoint, ndim, nvar, ndim + 9, EulerNPrimVarGrad(config, ndim), config, residentOutput),
     indices(ndim, 0) {
 
   const bool dual_time = (config->GetTime_Marching() == TIME_MARCHING::DT_STEPPING_1ST) ||
@@ -65,6 +65,15 @@ CEulerVariable::CEulerVariable(su2double density, const su2double *velocity, su2
 
   su2double val_solution[5] = {su2double(1.0), velocity[0], velocity[1], energy, energy};
   if(nDim==3) val_solution[3] = velocity[2];
+
+  if (residentOutput) {
+    // SetPrimVar may restore the old conservative state during host output.
+    SU2_OMP(parallel for schedule(static) if(nPoint > 32768))
+    for (unsigned long i = 0; i < nPoint; ++i)
+      for (unsigned short k = 0; k < nVar; ++k)
+        Solution_Old(i,k) = Solution(i,k) = density * val_solution[k];
+    return;
+  }
 
   for(unsigned long iPoint = 0; iPoint < nPoint; ++iPoint)
     for (unsigned long iVar = 0; iVar < nVar; ++iVar)

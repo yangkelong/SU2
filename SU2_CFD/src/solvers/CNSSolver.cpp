@@ -302,6 +302,7 @@ void CNSSolver::Evaluate_ObjFunc(const CConfig *config, CSolver**) {
 }
 
 void CNSSolver::SetRoe_Dissipation(CGeometry *geometry, CConfig *config){
+  if (geometry->deviceWall) return;  // Resident Roe sensors use the device distances.
   SU2_ZONE_SCOPED
 
   const unsigned short kind_roe_dissipation = config->GetKind_RoeLowDiss();

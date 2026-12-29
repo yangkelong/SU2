@@ -54,6 +54,7 @@ extern "C" {
 #include <cstdint>
 
 #include "primal_grid/CPrimalGrid.hpp"
+#include "primal_grid/CHexahedron.hpp"
 #include "dual_grid/CDualGrid.hpp"
 #include "dual_grid/CPoint.hpp"
 #include "dual_grid/CEdge.hpp"
@@ -66,6 +67,9 @@ extern "C" {
 
 using namespace std;
 
+namespace su2wall { struct DeviceWall; }
+namespace su2gpu { struct DeviceMesh; }
+
 /*!
  * \class CGeometry
  * \brief Parent class for defining the geometry of the problem (complete geometry,
@@ -74,6 +78,10 @@ using namespace std;
  */
 class CGeometry {
  public:
+  // Set only for device-resident wall queries. Shared by the resident mesh partitions.
+  std::shared_ptr<const su2wall::DeviceWall> deviceWall;
+  std::shared_ptr<su2gpu::DeviceMesh> deviceMesh;
+
   /*!
    * \brief Aggregates the full symmetric CSR and its LDU split (L strictly-lower, U strictly-upper).
    *        Built together lazily via GetSparsePattern; all three are always valid once non-empty.
@@ -244,6 +252,9 @@ class CGeometry {
 
  protected:
   mutable CLineletInfo lineletInfo;
+
+  // When populated, elem is a non-owning index into these blocks.
+  std::vector<std::unique_ptr<CPooledHexahedron[]>> hexBlocks;
 
  public:
   /*--- Main geometric elements of the grid. ---*/
@@ -765,6 +776,7 @@ class CGeometry {
    * \param[in] val_npoint - Number of grid points.
    */
   inline void SetnPoint(unsigned long val_npoint) { nPoint = val_npoint; }
+  inline void SetnEdge(unsigned long val_nedge) { nEdge = val_nedge; }
 
   /*!
    * \brief Set the number of grid points in the domain.

@@ -6,6 +6,16 @@
  */
 #pragma once
 
+// CTurbSolver::Impose_Fixed_Values acts only on owned SOLVE points. The
+// normal scalar halo exchange distributes the resulting values to ghosts.
+template <int D>
+__device__ inline bool fixedTurbulence(const Options& o, const View<D>& v, size_t i) {
+  if (!o.fixedTurb) return false;
+  double projection = 0.;
+  for (int d = 0; d < D; ++d) projection += v.coord[i * D + d] * o.fixedTurbDirection[d];
+  return projection < o.fixedTurbThreshold;
+}
+
 /*--- SetDualTime_Solver resets local CFL to the flow CFL at each physical
  * step boundary, including the turbulence system. ---*/
 template <int D>
@@ -88,7 +98,9 @@ __global__ void blendSST(Options o, View<D> v) {
   const double a = sqrt(k) / (0.09 * w * dist + eps2);
   const double b = 500 * laminarViscosity(o, v.state[i]) / (rho * dist * dist * w + eps2);
   const double x = fmin(fmax(a, b), 4 * rho * 0.856 * k / (cd * dist * dist + eps2));
-  v.blend[i] = tanh(pow(x, 4));
+  // At an adiabatic wall receiver k can be exactly zero. Match the host
+  // near-wall limit on both owned points and stencil ghosts.
+  v.blend[i] = v.overset && v.overset[i] == 3 ? 1.0 : tanh(pow(x, 4));
   const double f2 = tanh(pow(fmax(2 * a, b), 2));
   const double shear = fmax(sqrt(shearSquared(o, v, i, o.sst2003)), 1e-12);
   v.eddy[i] = rho * 0.31 * k / fmax(0.31 * w, shear * f2);
@@ -121,6 +133,14 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.points) return;
   constexpr int B = K * K;
+  if (v.overset && v.overset[i]) {
+    freezeOversetRow<K>(v, i, v.scalarRes, o.steps != 0);
+    // Turbulence uses directed incident blocks, unlike the shared flow edges.
+    if (o.steps)
+      for (size_t a = v.row[i]; a < v.row[i + 1]; ++a)
+        for (int b = 0; b < B; ++b) v.left[a * B + b] = 0.0;
+    return;
+  }
   const double ri = v.state[i].rho;
   const auto* yi = v.scalar + i * K;
   double sum[K]{}, diag[B]{};
@@ -221,7 +241,7 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
   bool wall = false;
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
-    if (face.kind == Boundary::Periodic || face.kind == Boundary::Slip) continue;
+    if (face.kind == Boundary::Periodic || face.kind == Boundary::Slip || face.kind == Boundary::Overset) continue;
     if (face.kind == Boundary::HeatTransfer) continue;  // No scalar BC in SU2 for this marker.
     if (face.noSlip) {
       wall = true;
@@ -248,9 +268,12 @@ __global__ void assembleTurbulence(Options o, View<D> v) {
       diag[k * K + k] += fmax(q, 0.0);
     }
   }
-  for (int k = 0; k < K; ++k) v.scalarRes[i * K + k] = wall ? 0 : (o.steps ? -sum[k] : sum[k]);
+  // Defer the value change until updateTurbulence. Neighboring rows still
+  // read the pre-BC state during this kernel.
+  const bool strong = wall || fixedTurbulence(o, v, i);
+  for (int k = 0; k < K; ++k) v.scalarRes[i * K + k] = strong ? 0 : (o.steps ? -sum[k] : sum[k]);
   if (!o.steps) return;
-  if (wall) {
+  if (strong) {
     for (int b = 0; b < B; ++b) diag[b] = (b % (K + 1) == 0);
     for (size_t a = v.row[i]; a < v.row[i + 1]; ++a)
       for (int b = 0; b < B; ++b) v.left[a * B + b] = 0;
@@ -267,6 +290,10 @@ __global__ void applyTurbulence(unsigned points, View<D> v, const double* x, dou
   const size_t row = blockIdx.x * blockDim.x + threadIdx.x;
   if (row >= points || v.krylov->done) return;
   const size_t i = rows ? rows[row] : row;
+  if (v.overset && v.overset[i]) {
+    for (int k = 0; k < K; ++k) y[i * K + k] = x[i * K + k];
+    return;
+  }
   double result[K]{};
   multiplyAdd<K>(v.diagonal + i * K * K, x + i * K, 1.0, result);
   for (size_t a = v.row[i]; a < v.row[i + 1]; ++a) {
@@ -289,17 +316,30 @@ __global__ void updateTurbulence(Options o, View<D> v) {
   double* y = v.scalar + i * K;
   v.flowTurb[i * K] = v.eddy[i];
   if constexpr (K == 2) v.flowTurb[i * K + 1] = y[0];
+  const auto kind = v.overset ? v.overset[i] : 0;
+  if (kind && kind != 3) return;
+  // Match CIntegration: a strong wall condition takes precedence over the
+  // fixed inflow half-space. Never overwrite a lagged donor snapshot.
+  const bool fixed = !kind && fixedTurbulence(o, v, i);
+  if (fixed)
+    for (int k = 0; k < K; ++k) y[k] = o.scalarInf[k];
   for (unsigned a = v.boundary[i]; a < v.boundary[i + 1]; ++a) {
     const auto& face = v.faces[a];
     if (!face.noSlip || face.kind == Boundary::HeatTransfer) continue;
     y[0] = 0;
-    if constexpr (K == 2) y[1] = 60 * laminarViscosity(o, v.state[i]) / (rho * 0.075 * face.spacing * face.spacing);
+    if constexpr (K == 2) {
+      const double h = v.overset && face.oversetSpacing > 0.0 ? face.oversetSpacing : face.spacing;
+      y[1] = 60 * laminarViscosity(o, v.state[i]) / (rho * 0.075 * h * h);
+    }
   }
+  // A constrained SST wall uses the local condition above without the
+  // transport update, its k floor, or interpolation from a different wall.
+  if (kind) return;
   const double volume = v.fullVolume[i];
   double du[K], relax = 1;
   for (int k = 0; k < K; ++k) {
     const auto b = i * K + k;
-    du[k] = o.steps ? v.increment[b] : -turbDt(o, v, i) / volume * v.scalarRes[b];
+    du[k] = fixed ? 0. : (o.steps ? v.increment[b] : -turbDt(o, v, i) / volume * v.scalarRes[b]);
     const double ratio = fabs(du[k] / (weight * y[k] + o.epsilon));
     if (ratio > o.maxTurb) relax = fmin(relax, o.maxTurb / ratio);
   }

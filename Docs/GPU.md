@@ -2,13 +2,15 @@
 
 查阅 [GPU 功能覆盖与限制](GPU_Coverage.md)，可按物理模型、数值方法和边界条件核对配置组合。
 
-本分支以 SU2 8.6.0（`6c0e5c5c72`）为基线。GPU 路径覆盖定常可压缩和不可压缩无黏流、可压缩层流、SA 和 SST 湍流及被动组分输运。可压缩 Euler、层流与 RANS 还支持单进程多卡、MPI 一进程一卡和固定步长非定常推进。每步从原始变量、通量、边界条件到更新流场、归约残差和计算气动力均在 GPU 上完成。初始网格处理和文件读写使用 SU2 的主机代码。外层收敛与输出调度继续使用原有监控器，根据 GPU 返回的统计量判断。
+本分支以 SU2 8.6.0（`6c0e5c5c72`）为基线。GPU 路径覆盖定常可压缩和不可压缩无黏流、可压缩层流、SA 和 SST 湍流及被动组分输运。可压缩 Euler、层流与 RANS 还支持单进程多卡、MPI 一进程一卡和固定步长非定常推进。每步从原始变量、通量、边界条件到更新流场、归约残差和计算气动力均在 GPU 上完成。文件读写仍在主机上执行。单进程三维静态网格的部分初始化可在 GPU 上完成。外层收敛与输出调度继续使用原有监控器，根据 GPU 返回的统计量判断。
 
 | 配置组合 | 计算位置 | 适用场景 |
 | --- | --- | --- |
 | `ENABLE_CUDA= NO` 且 `CUDA_FLOW= NO` | 常规 CPU | 默认配置及数值基准 |
 | `ENABLE_CUDA= YES` 且 `CUDA_FLOW= NO` | CPU 组装和更新，GPU 加速线性求解 | 需要保留已有离散、模型或多重网格时，见文末的混合路径 |
 | **两项均为 `YES`** | **求解迭代在 GPU 上，流场与矩阵常驻显存** | 下文的二维翼型和三维箱体。超出支持范围时直接报错 |
+
+`gpu-oset` 分支已接入静态单区重叠网格。配置、适用条件、通信和 W2 结果见 [GPU 重叠网格](GPU_Overset.md)。
 
 ## 构建与运行
 
@@ -314,6 +316,121 @@ python3 TestCases/cuda_limiter_regression.py build-gpu/SU2_CFD/src/SU2_CFD --gpu
 **适用限制**　黏性路径可用 `VISCOSITY_MODEL= CONSTANT_VISCOSITY` 或 `SUTHERLAND`，导热模型为 `CONSTANT_PRANDTL`。Sutherland 使用正的 `MU_REF` 和 `MU_T_REF`、非负 `SUTHERLAND_CONSTANT`。GPU 由局部温度计算黏度，用于扩散通量、热传导、时间步、壁面应力和湍流输运。RANS 和多组分输运分别可用，当前不支持同时开启。组分不反馈密度、黏度或热物性，未加入化学反应。不可压缩黏性流、SST 的附加修正选项、壁面函数、变黏度、动网格、多区、伴随及多机求解未覆盖。Runge–Kutta、自适应 CFL 和多重网格也不在完整 GPU 路径内。旧的线性求解加速路径单独保留。
 
 **运行和验收**　在独立目录用 `SU2_CFD -t 1 /path/to/QuickStart/rans_sa_box_cuda.cfg` 等命令运行内置箱体。启动日志应显示 `CUDA resident` 和对应的模型名称。基础输运箱体示例为 13 × 9 × 7 的非均匀流场验证，均运行 20 步，不能据此推断收敛速度。上面的回归脚本会对每个模型再生成一个二维翼型配置，比较两端每步的残差、气动力、力矩等非计时列，以及重启场的所有列。SA、SST 和多组分测试还要求输运变量非负且空间变化非零。输入超出已支持的配置时应修正输入，不要把不同模型的测时混用。
+
+### 单进程三维静态网格初始化
+
+启用全流程 CUDA 求解、单区、无网格运动或变形且 `MGLEVEL=0` 时，以下优化默认开启。各阶段独立判断适用范围。单进程使用当前 CUDA 设备，不跨卡分配网格初始化任务。MPI 多进程保留原网格路径。设置对应环境变量为 `0` 可单独关闭，四个都关闭时使用原有 CPU 网格流程，求解仍在 GPU 上进行。
+
+| 环境变量 | 优化及限制 | 启用时的日志 |
+| --- | --- | --- |
+| `SU2_CUDA_FAST_MESH` | CPU 跳过单进程不需要的分区邻接图。纯六面体网格在点和单元编号一致、点全部本地所有、无周期或作动盘且只有物理四边形边界时，复用读入的点、单元和边界面，省去收发扫描及边界面重建 | `reusing single-rank geometry` |
+| `SU2_CUDA_MESH_POINTS` | [点连接 CSR](../SU2_CFD/src/drivers/mesh_points.cpp) 支持全部点由本进程拥有的静态三维纯六面体。`GPU` 或 `1`（默认）使用设备建表，`CPU` 使用主机直接建表，`0` 使用原先的两次建表 | `GPU point CSR` 或 `CPU point CSR` |
+| `SU2_CUDA_MESH_FACES` | [GPU 面匹配](../SU2_CFD/src/drivers/mesh_faces.cu)按完整顶点集合稳定排序，支持三角形和四边形面。非流形、重复顶点或超出索引范围时交回原算法 | `matched element faces` |
+| `SU2_CUDA_MESH_VOLUME` | [GPU 控制体与质量统计](../SU2_CFD/src/drivers/mesh_volume.cu)限全域点均为本地所有的纯六面体网格。按边、点分别汇总法向、体积、正交性和面积与子体积极值。DeviceMesh 可在 GPU 上处理边界法向、面积和质量归一化。CPU 负责极值输出和长双精度体积累加 | `computed dual volumes and quality` |
+
+这些日志均带 `CUDA mesh:` 前缀。独立网格阶段使用临时缓冲区，常驻几何的生命周期见下节。面记录数上限为 `INT_MAX`，控制体内核的展开索引使用 32 位无符号整数。面匹配与控制体写回前的临时缓冲区分配失败时，该阶段回退，输入的几何错误仍由原 SU2 路径处理。未改变读文件、点重编号、边界关联、壁面距离和迭代计时。比较初始化请从程序启动计时到第一次求解步之前，`FlowIterTime(s)` 不包含这部分。
+
+单进程复用路径会输出 `reusing physical boundaries without MPI exchange`。它在建立连续编号映射时检查点引用、全局编号与归属，重编号时同步更新逆映射。物理边界仍逐项更新配置、壁面类型及节点标志。含通信边界、非连续编号或多进程的算例保留原流程。
+
+两种 CSR 路径均保留 CPU RCM 的种子选择、稳定排序、反序和坐标置换。先按节点统计关联单元数并做前缀和，再填充点到单元表。GPU 的原子写入顺序不确定，需按原单元角点索引排回输入顺序。每个角只取三条棱的邻点，去重并按点号升序排列。RCM 得到置换后，直接搬移两张表的行，对邻点做逆置换并重新升序排序，保留单元序，省去第二次全网格搜索。RCM 阶段包含这次表置换。LU-SGS 的依赖分层仍独立执行。
+
+点连接以 32 位索引处理，要求节点数小于 `INT_MAX`、单元数不超过 `INT_MAX / 24`，每点关联 1–128 个单元。混合单元、超限、无效角点或设备建表失败时仍走原有两次建表流程。初始化日志中出现 `point CSR, permuting rows during RCM` 表示已启用。该开关仅控制 CUDA_FLOW 的网格准备，`CPU` 模式仍在 GPU 求解。
+
+控制体输入按行完整写入，不预先清零整个数组。大型下载缓冲区由 CPU 线程分段触页，成功下载后才提交结果。面积与子体积的最大值分别复用最终面积比、体积比数组，计入边界面积后再原地归一化。CPU 回退路径仍按原值初始化累加器。下列回归脚本覆盖关闭点 CSR 时其余三个开关的八种组合，以及 CPU 和 GPU 建表分别搭配其余三项全开、全关的四种组合。
+
+在仓库根目录用已选定的一张可见 GPU 验证。将架构和可执行文件路径换成本机构建的值。
+
+```bash
+nvcc -std=c++17 -O3 -arch=sm_120 TestCases/cuda_mesh_faces_test.cu SU2_CFD/src/drivers/mesh_faces.cu -o /tmp/su2_mesh_faces
+/tmp/su2_mesh_faces
+nvcc -std=c++17 -O3 -arch=sm_120 TestCases/cuda_mesh_points_test.cu SU2_CFD/src/drivers/mesh_points.cu -o /tmp/su2_mesh_points
+/tmp/su2_mesh_points
+python3 TestCases/cuda_mesh_regression.py build/SU2_CFD/src/SU2_CFD
+```
+
+### GPU 常驻网格与二进制输入
+
+`SU2_CUDA_DEVICE_MESH` 默认在单进程、单 GPU、三维纯六面体、无周期边界的适用算例中启用，设为 `0` 可关闭。`DeviceMesh` 在 RCM 前建立设备网格，保留原 CPU RCM 排序结果，在设备上置换坐标、单元连接和两张点 CSR 表。随后在同一对象中完成方向检查、建边、控制体、边界法向、法向邻点、Marker 面积、质量归一化以及纯四边形表面的曲率字段初始化。主机保留输出和未迁移功能所需的几何对象及一份拓扑镜像，供 ILU、LU-SGS 和分区调度使用。
+
+设备边表、节点行偏移、有符号邻边、坐标和控制体一直保留到求解器析构。单元中心、面法向、质量统计及其他预处理临时数组在进入求解器前释放。单卡 `ResidentEuler` 直接引用这些指针，不再从主机几何重复打包和上传。`SU2_CUDA_GPUS>1`、MPI 多进程、周期边界、Line LU-SGS、AmgX、混合单元或其他不支持组合不保留 DeviceMesh。其他网格阶段仍按各自开关选择。网格初始化失败时按阶段回退到原 CPU 实现。日志中的 `resident edge topology`、`resident orientation checks` 和 `solver reused resident geometry` 分别表示建边、方向检查及最终复用已启用。
+
+常驻路径要求点 CSR 与控制体阶段都可用。设置 `SU2_CUDA_DEVICE_MESH=VERIFY` 额外逐行核对 RCM 邻点、有符号边编号及边界面角映射，日志应含 `verified resident RCM rows and signed edges`。普通模式保留行界和索引范围检查。该开关独立于壁距的 VERIFY。遇到内部或通信边界时不使用常驻网格。
+
+- 每个 Marker 的边界顶点独占一个法向槽，同一空间点属于多个 Marker 时分别计算。按面角 CSR 和输入面顺序累加两个子面，避免按全域节点数乘以 Marker 数分配法向。设备端完成边界和质量计算并成功下载后才更新主机法向。边法向仅下载一次，主机拓扑和几何对象共享下载结果。
+- 仅在单卡、非分区、非 AmgX 且确认所有节点的流动和标量初值逐位相同时，冷启动可广播初值。重启、局部进气及其他非均匀场逐节点上传。日志显示 `CUDA initial state: uniform broadcast.` 或 `CUDA initial state: per-node upload.`。
+- [网格回归](../TestCases/cuda_mesh_regression.py)检查常驻路径日志、VERIFY、关闭常驻和 Line LU-SGS。另用 181 个 Marker 验证 769 个独立法向槽。MPI 构建以单进程运行时仍可用常驻网格，CUDA 和 C++ 须使用一致的 MPI、METIS、ParMETIS 宏以保证几何对象布局相同。带 AmgX 的 MPI 构建可追加 `--amgx` 核对后端及跳过常驻的行为。[SST 回归](../TestCases/cuda_sst_startup.py)逐列对照冷启动、重启和局部进气的历史及全场输出。
+
+原生 SU2 二进制网格读取可直接用于减少 ASCII 解析开销。使用 `OUTPUT_FILES= (MESH_BINARY)` 写出 `.su2b` 后，在后续运行中设置 `MESH_FORMAT= SU2B` 和相应的 `MESH_FILENAME`。二进制文件应与原网格和配置配套保存，几何、编号和边界一致性仍需通过逐步历史及重启场核对。直接使用 `MESH_BINARY` 写出时，运行目录还需提供与原网格对应的 `boundary.dat`，其中包含各 Marker 的标签、单元数、`SEND_TO` 和边界连接。
+
+#### SU2B 的 CPU 读取优化
+
+配置沿用 `MESH_FORMAT= SU2B`。每次启动都会读取文件，不产生额外缓存文件。操作系统的文件页缓存会影响首次和重复运行的时间。
+
+| 环节 | 实现与适用范围 |
+|---|---|
+| 坐标读取 | FVM 按每块最多 262,144 个点连续读入坐标和编号，解包时跳过编号。按文件端序处理 FP64 坐标，支持 32 位编号引起的非对齐记录和 64 位编号。 |
+| 单元读取 | 单进程按每块最多 131,072 个单元读入，直接填入预分配的连接表。即使编译了 MPI，也跳过向本进程发送单元的操作。多进程保持原有分发和交界单元复制。 |
+| OpenMP | 主线程读取文件，工作线程按行解包坐标、单元连接并写入点对象。大块并行，小块串行，未编入 OpenMP 时按串行执行。 |
+| 六面体存储 | `SU2_CUDA_FAST_MESH` 适用的单进程三维静态 SU2B 网格，若全部体单元为六面体且全局编号逐行等于从零开始的行号，CPU 按每块最多 16,384 个对象分配，内嵌顶点及邻接数组，省去逐单元哈希映射。日志显示 `SU2B: pooled`。 |
+| 兼容路径 | 混合单元、乱序编号和多进程使用普通对象和映射。如后续点归属或物理边界检查未通过，先重建编号映射再按原流程分发。`SU2_CUDA_FAST_MESH=0` 关闭单进程几何复用及内存池，仍使用批量读取。 |
+
+这些步骤在 CPU 上完成，保留原有 RCM 排序和设备上传流程。读取阶段的日志计时从 `Geometry Preprocessing` 到 `reusing single-rank geometry`，包括文件读取、解包、点和单元载入、边界载入及复用条件检查。只有走单进程几何复用路径时才有该结束标记。
+
+[SU2B 回归脚本](../TestCases/su2b_mesh_regression.py) 自动生成二维混合网格和三维六面体网格，以同一可执行程序读取 ASCII 后的重启文件为基准，逐字节比较两种编号宽度、两种端序和乱序单元的结果。运行 `python3 TestCases/su2b_mesh_regression.py /path/to/SU2_CFD` 可测试 CPU。MPI 构建可加 `--ranks 2`，已隔离单张 GPU 的 CUDA 构建可加 `--cuda`。
+
+
+### 常驻 SST 求解器初始化
+
+使用 `CUDA_FLOW=YES` 且编入 cuBQL 时，设备壁距默认启用，`SU2_CUDA_WALL_DISTANCE=CUBQL` 也可显式指定。[初始化条件](../SU2_CFD/include/solvers/resident_init.hpp)决定是否跳过两次主机流动预处理。日志包含 `CUDA resident SST startup: device gradients, no host flow sweeps.` 即为启用。适用于定常、单区、单层、从自由来流启动的压缩 RANS-SST、普通 Roe、标准空气或理想气体，且无独立重构梯度、周期、转捩、混合 RANS/LES、组分和特殊启动条件。其余 CUDA_FLOW 限制依然适用。重启、显式 ADT 与 VERIFY 使用原来的主机构造路径。
+
+- P0 保留 RCM 和 GPU LU-SGS 分层。常规路径不再为 CPU 通量装配构造边分组表。由于 SST 扩散项的隐式对角块受 CPU 归约策略影响，[SST 构造函数](../SU2_CFD/src/solvers/CTurbSSTSolver.cpp)仍按原来的线程数、分组大小及空余工作量选择公式。单线程直接计算末组填充，多线程只统计各组大小，使用每节点 64 位冲突掩码。超出掩码容量时复用原着色函数判定。MPI 继续由全局边数决定。
+- P1 在主机保留初值、旧解、残差输出空间、原始变量及其梯度、输出用限制器、涡量、应变率和湍流黏度等。省去 CPU Krylov 解向量、截断误差、限制器极值、SST 梯度及混合函数等迭代工作数组。初值及部分输出数组并行写入，间距、初始梯度和混合函数在设备端计算。输出前由设备覆盖主机残差。
+- 在已选定一张可见 GPU 且已启用 cuBQL 的构建环境中，运行 `python3 TestCases/cuda_sst_startup.py /path/to/SU2_CFD`。脚本检查小网格冷启动、历史、全场输出及重启。性能计时从 `Solver Preprocessing` 到 `Numerics Preprocessing`，该段不含网格读取、GPU 上传、壁距查询或求解迭代。
+
+### 可选的 cuBQL 壁面距离
+
+启用设备壁距需要完整双精度的 CUDA 正向构建，Meson 增加 `-Dcuda-cubql-root=/path/to/cuBQL`，该目录下应有 `cuBQL/bvh.h`。测试的 cuBQL 版本为 `97a3918`。编入 cuBQL 后，以下适用的三维有限体积 CUDA_FLOW 算例在需要壁距时默认使用 GPU；显式设置 `SU2_CUDA_WALL_DISTANCE=ADT` 可保留 CPU ADT。不指定目录时没有 cuBQL 依赖，仍使用 CPU ADT。以下选项独立于单进程静态网格开关，沿用 `CUDA_FLOW= YES` 的单区限制。
+
+**三角形投影在编译时选择。** CPU ADT 与 CUDA cuBQL 复用[同一个实现](../Common/include/adt/triangle_distance.hpp)。默认叉积投影保留 SU2 原有的面内参数容差，近乎平行时改用第三条边计算法向，退化面及面外投影取三条线段的最短距离。原版 Gram 公式用于对照，极扁三角形可能出现大误差。切换后需重新编译。
+
+| Meson 配置 | CPU 和 GPU 的三角形投影 |
+| --- | --- |
+| `-DSU2_ADT_LEGACY_TRIANGLE=false`（默认） | 叉积，日志显示 `cross-product triangle projection` |
+| `-DSU2_ADT_LEGACY_TRIANGLE=true` | 定义 `SU2_ADT_LEGACY_TRIANGLE`，日志显示 `Gram triangle projection` |
+
+既有构建若已在 `cpp_args` 或 `cuda_args` 中手动传入 `-DSU2_ADT_LEGACY_TRIANGLE`，Meson 也会向另一种语言传递该宏。恢复默认时清除手动宏。运行时用下表的环境变量选择壁距后端。
+
+| `SU2_CUDA_WALL_DISTANCE` | 行为 |
+| --- | --- |
+| 未设置 | 编入 cuBQL 的适用 CUDA_FLOW 默认使用下述 GPU 查询；未编入或不适用的路径使用 CPU ADT |
+| `ADT` | 显式使用 CPU ADT，按编译选项选择三角形投影 |
+| `CUBQL` | 每个源区将三角面、四边形放入同一棵 FP64 二叉 BVH。使用保守包围盒剪枝和[最近面回调](../Common/src/geometry/wall_search.hpp)，四边形保留双线性曲面、Newton 求解、细分和边投影 |
+| `VERIFY` | 使用已汇总的全局壁面在各进程本地构造同一投影方式的 CPU ADT，不重复收集。逐点核对最近源区、距离、所属进程、标记与面编号。距离容差为 `32 ε max(1, d_cpu, d_gpu)`，编号需完全一致。验证通过时日志包含 `cuBQL FP64 verified against CPU ADT` |
+
+**常驻模式**　编入 cuBQL 的适用 CUDA_FLOW 默认启用，也可显式设置 `SU2_CUDA_WALL_DISTANCE=CUBQL`。主机只提取壁面、处理 MPI 汇总并保留源区面片。求解器完成分区后，[设备初始化](../SU2_CFD/src/solvers/CEulerGPU.cu)直接使用各卡最终编号的坐标，覆盖自有节点与各层 halo。每个源区在每张卡上一次查询全部本地节点，多源区按距离取最小值。所有卡都需要完整壁面和树。无壁面时设备壁距置零。
+
+[查询内核](../Common/src/geometry/wall_query.cu)把 FP64 距离写入求解器的 `v.distance`，每节点 8 字节。最近面编号仅用于线程内的等距判定。常规路径不分配全场 `Hit`，不回传距离、面编号或第一层高度，也不再把壁距从主机重新上传。主机节点上的壁距和最近面信息在此模式下不可用。需要主机几何字段时使用 ADT 或 VERIFY。普通场输出和迭代监控的传输规则不变。
+
+**SST**　GPU 对每个自有无滑移壁面节点，取相邻非黏性壁面节点中大于 EPS 的最小壁距。若找不到，则用两倍控制体积（含周期体积）除以黏性壁面积法向量之和的模。第一层高度直接写入 `face.spacing`。首次迭代前，GPU 根据壁距和初始梯度计算混合函数和涡黏度。输出时使用与壁面摩擦力相同的剪应力、密度和分子黏度，将各壁面顶点的摩擦速度与运动黏度之比送至设备，乘以常驻第一层高度。仅回传各自有壁面顶点的 Y+，不回传距离、第一层高度或面编号。仅覆盖现有 CUDA_FLOW 支持的光滑壁面，未新增粗糙壁面或壁函数。
+
+**验证模式**　`VERIFY` 保留完整的 `Hit` 回传和 CPU ADT 逐点对照。此时主机回写节点字段并计算 SST 间距，用于对照常驻模式的求解历史。严格验证会报告共享边或顶点的最近面编号差异，距离满足容差仍可能失败。cuBQL 失败不自动重建 ADT。
+
+**遍历和计时**　使用 cuBQL `97a3918` 的内部 `points::detail::traverseDouble` 单循环遍历，叶节点仍执行 SU2 精确面投影。定义 cuBQL 的 `CUBQL_USE_LEGACY_POINT_TRAVERSAL` 可改回通用遍历。每个原始面在 GPU 上生成 FP64 AABB，扩展量为 `max(1e-25, 1e-6 × 该轴跨度)`。保留空指针、数量与大小溢出、面类型和 64 层栈限制。建树临时内存可用时使用同流分配。cuBQL 建树内部仍逐层回读节点计数。
+
+设置 `SU2_CUDA_WALL_TIMING=1` 输出设备阶段耗时（毫秒）。`faces_h2d`、`aabb`、`bvh_build_refit`、`resident_query`、`sst_spacing` 和 `sst_blend_eddy` 为相邻 CUDA 事件的时间差，可包含首次模块加载和主机提交的空隙。计时复用现有完成点。主机时钟的 `host_pack` 和 `device_setup` 分别覆盖 CEulerGPU 构造中的参数处理与打包、设备求解器创建。常驻查询包含在 `device_setup` 内，勿重复相加。验证模式另列验证坐标上传和结果下载。
+
+[单卡测试](../TestCases/cubql_wall_gpu_test.cu)独立编译，包含生产查询内核。使用实际目标架构和本地 cuBQL 路径替换示例参数。构建 Gram 对照版本时再加 `-DSU2_ADT_LEGACY_TRIANGLE`。在配置好设备可见性的环境中运行。
+
+```bash
+nvcc -std=c++17 -O3 --extended-lambda -arch=sm_120 -I/path/to/cuBQL TestCases/cubql_wall_gpu_test.cu -o wall_test
+./wall_test
+```
+
+在已构建的 CPU 双精度 MPI 版本上运行以下离线测试。脚本复用 Meson 和 Ninja 的编译及链接参数，以 cuBQL 的 CPU 建树替代 CUDA 建树，复用生产代码的查询回调和 MPI 接口。
+
+```bash
+python3 TestCases/cubql_wall_offline.py build-cpu /path/to/cuBQL
+```
 
 ### 迭代和数据流
 

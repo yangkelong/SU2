@@ -48,8 +48,17 @@ class CPrimalGrid {
    * If this is a boundary element, stores the index of the adjacent domain element. */
   unsigned long GlobalIndex_DomainElement;
 
-  std::unique_ptr<unsigned long[]> Nodes;    /*!< \brief Global node indices of the element. */
-  std::unique_ptr<long[]> Neighbor_Elements; /*!< \brief Vector to store the elements surronding this element. */
+ private:
+  // Ordinary elements own their arrays. Pool elements use storage embedded in the derived object.
+  std::unique_ptr<unsigned long[]> ownedNodes;
+  std::unique_ptr<long[]> ownedNeighbors;
+
+ protected:
+  unsigned long* const Nodes;
+  long* const Neighbor_Elements;
+
+  CPrimalGrid(unsigned long* nodes, long* neighbors)
+      : GlobalIndex_DomainElement(0), Nodes(nodes), Neighbor_Elements(neighbors), FEM(false) {}
 
   su2double Coord_CG[3] = {0.0}; /*!< \brief Coordinates of the center-of-gravity of the element. */
   su2double Volume;              /*!< \brief Volume of the element. */
@@ -210,6 +219,11 @@ class CPrimalGrid {
    */
   inline su2double GetCG(unsigned short val_dim) const { return Coord_CG[val_dim]; }
   inline const su2double* GetCG() const { return Coord_CG; }
+
+  /*! \brief Store a precomputed cell center without repeating the vertex average. */
+  inline void SetComputedCG(unsigned short nDim, const su2double* center) {
+    for (unsigned short i = 0; i < nDim; ++i) Coord_CG[i] = center[i];
+  }
 
   /*!
    * \brief Set the center of gravity of an element (including edges).
@@ -466,6 +480,9 @@ class CPrimalGrid {
  */
 template <typename Connectivity>
 class CPrimalGridWithConnectivity : public CPrimalGrid {
+ protected:
+  CPrimalGridWithConnectivity(unsigned long* nodes, long* neighbors) : CPrimalGrid(nodes, neighbors) {}
+
  public:
   CPrimalGridWithConnectivity(bool FEM) : CPrimalGrid(FEM, Connectivity::nNodes, Connectivity::nFaces) {}
 

@@ -30,11 +30,24 @@
 #include "../../include/fluid/CFluidModel.hpp"
 
 CNSVariable::CNSVariable(su2double density, const su2double *velocity, su2double energy,
-                         unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig *config) :
-                         CEulerVariable(density,velocity,energy,npoint,ndim,nvar,config) {
+                         unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig *config, bool residentOutput) :
+                         CEulerVariable(density,velocity,energy,npoint,ndim,nvar,config, residentOutput) {
 
   inv_TimeScale = config->GetModVel_FreeStream() / config->GetRefLength();
 
+  if (residentOutput) {
+    Vorticity.resize(nPoint, 3);
+    StrainMag.resize(nPoint);
+    Tau_Wall.resize(nPoint);
+    Roe_Dissipation.resize(nPoint);
+    SU2_OMP(parallel for schedule(static) if(nPoint > 32768))
+    for (unsigned long i = 0; i < nPoint; ++i) {
+      for (unsigned short d = 0; d < 3; ++d) Vorticity(i,d) = 0.0;
+      StrainMag(i) = Roe_Dissipation(i) = 0.0;
+      Tau_Wall(i) = -1.0;
+    }
+    return;
+  }
   Vorticity.resize(nPoint,3) = su2double(0.0);
   StrainMag.resize(nPoint) = su2double(0.0);
   Tau_Wall.resize(nPoint) = su2double(-1.0);

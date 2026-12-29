@@ -26,6 +26,12 @@
  */
 
 #include "../../include/drivers/CDriver.hpp"
+#ifdef SU2_CUDA_FLOW
+#include "device_mesh.hpp"
+#include "mesh_faces.hpp"
+#include "mesh_points.hpp"
+#include "mesh_volume.hpp"
+#endif
 #include "../../include/definition_structure.hpp"
 
 #include "../../../Common/include/geometry/CDummyGeometry.hpp"
@@ -107,6 +113,10 @@ CDriverBase(confFile, val_nZone, MPICommunicator), StopCalc(false), fsi(false), 
   /*--- Preprocessing of the config files. ---*/
 
   PreprocessInput(config_container, driver_config);
+
+  /*--- History output is opened before the solver reads the DCI and restart. ---*/
+  if (rank == MASTER_NODE && config_container[ZONE_0]->GetOverset())
+    CStaticOverset::ValidateOutputPaths(*config_container[ZONE_0], config_file_name);
 
   /*--- Retrieve dimension from mesh file ---*/
 
@@ -703,7 +713,8 @@ void CDriver::InitializeGeometryFVM(CConfig *config, CGeometry **&geometry) {
 
   /*--- Build the grid data structures using the ParMETIS coloring. ---*/
 
-  geometry[MESH_0] = new CPhysicalGeometry(geometry_aux, config);
+  auto* physical = new CPhysicalGeometry(geometry_aux, config);
+  geometry[MESH_0] = physical;
 
   /*--- Deallocate the memory of geometry_aux and solver_aux ---*/
 
@@ -718,46 +729,99 @@ void CDriver::InitializeGeometryFVM(CConfig *config, CGeometry **&geometry) {
   /*--- Compute elements surrounding points, points surrounding points ---*/
 
   if (rank == MASTER_NODE) cout << "Setting point connectivity." << endl;
-  geometry[MESH_0]->SetPoint_Connectivity();
+  bool reuseConnectivity = false;
+#ifdef SU2_CUDA_FLOW
+  if (physical->UseCudaMeshStage(config, "SU2_CUDA_MESH_POINTS"))
+    reuseConnectivity = su2gpu::BuildPointConnectivity(*physical);
+#endif
+  if (!reuseConnectivity) physical->SetPoint_Connectivity();
+#ifdef SU2_CUDA_FLOW
+  if (reuseConnectivity && !config->GetnMarker_Periodic() &&
+      physical->UseCudaMeshStage(config, "SU2_CUDA_MESH_VOLUME") &&
+      physical->UseCudaMeshStage(config, "SU2_CUDA_DEVICE_MESH")) {
+    physical->deviceMesh = su2gpu::CreateDeviceMesh(*physical, *config);
+  }
+#endif
 
   /*--- Renumbering points using Reverse Cuthill McKee ordering ---*/
 
   if (rank == MASTER_NODE) cout << "Renumbering points (Reverse Cuthill McKee Ordering)." << endl;
-  geometry[MESH_0]->SetRCM_Ordering(config);
+  std::vector<unsigned long> rcmOrder;
+  physical->SetRCM_Ordering(config, reuseConnectivity, physical->deviceMesh ? &rcmOrder : nullptr);
+#ifdef SU2_CUDA_FLOW
+  if (physical->deviceMesh && !su2gpu::PermuteDeviceMesh(*physical->deviceMesh, rcmOrder)) {
+    physical->deviceMesh.reset();
+  }
+#endif
 
   /*--- recompute elements surrounding points, points surrounding points ---*/
 
-  if (rank == MASTER_NODE) cout << "Recomputing point connectivity." << endl;
-  geometry[MESH_0]->SetPoint_Connectivity();
+  if (!reuseConnectivity) {
+    if (rank == MASTER_NODE) cout << "Recomputing point connectivity." << endl;
+    physical->SetPoint_Connectivity();
+  }
 
   /*--- Compute elements surrounding elements ---*/
 
   if (rank == MASTER_NODE) cout << "Setting element connectivity." << endl;
-  geometry[MESH_0]->SetElement_Connectivity();
+#ifdef SU2_CUDA_FLOW
+  if (physical->UseCudaMeshStage(config, "SU2_CUDA_MESH_FACES") && su2gpu::MatchFaces(*physical)) {
+    cout << "CUDA mesh: matched element faces." << endl;
+  } else
+#endif
+  {
+    geometry[MESH_0]->SetElement_Connectivity();
+  }
 
   /*--- Check the orientation before computing geometrical quantities ---*/
 
   geometry[MESH_0]->SetBoundVolume();
   if (config->GetReorientElements()) {
     if (rank == MASTER_NODE) cout << "Checking the numerical grid orientation." << endl;
-    geometry[MESH_0]->Check_IntElem_Orientation(config);
-    geometry[MESH_0]->Check_BoundElem_Orientation(config);
+    bool residentOrientation = false;
+#ifdef SU2_CUDA_FLOW
+    if (physical->deviceMesh) {
+      residentOrientation = su2gpu::CheckDeviceOrientation(*physical, *config, *physical->deviceMesh);
+      if (!residentOrientation) physical->deviceMesh.reset();
+    }
+#endif
+    if (!residentOrientation) {
+      geometry[MESH_0]->Check_IntElem_Orientation(config);
+      geometry[MESH_0]->Check_BoundElem_Orientation(config);
+    }
   }
 
   /*--- Create the edge structure ---*/
 
   if (rank == MASTER_NODE) cout << "Identifying edges and vertices." << endl;
-  geometry[MESH_0]->SetEdges();
+  bool residentEdges = false;
+#ifdef SU2_CUDA_FLOW
+  if (physical->deviceMesh) residentEdges = su2gpu::BuildDeviceEdges(*physical, *physical->deviceMesh);
+#endif
+  if (!residentEdges) {
+    physical->deviceMesh.reset();
+    geometry[MESH_0]->SetEdges();
+  }
   geometry[MESH_0]->SetVertex(config);
 
   /*--- Create the control volume structures ---*/
 
   if (rank == MASTER_NODE) cout << "Setting the control volume structure." << endl;
-  SU2_OMP_PARALLEL {
-    geometry[MESH_0]->SetControlVolume(config, ALLOCATE);
-    geometry[MESH_0]->SetBoundControlVolume(config, ALLOCATE);
+  bool cudaVolumes = false;
+#ifdef SU2_CUDA_FLOW
+  if (physical->UseCudaMeshStage(config, "SU2_CUDA_MESH_VOLUME"))
+    cudaVolumes = su2gpu::ComputeVolumes(*physical, *config);
+#endif
+  if (cudaVolumes) {
+    cout << "CUDA mesh: computed dual volumes and quality." << endl;
+  } else {
+    physical->deviceMesh.reset();
+    SU2_OMP_PARALLEL {
+      geometry[MESH_0]->SetControlVolume(config, ALLOCATE);
+      geometry[MESH_0]->SetBoundControlVolume(config, ALLOCATE);
+    }
+    END_SU2_OMP_PARALLEL
   }
-  END_SU2_OMP_PARALLEL
 
   /*--- Visualize a dual control volume if requested ---*/
 
@@ -768,7 +832,7 @@ void CDriver::InitializeGeometryFVM(CConfig *config, CGeometry **&geometry) {
   /*--- Identify closest normal neighbor ---*/
 
   if (rank == MASTER_NODE) cout << "Searching for the closest normal neighbors to the surfaces." << endl;
-  geometry[MESH_0]->FindNormal_Neighbor(config);
+  if (!physical->deviceMesh) geometry[MESH_0]->FindNormal_Neighbor(config);
 
   /*--- Store the global to local mapping. ---*/
 
@@ -779,16 +843,19 @@ void CDriver::InitializeGeometryFVM(CConfig *config, CGeometry **&geometry) {
 
   if (!fea) {
     if (rank == MASTER_NODE) cout << "Compute the surface curvature." << endl;
-    geometry[MESH_0]->ComputeSurf_Curvature(config);
+#ifdef SU2_CUDA_FLOW
+    if (!physical->deviceMesh || !su2gpu::ComputeDeviceCurvature(*physical, *physical->deviceMesh))
+#endif
+      geometry[MESH_0]->ComputeSurf_Curvature(config);
   }
 
   /*--- Compute the global surface areas for all markers. ---*/
 
-  geometry[MESH_0]->ComputeSurfaceAreaCfgFile(config);
+  if (!physical->deviceMesh) geometry[MESH_0]->ComputeSurfaceAreaCfgFile(config);
 
   /*--- Compute mesh quality statistics on the fine grid. ---*/
 
-  if (!fea) {
+  if (!fea && !cudaVolumes) {
     if (rank == MASTER_NODE)
       cout << "Computing mesh quality statistics for the dual control volumes." << endl;
     geometry[MESH_0]->ComputeMeshQualityStatistics(config);
@@ -1060,6 +1127,16 @@ void CDriver::InitializeSolver(CConfig* config, CGeometry** geometry, CSolver **
     solver[iMesh] = CSolverFactory::CreateSolverContainer(kindSolver, config, geometry[iMesh], iMesh);
   }
 
+  /*--- SST needs the wall mask while reconstructing F1 in LoadRestart.
+   * Expose the plan now, but do not advance a saved lagged snapshot. ---*/
+  std::shared_ptr<CStaticOverset> plan;
+  if (config->GetOverset()) {
+    plan = std::make_shared<CStaticOverset>(*geometry[MESH_0], *config);
+    plan->SetRestoringSnapshot(true);
+    solver[MESH_0][FLOW_SOL]->SetOverset(plan);
+    if (solver[MESH_0][TURB_SOL]) solver[MESH_0][TURB_SOL]->SetOverset(plan);
+  }
+
   /*--- Count the number of DOFs per solution point. ---*/
 
   DOFsPerPoint = 0;
@@ -1071,6 +1148,8 @@ void CDriver::InitializeSolver(CConfig* config, CGeometry** geometry, CSolver **
    * should always use the undeformed mesh (otherwise the results would not be repeatable). ---*/
 
   if (!fsi) RestartSolver(solver, geometry, config, true);
+
+  if (plan) plan->SetRestoringSnapshot(false);
 
   /*--- Set up any necessary inlet profiles ---*/
 

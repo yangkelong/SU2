@@ -29,9 +29,10 @@
 #include "../../include/variables/CTurbVariable.hpp"
 
 
-CTurbVariable::CTurbVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, CConfig *config)
-  : CScalarVariable(npoint, ndim, nvar, config) {
+CTurbVariable::CTurbVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, CConfig *config, bool residentOutput)
+  : CScalarVariable(npoint, ndim, nvar, config, residentOutput) {
 
+    if (residentOutput) return;  // Transition models use the full storage path.
     turb_index.resize(nPoint) = su2double(1.0);
     intermittency.resize(nPoint) = su2double(1.0);
 

@@ -28,7 +28,8 @@
 #include "../../../include/geometry/primal_grid/CPrimalGrid.hpp"
 
 CPrimalGrid::CPrimalGrid(bool FEM, unsigned short nNodes, unsigned short nNeighbor_Elements)
-    : Nodes(new unsigned long[nNodes]), Neighbor_Elements(new long[nNeighbor_Elements]), FEM(FEM) {
+    : ownedNodes(new unsigned long[nNodes]), ownedNeighbors(new long[nNeighbor_Elements]),
+      Nodes(ownedNodes.get()), Neighbor_Elements(ownedNeighbors.get()), FEM(FEM) {
   GlobalIndex_DomainElement = 0;
   for (unsigned short i = 0; i < nNeighbor_Elements; i++) Neighbor_Elements[i] = -1;
 }

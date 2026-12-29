@@ -25,6 +25,7 @@
  * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "../../include/solvers/resident_init.hpp"
 #include "../../include/solvers/CEulerSolver.hpp"
 #include "../../include/variables/CNSVariable.hpp"
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
@@ -153,7 +154,8 @@ CEulerSolver::CEulerSolver(CGeometry *geometry, CConfig *config,
 
   /*--- Allocate base class members. ---*/
 
-  Allocate(*config);
+  const bool residentOutput = navier_stokes && su2gpu::ResidentSSTStartup(*config, *geometry);
+  Allocate(*config, residentOutput);
 
   /*--- MPI + OpenMP initialization. ---*/
 
@@ -295,7 +297,7 @@ CEulerSolver::CEulerSolver(CGeometry *geometry, CConfig *config,
   /*--- Initialize the solution to the far-field state everywhere. ---*/
 
   if (navier_stokes) {
-    nodes = new CNSVariable(Density_Inf, Velocity_Inf, Energy_Inf, nPoint, nDim, nVar, config);
+    nodes = new CNSVariable(Density_Inf, Velocity_Inf, Energy_Inf, nPoint, nDim, nVar, config, residentOutput);
   } else {
     nodes = new CEulerVariable(Density_Inf, Velocity_Inf, Energy_Inf, nPoint, nDim, nVar, config);
   }
@@ -2608,6 +2610,9 @@ void CEulerSolver::IdentifySolutionOutliers(const CConfig *config, unsigned long
 
   /*--- Recompute mean and std deviation of temperature or use the stored values. ---*/
   if (iter == startIteration || iter % updateFrequency == 0) {
+    /* Scale the optional MUSCL outlier detector with the same active points
+     * as the residual norm. Frozen hole values must not change the threshold. */
+    const auto nActive = overset ? overset->SolveCount(false) : nPointDomain;
     su2double localSum = 0;
     static unsigned long nPointGlobal;
     SU2_OMP_MASTER
@@ -2616,6 +2621,7 @@ void CEulerSolver::IdentifySolutionOutliers(const CConfig *config, unsigned long
 
     SU2_OMP_FOR_STAT(omp_chunk_size)
     for (unsigned long iPoint = 0; iPoint < nPointDomain; ++iPoint) {
+      if (IsOversetConstrained(iPoint)) continue;
       localSum += nodes->GetTemperature(iPoint);
     }
     END_SU2_OMP_FOR
@@ -2623,7 +2629,7 @@ void CEulerSolver::IdentifySolutionOutliers(const CConfig *config, unsigned long
     atomicAdd(localSum, MeanTemperature);
 
     BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
-      su2double tmp[2] = {MeanTemperature, static_cast<su2double>(nPointDomain)}, global[2];
+      su2double tmp[2] = {MeanTemperature, static_cast<su2double>(nActive)}, global[2];
       SU2_MPI::Allreduce(tmp, global, 2, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
       nPointGlobal = static_cast<unsigned long>(SU2_TYPE::GetValue(global[1]));
       MeanTemperature = global[0] / global[1];
@@ -2637,6 +2643,7 @@ void CEulerSolver::IdentifySolutionOutliers(const CConfig *config, unsigned long
 
     SU2_OMP_FOR_STAT(omp_chunk_size)
     for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint ++) {
+      if (IsOversetConstrained(iPoint)) continue;
       localSum += pow(MeanTemperature - nodes->GetTemperature(iPoint), 2);
     }
     END_SU2_OMP_FOR
@@ -2659,7 +2666,7 @@ void CEulerSolver::IdentifySolutionOutliers(const CConfig *config, unsigned long
     SU2_OMP_FOR_STAT(omp_chunk_size)
     for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
       const auto i = DetermineBinAndUpdatePoint(iPoint);
-      if (iPoint < nPointDomain) {
+      if (iPoint < nPointDomain && !IsOversetConstrained(iPoint)) {
         nPointLocal += static_cast<unsigned long>(nodes->OutlierMitigation(iPoint) > 0);
 
         SU2_OMP_ATOMIC

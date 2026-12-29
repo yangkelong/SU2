@@ -37,6 +37,7 @@
 #include <cassert>
 #include <algorithm>
 #include <numeric>
+#include <utility>
 
 /// \addtogroup Graph
 /// @{
@@ -107,7 +108,7 @@ class CCompressedSparsePattern {
    * \param[in] innerIdx - Inner indices.
    */
   CCompressedSparsePattern(su2vector<Index_t>&& outerPtr, su2vector<Index_t>&& innerIdx)
-      : m_outerPtr(outerPtr), m_innerIdx(innerIdx) {
+      : m_outerPtr(std::move(outerPtr)), m_innerIdx(std::move(innerIdx)) {
     /*--- perform a basic sanity check ---*/
     assert(m_innerIdx.size() == m_outerPtr(m_outerPtr.size() - 1));
   }

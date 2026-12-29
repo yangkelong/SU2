@@ -254,7 +254,7 @@ class CFVMFlowSolverBase : public CSolver {
   /*!
    * \brief Allocate member variables.
    */
-  void Allocate(const CConfig& config);
+  void Allocate(const CConfig& config, bool residentOutput = false);
 
   /*!
    * \brief Allocate small member variables that ideally should not be used.
@@ -878,6 +878,11 @@ class CFVMFlowSolverBase : public CSolver {
       SU2_OMP_FOR_(schedule(static,omp_chunk_size) SU2_NOWAIT)
       for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
 
+        if (IsOversetConstrained(iPoint)) {
+          LinSysRes.SetBlock_Zero(iPoint);
+          continue;
+        }
+
         su2double Vol = geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint);
         su2double Delta = nodes->GetDelta_Time(iPoint) / Vol;
 
@@ -1003,6 +1008,11 @@ class CFVMFlowSolverBase : public CSolver {
 
     SU2_OMP_FOR_(schedule(static,omp_chunk_size) SU2_NOWAIT)
     for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+
+      if (IsOversetConstrained(iPoint)) {
+        FreezeOversetRow(iPoint);
+        continue;
+      }
 
       /*--- Multigrid contribution to residual. ---*/
 

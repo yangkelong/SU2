@@ -82,6 +82,12 @@ __global__ void apply(View<3> v, Index index, const unsigned* rows, unsigned beg
   const Group g{lane - base, base, ((1u << variables) - 1) << base};
   const size_t i = rows ? rows[id] : id;
   const size_t out = i * variables + g.component;
+  // Uniform within this five-lane group. An identity row gives Ax=x and
+  // y=x in the forward sweep. The backward sweep leaves y unchanged.
+  if (v.overset && v.overset[i]) {
+    if constexpr (multiply || forward) z[out] = x[out];
+    return;
+  }
   const unsigned start = v.boundary[i], stop = v.boundary[i + 1];
   double value = forward ? x[out] : 0.0;
   unsigned first = v.row[i], last = v.row[i + 1];

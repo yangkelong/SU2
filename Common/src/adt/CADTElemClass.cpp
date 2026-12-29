@@ -26,6 +26,7 @@
  */
 
 #include "../../include/adt/CADTElemClass.hpp"
+#include "../../include/adt/triangle_distance.hpp"
 #include "../../include/parallelization/mpi_structure.hpp"
 #include "../../include/option_structure.hpp"
 
@@ -351,7 +352,9 @@ void CADTElemClass::DetermineNearestElement_impl(vector<CBBoxTargetClass>& BBoxT
   unsigned long kk = leaves[0].centralNodeID;
   const su2double* coorBBMin = BBoxCoor.data() + nDimADT * kk;
   const su2double* coorBBMax = coorBBMin + nDim;
-  unsigned long jj = 0;
+  /*--- Keep the owner of the best bound. On a collapsed face, roundoff
+        can make the evaluated distance slightly exceed its box bound. ---*/
+  unsigned long jj = kk;
 
   dist = 0.0;
   su2double ds;
@@ -426,7 +429,10 @@ void CADTElemClass::DetermineNearestElement_impl(vector<CBBoxTargetClass>& BBoxT
             /* Store this bounding box in BBoxTargets and update the currently
                stored value of the distance squared. */
             BBoxTargets.emplace_back(kk, posDist2, guarDist2);
-            dist = min(dist, guarDist2);
+            if (guarDist2 < dist) {
+              dist = guarDist2;
+              jj = kk;
+            }
           }
         } else {
           /*--- Child contains a leaf. Determine the possible minimum distance
@@ -466,7 +472,10 @@ void CADTElemClass::DetermineNearestElement_impl(vector<CBBoxTargetClass>& BBoxT
               guarDist2 += ds * ds;
             }
 
-            dist = min(dist, guarDist2);
+            if (guarDist2 < dist) {
+              dist = guarDist2;
+              jj = kk;
+            }
           }
         }
       }
@@ -510,12 +519,12 @@ void CADTElemClass::DetermineNearestElement_impl(vector<CBBoxTargetClass>& BBoxT
     if (dist2Elem <= dist) {
       jj = ii;
       dist = dist2Elem;
-      markerID = localMarkers[ii];
-      elemID = localElemIDs[ii];
-      rankID = ranksOfElems[ii];
     }
   }
 
+  markerID = localMarkers[jj];
+  elemID = localElemIDs[jj];
+  rankID = ranksOfElems[jj];
   AD::EndPassive(wasActive);
 
   /* At the moment the square of the distance is stored in dist. Compute
@@ -862,11 +871,12 @@ bool CADTElemClass::CoorInTetrahedron(const unsigned long elemID, const su2doubl
       -detInv * (x1 * y3 * zc - x1 * yc * z3 - x3 * y1 * zc + x3 * yc * z1 + xc * y1 * z3 - xc * y3 * z1) - 1.0;
   parCoor[2] = detInv * (x1 * y2 * zc - x1 * yc * z2 - x2 * y1 * zc + x2 * yc * z1 + xc * y1 * z2 - xc * y2 * z1) - 1.0;
 
-  /* Check if the point resides within the tetrahedron and compute the
-     interpolation weights if it is. */
+  /* The face opposite node 0 has r+s+t = -1. Allow roundoff on the
+     exterior side, as for the other three faces, so the face itself
+     remains eligible for interpolation. */
   bool coorIsInside = false;
   if ((parCoor[0] >= paramLowerBound) && (parCoor[1] >= paramLowerBound) && (parCoor[2] >= paramLowerBound) &&
-      ((parCoor[0] + parCoor[1] + parCoor[2]) <= paramLowerBound)) {
+      ((parCoor[0] + parCoor[1] + parCoor[2]) <= -1.0 + tolInsideElem)) {
     coorIsInside = true;
 
     weightsInterpol[0] = -0.5 * (parCoor[0] + parCoor[1] + parCoor[2] + 1.0);
@@ -2065,7 +2075,9 @@ void CADTElemClass::Dist2ToLine(const unsigned long i0, const unsigned long i1, 
     dotV0V1 += V0[k] * V1[k];
     dotV1V1 += V1[k] * V1[k];
   }
-  su2double r = dotV0V1 / dotV1V1;
+  /*--- A degenerate triangle can have a zero-length edge. ---*/
+  su2double r = 0.0;
+  if (dotV1V1 > 0.0) r = dotV0V1 / dotV1V1;
   r = max(-1.0, min(1.0, r));
 
   /*--- Determine the minimum distance squared. ---*/
@@ -2078,53 +2090,8 @@ void CADTElemClass::Dist2ToLine(const unsigned long i0, const unsigned long i1, 
 
 bool CADTElemClass::Dist2ToTriangle(const unsigned long i0, const unsigned long i1, const unsigned long i2,
                                     const su2double* coor, su2double& dist2Tria, su2double& r, su2double& s) const {
-  constexpr unsigned short nDim = 3;  // boundary triangles only exist in 3D
-
-  /*--- The triangle is parametrized by X = X0 + (r+1)*(X1-X0)/2 + (s+1)*(X2-X0)/2,
-        r, s >= -1, r+s <= 0. As a consequence the minimum distance is found where
-        the expression |V0 - r*V1 - s*V2| has a minimum, where the vectors V0, V1
-        and V2 are defined as: V0 = coor - (X1+X2)/2, V1 = (X1-X0)/2, V2 = (X2-X0)/2.
-        First construct the vectors V0, V1 and V2. ---*/
-  su2double V0[3], V1[3], V2[3];
-  for (unsigned short k = 0; k < nDim; ++k) {
-    V0[k] = coor[k] - 0.5 * (coorPoints[i1 + k] + coorPoints[i2 + k]);
-    V1[k] = 0.5 * (coorPoints[i1 + k] - coorPoints[i0 + k]);
-    V2[k] = 0.5 * (coorPoints[i2 + k] - coorPoints[i0 + k]);
-  }
-
-  /*--- For the values of r and s where the minimum occurs the dot products V0.V1,
-        V0.V2, V1.V1, V1.V2 and V2.V2 are needed. Compute these values. ---*/
-  su2double dotV0V1 = 0.0, dotV0V2 = 0, dotV1V1 = 0.0, dotV1V2 = 0.0, dotV2V2 = 0.0;
-  for (unsigned short k = 0; k < nDim; ++k) {
-    dotV0V1 += V0[k] * V1[k];
-    dotV0V2 += V0[k] * V2[k];
-    dotV1V1 += V1[k] * V1[k];
-    dotV1V2 += V1[k] * V2[k];
-    dotV2V2 += V2[k] * V2[k];
-  }
-
-  /*--- Solve the linear system for r and s. ---*/
-  const su2double detInv = 1.0 / (dotV1V1 * dotV2V2 - dotV1V2 * dotV1V2);
-
-  r = detInv * (dotV0V1 * dotV2V2 - dotV0V2 * dotV1V2);
-  s = detInv * (dotV0V2 * dotV1V1 - dotV0V1 * dotV1V2);
-
-  /*--- Check if the projection is inside the triangle. ---*/
-  if ((r >= paramLowerBound) && (s >= paramLowerBound) && ((r + s) <= tolInsideElem)) {
-    /*--- The projection of the coordinate is inside the triangle. Compute the
-          minimum distance squared and return true. ---*/
-    dist2Tria = 0.0;
-    for (unsigned short k = 0; k < nDim; ++k) {
-      const su2double ds = V0[k] - r * V1[k] - s * V2[k];
-      dist2Tria += ds * ds;
-    }
-
-    return true;
-  }
-
-  /*--- The projection of the coordinate is outside the triangle.
-        Return false. ---*/
-  return false;
+  return su2adt::ProjectTriangle(coorPoints.data() + i0, coorPoints.data() + i1, coorPoints.data() + i2, coor,
+                                 dist2Tria, r, s, paramLowerBound, tolInsideElem);
 }
 
 bool CADTElemClass::Dist2ToQuadrilateral(const unsigned long i0, const unsigned long i1, const unsigned long i2,

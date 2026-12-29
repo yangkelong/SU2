@@ -27,6 +27,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "CGeometry.hpp"
 #include "meshreader/CMeshReaderBase.hpp"
 #include "../containers/C2DContainer.hpp"
@@ -91,6 +93,14 @@ class CPhysicalGeometry final : public CGeometry {
   su2double Streamwise_Periodic_RefNode[MAXNDIM] = {
       0}; /*!< \brief Coordinates of the reference node [m] on the receiving periodic marker, for recovered
              pressure/temperature computation only.*/
+
+  bool UseCudaFastMesh(const CConfig* config) const;
+  // Present only for validated, fully owned grids with dense global point IDs.
+  std::unique_ptr<unsigned long[]> singleRankPointMap;
+  std::unique_ptr<unsigned long[]> BuildSingleRankPointMap(const CConfig* config) const;
+  void ReorganizeBoundaries(CConfig* config);
+  void AllocateTurboStorage(const CConfig* config);
+  void LoadSingleRankGeometry(CConfig* config, CPhysicalGeometry* geometry);
 
  public:
   /*--- This is to suppress Woverloaded-virtual, omitting it has no negative impact. ---*/
@@ -273,6 +283,8 @@ class CPhysicalGeometry final : public CGeometry {
    * \return Local index that correspond with the global index, -1 if not found on the current rank (process).
    */
   inline long GetGlobal_to_Local_Point(unsigned long val_ipoint) const override {
+    if (singleRankPointMap)
+      return val_ipoint < nPoint ? static_cast<long>(singleRankPointMap[val_ipoint]) : -1;
     auto it = Global_to_Local_Point.find(val_ipoint);
     if (it != Global_to_Local_Point.cend()) return it->second;
     return -1;
@@ -364,6 +376,9 @@ class CPhysicalGeometry final : public CGeometry {
    * \param[in] config - Definition of the particular problem.
    */
   void SetRCM_Ordering(CConfig* config) override;
+
+  /*! \brief Keep and permute precomputed point connectivity during the same RCM traversal. */
+  void SetRCM_Ordering(CConfig* config, bool permuteConnectivity, std::vector<unsigned long>* permutation = nullptr);
 
   /*!
    * \brief Set elements which surround an element.
@@ -598,6 +613,18 @@ class CPhysicalGeometry final : public CGeometry {
    * \param[in] config - Definition of the particular problem.
    */
   void ComputeMeshQualityStatistics(const CConfig* config) override;
+
+  /*! \brief Check the shared restrictions and per-stage switch for CUDA mesh initialization. */
+  bool UseCudaMeshStage(const CConfig* config, const char* setting) const;
+
+  /*! \brief Interior area and sub-volume accumulators used by both initialization paths. */
+  struct MeshQualityData {
+    // Non-owning views. All five arrays contain nPoint entries.
+    su2double *surfaceArea, *areaMin, *areaMax, *subVolumeMin, *subVolumeMax;
+  };
+
+  /*! \brief Include boundary areas, normalize point metrics and report the global extrema. */
+  void FinalizeMeshQuality(const CConfig* config, MeshQualityData& metrics);
 
   /*!
    * \brief Find and store the closest, most normal, neighbor to a vertex.

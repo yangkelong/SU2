@@ -6,8 +6,14 @@
  */
 
 #include "../../include/solvers/CEulerGPU.hpp"
+#include "../drivers/device_mesh.hpp"
 #include "../../include/numerics/flow/convection/ducros.hpp"
 #include "su2_graph_partition.hpp"
+#include "su2_overset_partition.hpp"
+#include <math_constants.h>
+#include <stdexcept>
+#include "../../../Common/src/geometry/wall_types.hpp"
+#include "../../../Common/src/geometry/wall_timing.cuh"
 #include <algorithm>
 #include <iostream>
 #include <cstdlib>
@@ -62,6 +68,9 @@ constexpr unsigned blocks(unsigned n) { return (n + threads - 1ul) / threads; }
 
 template <int D>
 struct View {
+  const unsigned char* overset;
+  const MixsurWeight* mixsur;
+  double* remoteDonors;
   double *localCfl, *relax;
   CflHistory* adapt;
   const Edge* edges;
@@ -146,6 +155,15 @@ __device__ void primitive(const double* u, Options o, State<D>& s, Report* repor
   s.h = (u[D + 1] + s.p) / s.rho;
   s.a = sqrt(gamma * s.p / s.rho);
   if (!(s.rho > 0 && s.p > 0 && isfinite(s.a) && isfinite(s.h))) atomicExch(&report->failed, 1);
+}
+
+template <int D>
+__global__ void initializeUniform(Options o, View<D> v, InitialState initial) {
+  constexpr int N = D + 2;
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= o.nodes) return;
+  for (int k = 0; k < N; ++k) v.solution[i * N + k] = initial.flow[k];
+  for (unsigned k = 0; k < o.scalars; ++k) v.scalar[i * o.scalars + k] = initial.scalar[k];
 }
 
 template <int D>
@@ -277,6 +295,21 @@ __device__ inline void projectSlip(const View<D>& v, size_t i, double* residual,
   }
 }
 
+/*--- Overset constraints act on increments. Keep the full matrix layout and
+ * replace the receiving row by I, leaving the neighboring solve row intact.
+ * The flow edge blocks are shared, so their row masks are applied on read. ---*/
+template <int K, int D>
+__device__ inline void freezeOversetRow(const View<D>& v, size_t i, double* rhs, bool implicit) {
+  for (int k = 0; k < K; ++k) rhs[i * K + k] = 0.0;
+  if (!implicit) return;
+  for (int k = 0; k < K; ++k) v.increment[i * K + k] = 0.0;
+  for (int b = 0; b < K * K; ++b) {
+    const double value = b % (K + 1) == 0 ? 1.0 : 0.0;
+    v.diagonal[i * K * K + b] = value;
+    v.inverse[i * K * K + b] = value;
+  }
+}
+
 /*--- Gather one row in mesh order without edge atomics. Each edge stores the
  * derivatives with respect to its two states. The other row has opposite sign. ---*/
 template <int D, bool Implicit, FluxScheme S>
@@ -311,8 +344,10 @@ __global__ void assemble(Options o, View<D> v) {
     const auto& face = v.faces[j];
     if (face.kind == Boundary::Periodic || face.kind == Boundary::Slip) continue;
     if (o.viscous) diff += diffusionRadius(o, v, i, i, face.normal);
-    if (face.noSlip) radius += spectralRadius(v.state[i], v.state[i], face.normal);
-    if (face.wall) continue;
+    // The artificial face closes the gradient and time-step stencil only.
+    if (face.noSlip || face.kind == Boundary::Overset)
+      radius += spectralRadius(v.state[i], v.state[i], face.normal);
+    if (face.wall || face.kind == Boundary::Overset) continue;
     State<D> exterior{};
     exterior.rho = o.rhoInf;
     exterior.p = o.pInf;
@@ -372,6 +407,10 @@ __global__ void assemble(Options o, View<D> v) {
   v.rawDt[i] = raw;
   v.dt[i] = o.physicalStep ? o.physicalDt : fmin(raw, o.dtMax);
   if (o.dualOrder && !Implicit) v.dt[i] = fmin(v.dt[i], (2.0 / 3) * o.physicalDt);
+  if (v.overset && v.overset[i]) {
+    freezeOversetRow<N>(v, i, v.residual, Implicit);
+    return;
+  }
   if constexpr (Implicit) {
     if (o.periodic) {
       for (int k = 0; k < B; ++k) v.diagonal[i * B + k] = diagonal[k];
@@ -469,6 +508,44 @@ __device__ void multiplyAdd(const double* block, const double* x, double sign, d
 }
 
 #include "su2_turbulence.cuh"
+
+// Match CGeometry::NearestNeighborDistance. Each owned wall vertex has
+// complete edge rows and boundary flags for its first-ring neighbors.
+template <int D>
+__global__ void initializeWallSpacing(Options o, View<D> v, Face* faces) {
+  const unsigned a = blockIdx.x * blockDim.x + threadIdx.x;
+  if (a >= o.faces || !faces[a].noSlip || faces[a].node >= o.points) return;
+  const unsigned i = faces[a].node;
+  double spacing = CUDART_INF;
+  for (unsigned k = v.row[i]; k < v.row[i + 1]; ++k) {
+    const int id = v.incident[k];
+    const auto& edge = v.edges[abs(id) - 1];
+    const unsigned j = id > 0 ? edge.right : edge.left;
+    const double d = v.distance[j];
+    if (d <= o.epsilon || d >= spacing) continue;
+    bool wall = false;
+    for (unsigned b = v.boundary[j]; b < v.boundary[j + 1]; ++b) wall |= faces[b].noSlip;
+    if (!wall) spacing = d;
+  }
+  if (spacing == CUDART_INF) {
+    double normal[D]{};
+    for (unsigned b = v.boundary[i]; b < v.boundary[i + 1]; ++b) {
+      if (faces[b].noSlip)
+        for (int d = 0; d < D; ++d) normal[d] += faces[b].normal[d];
+    }
+    double norm2 = 0;
+    for (int d = 0; d < D; ++d) norm2 += normal[d] * normal[d];
+    spacing = 2 * v.fullVolume[i] / sqrt(norm2);
+  }
+  faces[a].spacing = spacing;
+}
+
+__global__ void scaleWallUnits(const Face* faces, unsigned count, unsigned owned, double* units) {
+  const unsigned a = blockIdx.x * blockDim.x + threadIdx.x;
+  if (a < count && faces[a].noSlip && faces[a].node < owned)
+    units[faces[a].wallIndex] *= faces[a].spacing;
+}
+
 #include "su2_periodic.cuh"
 #include "su2_ilu.cuh"
 #include "su2_lusgs.cuh"
@@ -491,6 +568,10 @@ __global__ void applyMatrix(unsigned points, View<D> v, const double* x, double*
   const size_t row = blockIdx.x * blockDim.x + threadIdx.x;
   if (row >= points || v.krylov->done) return;
   const size_t i = rows ? rows[row] : row;
+  if (v.overset && v.overset[i]) {
+    for (int k = 0; k < N; ++k) y[i * N + k] = x[i * N + k];
+    return;
+  }
   double result[N]{};
   for (unsigned j = v.row[i]; j < v.row[i + 1]; ++j) {
     const int idx = v.incident[j];
@@ -528,6 +609,10 @@ __global__ void advance(Options o, View<D> v) {
   constexpr int N = D + 2;
   const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= o.points) return;
+  if (v.overset && v.overset[i]) {
+    if (o.adaptive) v.relax[i] = 1.0;
+    return;
+  }
   double* u = v.solution + i * N;
   const double* du = (Implicit ? v.increment : v.residual) + i * N;
   double factor;
@@ -557,6 +642,8 @@ __global__ void advance(Options o, View<D> v) {
   primitive(u, o, v.state[i], v.report, o.sst ? v.scalar[2 * i] : 0);
 }
 
+#include "su2_overset.cuh"
+
 template <int D> class PartitionedEuler;
 class MpiTransport;
 
@@ -567,6 +654,67 @@ class ResidentEuler final : public DeviceEuler {
   static constexpr int N = D + 2;
   Options o;
   View<D> v{};
+  OversetView overset;
+  std::vector<double> probeExpected;
+  void setupOverset(const OversetPlan& plan) {
+    v.overset = upload(plan.kind);
+    v.remoteDonors = allocate<double>(size_t(plan.remote) * N);
+    overset.count = plan.receivers.size();
+    overset.receiver = upload(plan.receivers);
+    overset.offset = upload(plan.offsets);
+    overset.source = upload(plan.sources);
+    overset.weight = upload(plan.weights);
+    overset.pending = allocate<double>(size_t(overset.count) * N);
+    std::vector<unsigned> local, remote;
+    for (unsigned r = 0; r < overset.count; ++r) {
+      bool external = false;
+      for (unsigned a = plan.offsets[r]; a < plan.offsets[r+1]; ++a) external |= plan.sources[a] >= o.points;
+      (external ? remote : local).push_back(r);
+    }
+    overset.local = local.size();
+    local.insert(local.end(), remote.begin(), remote.end());
+    overset.rows = upload(local);
+    if (!plan.probe.empty()) {
+      // Before the first solve the unused residual vector can host a
+      // full-width nonuniform probe. Neither initial state is modified.
+      gpuErrChk(cudaMemcpy(v.residual, plan.probe.data(), plan.probe.size()*sizeof(double), cudaMemcpyHostToDevice));
+      probeExpected = plan.expected;
+    }
+  }
+
+  template <int K>
+  void projectLocal() {
+    if (overset.local)
+      interpolateOverset<K><<<blocks(overset.local), threads, 0, stream>>>(o, v, overset, 0, overset.local);
+  }
+
+  template <int K>
+  void projectFinish(bool probe = false) {
+    const unsigned n = overset.count - overset.local;
+    if (n) interpolateOverset<K><<<blocks(n), threads, 0, stream>>>(o, v, overset, overset.local, overset.count);
+    if (overset.count)
+      commitOverset<K><<<blocks(overset.count), threads, 0, stream>>>(o, v, overset, probe);
+  }
+
+  double checkOversetProbe() {
+    std::vector<double> actual(probeExpected.size());
+    gpuErrChk(cudaMemcpyAsync(actual.data(), v.solution, actual.size()*sizeof(double), cudaMemcpyDeviceToHost, stream));
+    gpuErrChk(cudaStreamSynchronize(stream));
+    std::swap(v.solution, v.residual);
+    double error = 0.0;
+    for (size_t k = 0; k < actual.size(); ++k) {
+      const double delta = std::abs(actual[k] - probeExpected[k]);
+      error = std::isfinite(delta) ? std::max(error, delta) : std::numeric_limits<double>::infinity();
+    }
+    std::vector<double>().swap(probeExpected);
+    return error;
+  }
+
+  static void reportOversetProbe(double error) {
+    std::cout << "CUDA OVERSET_DCI_VERIFY " << (error <= 1.e-12 ? "PASS" : "FAIL")
+              << " max_error=" << error << std::endl;
+    if (!(error <= 1.e-12)) throw std::runtime_error("CUDA overset projection differs from CPU.");
+  }
   double *mainFactors = nullptr, *reconFactors = nullptr, *rangeScratch = nullptr;
   std::vector<void*> allocations;
   double *basis = nullptr, *directions = nullptr, *hessenberg = nullptr;
@@ -873,6 +1021,10 @@ class ResidentEuler final : public DeviceEuler {
     }
     if (o.steps) solveLocal<K>();
     updateTurbulence<K><<<grid, threads, 0, stream>>>(o, v);
+    if (o.overset) {
+      projectLocal<K>();
+      projectFinish<K>();
+    }
     if (o.periodic && o.steps)
       for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
         copyPeriodicTurbulence<K><<<blocks(o.faces), threads, 0, stream>>>(o, v, pair);
@@ -953,8 +1105,8 @@ class ResidentEuler final : public DeviceEuler {
   template <int K, class Result>
   void reportPerVolume(const double* residual, Result* result) {
     const unsigned grid = blocks(o.points);
-    volumeResidualSquares<K, false><<<grid, threads, 0, stream>>>(o.points, residual, v.fullVolume, partial, result);
-    volumeResidualSquares<K, true><<<1, threads, 0, stream>>>(grid, residual, v.fullVolume, partial, result);
+    volumeResidualSquares<K, false><<<grid, threads, 0, stream>>>(o.points, residual, v.fullVolume, partial, result, v.overset);
+    volumeResidualSquares<K, true><<<1, threads, 0, stream>>>(grid, residual, v.fullVolume, partial, result, v.overset);
   }
 
   void reportScalars() {
@@ -967,13 +1119,17 @@ class ResidentEuler final : public DeviceEuler {
   void advanceFlow() {
     const unsigned grid = blocks(o.points);
     advance<D, Implicit><<<grid, threads, 0, stream>>>(o, v);
-    reducePoints<D><<<grid, threads, 0, stream>>>(o, v.residual, v.rawDt, partial);
+    reducePoints<D><<<grid, threads, 0, stream>>>(o, v.residual, v.rawDt, partial, v.overset);
     finishReport<D><<<1, threads, 0, stream>>>(o, partial, grid, v.krylov, v.report);
     if (o.residualPerVolume) reportPerVolume<N>(v.residual, v.report);
     if (!o.partitioned()) {
       if (Implicit && o.periodic)
         for (unsigned pair = 0; pair < o.periodicPairs; ++pair)
           copyPeriodicState<<<blocks(o.faces), threads, 0, stream>>>(o, v, pair);
+      if (o.overset) {
+        projectLocal<N>();
+        projectFinish<N>();
+      }
       finishIteration();
     }
   }
@@ -989,7 +1145,7 @@ class ResidentEuler final : public DeviceEuler {
     if (o.viscous && o.faces) wallStress<<<blocks(o.faces), threads, 0, stream>>>(o, v);
     if (o.faces) {
       const dim3 gridLoads(blocks(o.faces), o.viscous ? 3 : 1);
-      sumLoads<D><<<gridLoads, threads, 0, stream>>>(o, v.faces, v.state, loads, v.traction);
+      sumLoads<D><<<gridLoads, threads, 0, stream>>>(o, v.faces, v.state, loads, v.traction, v.mixsur);
     }
     if (o.scalars) {
       if (o.sa) turbulence<1>(grid);
@@ -1011,22 +1167,25 @@ class ResidentEuler final : public DeviceEuler {
  public:
   ResidentEuler(const Mesh& mesh, Options options, const double* solution) : o(options) {
     const size_t size = size_t(o.points) * N, fluxSize = size_t(o.edges) * N;
-    v.edges = upload(mesh.edges);
-    v.faces = upload(mesh.faces);
-    v.row = upload(mesh.row);
+    gpuErrChk(cudaStreamCreate(&stream));
+    const auto* resident = mesh.deviceMesh.get();
+    v.edges = resident ? resident->solverEdges : upload(mesh.edges);
+    auto* faces = upload(mesh.faces);
+    v.faces = faces;
+    v.row = resident ? resident->pointOffsets : upload(mesh.row);
     v.boundary = upload(mesh.boundary);
-    v.incident = upload(mesh.incident);
-    v.volume = upload(mesh.volume);
+    v.incident = resident ? resident->incident : upload(mesh.incident);
+    v.volume = resident ? resident->volumes : upload(mesh.volume);
     v.fullVolume = o.periodic ? upload(mesh.fullVolume) : v.volume;
     if (o.sa || o.sst) v.flowTurb = allocate<double>(size_t(o.points) * o.scalars);
-    v.solution = allocate(size_t(o.nodes) * N, solution);
+    v.solution = allocate(size_t(o.nodes) * N, mesh.initializeSolution ? nullptr : solution);
     if (o.dualOrder) {
       v.afterFirst = allocate<unsigned char>(1);
       gpuErrChk(cudaMemset(v.afterFirst, 0, 1));
-      v.prev = allocate(size, solution);
-      if (o.dualOrder == 2) v.older = allocate(size, solution);
-      v.prevTurb = upload(mesh.scalar);
-      if (o.dualOrder == 2) v.olderTurb = upload(mesh.scalar);
+      v.prev = allocate(size, mesh.initializeSolution ? nullptr : solution);
+      if (o.dualOrder == 2) v.older = allocate(size, mesh.initializeSolution ? nullptr : solution);
+      v.prevTurb = mesh.initializeSolution ? allocate<double>(mesh.scalar.size()) : upload(mesh.scalar);
+      if (o.dualOrder == 2) v.olderTurb = mesh.initializeSolution ? allocate<double>(mesh.scalar.size()) : upload(mesh.scalar);
     }
     v.state = allocate<State<D>>(o.nodes);
     if (!mesh.physical.empty()) {
@@ -1050,7 +1209,25 @@ class ResidentEuler final : public DeviceEuler {
       v.beta = allocate<double>(1);
       v.rawResidual = allocate<double>(size);
     }
-    v.distance = upload(mesh.distance);
+    if (mesh.deviceWall) {
+      // Allocate once in the final partition order, including all halo layers.
+      // The wall backend writes directly into the array used by the CUDA graph.
+      if (resident)
+        v.coord = resident->coordinates;
+      else
+        v.coord = upload(mesh.coord);
+      v.distance = allocate<double>(o.nodes);
+      bool merge = false;
+      for (const auto& source : mesh.deviceWall->sources) {
+        if (!mesh.deviceWall->query(source.data(), static_cast<int>(source.size()), v.coord, o.nodes,
+                                    v.distance, merge, stream))
+          throw std::runtime_error("Resident cuBQL wall query failed");
+        merge = true;
+      }
+      if (!merge) gpuErrChk(cudaMemsetAsync(v.distance, 0, size_t(o.nodes) * sizeof(double), stream));
+    } else {
+      v.distance = upload(mesh.distance);
+    }
     v.sharp = upload(mesh.sharp);
     if (o.dissipation != RoeDissipation::Standard) {
       v.dissipation = allocate<double>(o.stencil);
@@ -1062,7 +1239,10 @@ class ResidentEuler final : public DeviceEuler {
     }
     if (o.muscl) v.firstOrder = allocate<unsigned char>(o.edges);
     if (o.viscous || o.muscl) {
-      v.coord = upload(mesh.coord);
+      if (resident)
+        v.coord = resident->coordinates;
+      else if (!mesh.deviceWall)
+        v.coord = upload(mesh.coord);
       const size_t rows = size_t(o.stencil) * (D + 1 + o.scalars + o.reconVars);
       v.grad = allocate<double>(rows * D);
       v.recon = o.gradient == o.reconstruction ? v.grad : allocate<double>(rows * D);
@@ -1079,13 +1259,20 @@ class ResidentEuler final : public DeviceEuler {
     }
     if (o.scalars) {
       v.far = allocate<State<D>>(o.faces);
-      v.scalar = upload(mesh.scalar);
+      v.scalar = mesh.initializeSolution ? allocate<double>(mesh.scalar.size()) : upload(mesh.scalar);
       v.scalarRes = allocate<double>(mesh.scalar.size());
-      v.eddy = upload(mesh.eddy);
-      v.blend = upload(mesh.blend);
+      if (mesh.deviceWall && o.sst) {
+        v.eddy = allocate<double>(o.nodes);
+        v.blend = allocate<double>(o.nodes);
+      } else {
+        v.eddy = upload(mesh.eddy);
+        v.blend = upload(mesh.blend);
+      }
       v.stats = allocate<ScalarReport>(1);
       gpuErrChk(cudaMemset(v.stats, 0, sizeof(ScalarReport)));
     }
+    if (o.overset) setupOverset(mesh.overset);
+    v.mixsur = upload(mesh.mixsur);
     v.report = allocate<Report>(1);
     loadCount = (o.monitors + 1) * (o.viscous ? 3 : 1);
     loads = allocate<Loads>(loadCount);
@@ -1116,7 +1303,6 @@ class ResidentEuler final : public DeviceEuler {
 
     /*--- Capture the fixed sequence once. Krylov convergence and all scalar
      * dependencies are on the device, so no host reads interrupt the graph. ---*/
-    gpuErrChk(cudaStreamCreate(&stream));
     if constexpr (D == 3) {
       const char* setting = std::getenv("SU2_CUDA_FLOW_INDEX");
       if (o.steps && !o.amgx && o.luSgs == LuSgs::Level && o.points && (!setting || std::string(setting) != "0")) {
@@ -1141,11 +1327,35 @@ class ResidentEuler final : public DeviceEuler {
     gpuErrChk(cudaMemsetAsync(v.report, 0, sizeof(Report), stream));
     mainFactors = setupGeometry(o.gradient);
     if (v.recon != v.grad) reconFactors = setupGeometry(o.reconstruction);
+    if (mesh.initializeSolution) {
+      initializeUniform<<<blocks(o.nodes), threads, 0, stream>>>(o, v, mesh.initialState);
+      if (o.dualOrder) {
+        const auto bytes = size * sizeof(double);
+        gpuErrChk(cudaMemcpyAsync(v.prev, v.solution, bytes, cudaMemcpyDeviceToDevice, stream));
+        if (o.dualOrder == 2) gpuErrChk(cudaMemcpyAsync(v.older, v.solution, bytes, cudaMemcpyDeviceToDevice, stream));
+        const auto scalarBytes = mesh.scalar.size() * sizeof(double);
+        if (scalarBytes) {
+          gpuErrChk(cudaMemcpyAsync(v.prevTurb, v.scalar, scalarBytes, cudaMemcpyDeviceToDevice, stream));
+          if (o.dualOrder == 2)
+            gpuErrChk(cudaMemcpyAsync(v.olderTurb, v.scalar, scalarBytes, cudaMemcpyDeviceToDevice, stream));
+        }
+      }
+    }
     initialize<<<blocks(o.nodes), threads, 0, stream>>>(o, v);
     if (o.muscl) gpuErrChk(cudaMemsetAsync(v.firstOrder, 0, o.edges, stream));
     if (o.viscous || o.muscl) refreshGradients();
+    su2wall::Timeline<3> timing;
+    if (o.sst && (mesh.deviceWall || o.overset)) {
+      timing.Mark(stream, nullptr);
+      if (mesh.deviceWall && o.faces) initializeWallSpacing<<<blocks(o.faces), threads, 0, stream>>>(o, v, faces);
+      gpuErrChk(cudaPeekAtLastError());
+      timing.Mark(stream, "sst_spacing");
+      blendSST<<<blocks(o.stencil), threads, 0, stream>>>(o, v);
+      timing.Mark(stream, "sst_blend_eddy");
+    }
     gpuErrChk(cudaPeekAtLastError());
     gpuErrChk(cudaStreamSynchronize(stream));
+    timing.Report();
     cudaGraph_t graph;
     gpuErrChk(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     gpuErrChk(cudaMemsetAsync(loads, 0, loadCount * sizeof(Loads), stream));
@@ -1159,6 +1369,12 @@ class ResidentEuler final : public DeviceEuler {
     gpuErrChk(cudaStreamEndCapture(stream, &graph));
     gpuErrChk(cudaGraphInstantiate(&stepGraph, graph, nullptr, nullptr, 0));
     gpuErrChk(cudaGraphDestroy(graph));
+    if (!o.partitioned() && !probeExpected.empty()) {
+      std::swap(v.solution, v.residual);
+      projectLocal<N>();
+      projectFinish<N>(true);
+      reportOversetProbe(checkOversetProbe());
+    }
   }
 
   ~ResidentEuler() override {
@@ -1201,6 +1417,19 @@ class ResidentEuler final : public DeviceEuler {
     shift(v.older, v.prev, v.solution, N);
     if (o.scalars) shift(v.olderTurb, v.prevTurb, v.scalar, o.scalars);
     gpuErrChk(cudaStreamSynchronize(stream));
+  }
+
+  void ScaleWallUnits(std::vector<double>& values) const override {
+    if (!o.faces || values.empty()) return;
+    const auto bytes = values.size() * sizeof(double);
+    double* units = nullptr;
+    gpuErrChk(cudaMalloc(&units, bytes));
+    gpuErrChk(cudaMemcpyAsync(units, values.data(), bytes, cudaMemcpyHostToDevice, stream));
+    scaleWallUnits<<<blocks(o.faces), threads, 0, stream>>>(v.faces, o.faces, o.points, units);
+    gpuErrChk(cudaPeekAtLastError());
+    gpuErrChk(cudaMemcpyAsync(values.data(), units, bytes, cudaMemcpyDeviceToHost, stream));
+    gpuErrChk(cudaStreamSynchronize(stream));
+    gpuErrChk(cudaFree(units));
   }
 
   void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes,

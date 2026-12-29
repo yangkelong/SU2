@@ -180,6 +180,7 @@ class MpiMesh {
           check(i < owned);
           for (auto f : fields) if (!f->empty()) put(b, (*f)[i]);
           if (!m.physical.empty()) put(b, m.physical[i]);
+          if (o.overset) put(b, m.overset.kind[i]);
           if (o.periodic) put(b, m.periodicNode[i]);
           for (unsigned k = 0; k < dim; ++k) put(b, m.coord[size_t(i)*dim+k]);
           for (unsigned k = 0; k < n; ++k) put(b, state[size_t(i)*n+k]);
@@ -203,6 +204,7 @@ class MpiMesh {
       auto data = swapLists(answer);
       for (auto f : fields) if (!f->empty()) f->resize(end);
       if (!m.physical.empty()) m.physical.resize(end);
+      if (o.overset) m.overset.kind.resize(end);
       if (o.periodic) m.periodicNode.resize(end);
       m.coord.resize(size_t(dim)*end);
       state.resize(size_t(n)*end);
@@ -214,6 +216,7 @@ class MpiMesh {
         auto& pos = offsets[p];
         for (auto f : fields) if (!f->empty()) (*f)[j] = take<double>(b,pos);
         if (!m.physical.empty()) m.physical[j] = take<unsigned char>(b,pos);
+        if (o.overset) m.overset.kind[j] = take<unsigned char>(b,pos);
         if (o.periodic) m.periodicNode[j] = take<unsigned char>(b,pos);
         for (unsigned k = 0; k < dim; ++k) m.coord[size_t(j)*dim+k] = take<double>(b,pos);
         for (unsigned k = 0; k < n; ++k) state[size_t(j)*n+k] = take<double>(b,pos);
@@ -238,6 +241,7 @@ class MpiMesh {
           if (face.kind == Boundary::Periodic || face.kind == Boundary::Temperature)
             face.neighbor = index(take<Key>(b,pos));
           m.faces.push_back(face);
+          if (!m.mixsur.empty()) m.mixsur.emplace_back();
         }
         m.boundary.push_back(m.faces.size());
       }

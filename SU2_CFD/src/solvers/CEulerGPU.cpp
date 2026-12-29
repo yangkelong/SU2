@@ -6,12 +6,15 @@
  */
 
 #include "../../include/solvers/CEulerGPU.hpp"
+#include "../drivers/device_mesh.hpp"
 #include "../../include/solvers/CNSSolver.hpp"
 #include "../../include/solvers/CTurbSolver.hpp"
 #include "../../include/solvers/CIncEulerSolver.hpp"
 
 #include <algorithm>
 #include <climits>
+#include <chrono>
+#include <cstring>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -223,6 +226,8 @@ void CheckOptions(const CConfig* c) {
 
 CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     : flow(*solvers[FLOW_SOL]), geometry(geometry), config(config) {
+  using Clock = std::chrono::steady_clock;
+  const auto packStart = Clock::now();
   CheckOptions(config);
   config->SetGlobalParam(config->GetKind_Solver(), RUNTIME_FLOW_SYS);
   const unsigned dim = geometry->GetnDim();
@@ -411,6 +416,60 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   o.sinBeta = sin(config->GetAoS() * PI_NUMBER / 180.0);
 
   su2gpu::Mesh mesh;
+  auto* plan = flow.overset.get();
+  o.overset = plan != nullptr;
+  o.solvePoints = plan ? plan->SolveCount(false) : o.points;
+  if (plan) {
+    auto& out = mesh.overset;
+    out.kind.resize(o.points);
+    for (unsigned i = 0; i < o.points; ++i) out.kind[i] = plan->PointKind(i);
+    if (plan->DonorTerms().size() > UINT_MAX) SU2_MPI::Error("Overset CSR exceeds CUDA index range.", CURRENT_FUNCTION);
+    out.offsets.assign(plan->RowOffsets().begin(), plan->RowOffsets().end());
+    out.receivers.assign(plan->ReceiverRows().begin(), plan->ReceiverRows().end());
+    out.sources.reserve(out.offsets.back());
+    out.weights.reserve(out.offsets.back());
+    for (const auto& term : plan->DonorTerms()) {
+      if (term.source > UINT_MAX) SU2_MPI::Error("Overset donor index exceeds CUDA index range.", CURRENT_FUNCTION);
+      out.sources.push_back(term.source);
+      out.weights.push_back(term.weight);
+    }
+    out.peers.resize(SU2_MPI::GetSize());
+    size_t send = 0;
+    for (int rank = 0; rank < SU2_MPI::GetSize(); ++rank) {
+      auto& peer = out.peers[rank];
+      const auto first = plan->SendPoints().begin() + send;
+      peer.send.assign(first, first + plan->SendCount(rank));
+      send += peer.send.size();
+      peer.recv.resize(plan->RecvCount(rank));
+      std::iota(peer.recv.begin(), peer.recv.end(), out.remote);
+      out.remote += peer.recv.size();
+    }
+    // Use a private field so verification never advances the solution snapshot.
+    if (config->GetVerifyOversetDCI()) {
+      const auto width = dim + 2;
+      su2activematrix probe(o.points, width);
+      for (unsigned i = 0; i < o.points; ++i) {
+        const auto gid = geometry->nodes->GetGlobalIndex(i);
+        for (unsigned k = 0; k < width; ++k)
+          probe(i,k) = k == 0 ? 1.0 : double(((gid + 37ul*k) * (7919ul*k + 113ul)) % 1000003ul) / 1000003.0;
+      }
+      out.probe.assign(probe.data(), probe.data() + probe.size());
+      plan->Apply(probe);
+      out.expected.assign(probe.data(), probe.data() + probe.size());
+    }
+    std::cout << "CUDA overset: rank=" << SU2_MPI::GetRank() << " solve=" << o.solvePoints
+              << " receivers=" << out.receivers.size() << " terms=" << out.sources.size()
+              << " remote_unique=" << out.remote << " snapshot=" << plan->UsesSnapshot()
+              << " mixsur=" << plan->HasMixsur() << std::endl;
+  }
+  mesh.deviceWall = geometry->deviceWall;
+  mesh.deviceMesh = geometry->deviceMesh;
+  const bool residentMesh = mesh.deviceMesh && mesh.deviceMesh->volumesReady && o.devices == 1 && !distributed &&
+                            !o.amgx && !o.periodic && o.luSgs != LuSgs::Line && mesh.deviceMesh->points == o.points;
+  if (!residentMesh) {
+    mesh.deviceMesh.reset();
+    geometry->deviceMesh.reset();
+  }
   if (!inc) o.gas = config->GetGas_ConstantND();
   if (inc) o.betaFactor = std::max(4.1, config->GetBeta_Factor());
   if (viscous) {
@@ -429,7 +488,8 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     if (!(validMu && o.pr > 0 && o.prt > 0 && o.gas > 0))
       SU2_MPI::Error("CUDA_FLOW requires positive transport coefficients.", CURRENT_FUNCTION);
   }
-  if (viscous || o.muscl || o.partitioned() || o.luSgs == LuSgs::Line) mesh.coord.resize(size_t(o.points) * dim);
+  if (!residentMesh && (mesh.deviceWall || viscous || o.muscl || o.partitioned() || o.luSgs == LuSgs::Line))
+    mesh.coord.resize(size_t(o.points) * dim);
   if (turb || config->GetKind_Species_Model() == SPECIES_MODEL::SPECIES_TRANSPORT) {
     aux = solvers[turb ? TURB_SOL : SPECIES_SOL];
     o.scalars = aux->GetnVar();
@@ -448,13 +508,24 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       if (!(o.scalarCfl > 0)) SU2_MPI::Error("CUDA_FLOW requires positive CFL_REDUCTION_TURB.", CURRENT_FUNCTION);
       o.maxTurb = o.sa ? config->GetMaxUpdateFractionSA() : config->GetMaxUpdateFractionSST();
       o.scalarInf[0] = o.sa ? aux->GetNuTilde_Inf() : aux->GetTke_Inf();
+      o.fixedTurb = o.overset && config->GetTurb_Fixed_Values();
+      if (o.fixedTurb) {
+        const auto* velocity = config->GetVelocity_FreeStreamND();
+        const auto speed = GeometryToolbox::Norm(dim, velocity);
+        if (speed == 0)
+          SU2_MPI::Error("Far-field velocity is zero, cannot fix turbulence quantities to inflow values.", CURRENT_FUNCTION);
+        for (unsigned d = 0; d < dim; ++d) o.fixedTurbDirection[d] = velocity[d] / speed;
+        o.fixedTurbThreshold = config->GetTurb_Fixed_Values_MaxScalarProd();
+      }
       if (o.sst) {
         o.scalarInf[1] = aux->GetOmega_Inf();
         if (!(o.scalarInf[0] > 0 && o.scalarInf[1] > 0 && std::isfinite(o.scalarInf[1])))
           SU2_MPI::Error("CUDA_FLOW SST requires positive freestream k and omega.", CURRENT_FUNCTION);
       }
-      mesh.eddy.resize(o.points);
-      if (o.sst) mesh.blend.resize(o.points);
+      if (!(mesh.deviceWall && o.sst)) {
+        mesh.eddy.resize(o.points);
+        if (o.sst) mesh.blend.resize(o.points);
+      }
       eddy.resize(o.points);
       flowTurb.resize(size_t(o.points) * o.scalars);
     } else {
@@ -471,47 +542,60 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   if (!o.muscl && !o.musclTurb) o.reconstruction = o.gradient;
   // Pure ghost edges do not contribute to owned rows. The opposite owner
   // supplies complete off-rank stencils after packing boundary data.
-  std::vector<unsigned> edgeId(o.edges);
-  mesh.edges.reserve(o.edges);
-  for (unsigned e = 0; e < o.edges; ++e) {
-    if (geometry->edges->GetNode(e, 0) >= o.points && geometry->edges->GetNode(e, 1) >= o.points) continue;
-    edgeId[e] = mesh.edges.size();
-    mesh.edges.emplace_back();
-    auto& edge = mesh.edges.back();
-    edge.left = geometry->edges->GetNode(e, 0);
-    edge.right = geometry->edges->GetNode(e, 1);
-    std::copy_n(geometry->edges->GetNormal(e), dim, edge.normal);
+  std::vector<unsigned> edgeId;
+  if (residentMesh) {
+    o.edges = mesh.deviceMesh->edges;
+    mesh.edges = mesh.deviceMesh->hostEdges;
+    mesh.row = mesh.deviceMesh->hostRow;
+    mesh.incident = mesh.deviceMesh->hostIncident;
+  } else {
+    edgeId.resize(o.edges);
+    mesh.edges.reserve(o.edges);
+    for (unsigned e = 0; e < o.edges; ++e) {
+      if (geometry->edges->GetNode(e, 0) >= o.points && geometry->edges->GetNode(e, 1) >= o.points) continue;
+      edgeId[e] = mesh.edges.size();
+      mesh.edges.emplace_back();
+      auto& edge = mesh.edges.back();
+      edge.left = geometry->edges->GetNode(e, 0);
+      edge.right = geometry->edges->GetNode(e, 1);
+      std::copy_n(geometry->edges->GetNormal(e), dim, edge.normal);
+    }
+    o.edges = mesh.edges.size();
   }
-  o.edges = mesh.edges.size();
-  mesh.volume.resize(o.points);
+  if (!residentMesh) mesh.volume.resize(o.points);
   if (o.periodic) mesh.fullVolume.resize(o.points);
   auto uses = [&](Limiter::Kind kind) { return o.flowLimiter.kind == kind || o.turbLimiter.kind == kind; };
-  if (turb || uses(Limiter::Kind::Wall) || o.dissipation == RoeDissipation::FD ||
-      o.dissipation == RoeDissipation::FDDucros) mesh.distance.resize(o.points);
+  if (!mesh.deviceWall && (turb || uses(Limiter::Kind::Wall) || o.dissipation == RoeDissipation::FD ||
+                           o.dissipation == RoeDissipation::FDDucros)) mesh.distance.resize(o.points);
   if (o.dissipation == RoeDissipation::NTS || o.ducros()) mesh.maxLength.resize(o.points);
   if (uses(Limiter::Kind::Sharp)) mesh.sharp.resize(o.points);
   if (o.scheme == FluxScheme::Msw || o.scheme == FluxScheme::Jst || o.scheme == FluxScheme::JstKe)
     mesh.physical.resize(o.points);
-  mesh.row.resize(o.points + 1);
-  mesh.incident.reserve(2ul * o.edges);
+  if (!residentMesh) {
+    mesh.row.resize(o.points + 1);
+    mesh.incident.reserve(2ul * o.edges);
+  }
   for (unsigned i = 0; i < o.points; ++i) {
     if (!mesh.coord.empty()) std::copy_n(geometry->nodes->GetCoord(i), dim, mesh.coord.data() + size_t(i) * dim);
     if (!mesh.distance.empty()) mesh.distance[i] = geometry->nodes->GetWall_Distance(i);
     if (!mesh.maxLength.empty()) mesh.maxLength[i] = geometry->nodes->GetMaxLength(i);
     if (!mesh.sharp.empty()) mesh.sharp[i] = geometry->nodes->GetSharpEdge_Distance(i);
-    if (turb) {
+    if (turb && !mesh.eddy.empty()) {
       if (o.sst) mesh.blend[i] = aux->GetNodes()->GetF1blending(i);
       mesh.eddy[i] = aux->GetNodes()->GetmuT(i);
     }
     if (!mesh.physical.empty()) mesh.physical[i] = geometry->nodes->GetPhysicalBoundary(i);
-    mesh.volume[i] = geometry->nodes->GetVolume(i);
+    if (!residentMesh) mesh.volume[i] = geometry->nodes->GetVolume(i);
     if (o.periodic) mesh.fullVolume[i] = mesh.volume[i] + geometry->nodes->GetPeriodicVolume(i);
-    if (!(mesh.volume[i] > 0)) SU2_MPI::Error("CUDA_FLOW requires positive control volumes.", CURRENT_FUNCTION);
-    for (unsigned j = 0; j < geometry->nodes->GetnPoint(i); ++j) {
-      const int e = edgeId[geometry->nodes->GetEdge(i, j)];
-      mesh.incident.push_back(mesh.edges[e].left == i ? e + 1 : -(e + 1));
+    if (!residentMesh && !(mesh.volume[i] > 0))
+      SU2_MPI::Error("CUDA_FLOW requires positive control volumes.", CURRENT_FUNCTION);
+    if (!residentMesh) {
+      for (unsigned j = 0; j < geometry->nodes->GetnPoint(i); ++j) {
+        const int e = edgeId[geometry->nodes->GetEdge(i, j)];
+        mesh.incident.push_back(mesh.edges[e].left == i ? e + 1 : -(e + 1));
+      }
+      mesh.row[i + 1] = mesh.incident.size();
     }
-    mesh.row[i + 1] = mesh.incident.size();
   }
 
 #ifdef HAVE_MPI
@@ -560,7 +644,7 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
                   config->GetKind_Inlet() != INLET_TYPE::MASS_FLOW)))
       SU2_MPI::Error("CUDA_FLOW supports compressible TOTAL_CONDITIONS, MASS_FLOW and supersonic inlets and "
                      "pressure or supersonic outlets without species or inlet files.", CURRENT_FUNCTION);
-    if (!solid && !open && kind != FAR_FIELD && !periodic && kind != SYMMETRY_PLANE)
+    if (!solid && !open && kind != FAR_FIELD && !periodic && kind != SYMMETRY_PLANE && kind != OVERSET_BOUNDARY)
       SU2_MPI::Error("Unsupported CUDA_FLOW boundary. See Docs/GPU.md.", CURRENT_FUNCTION);
     if (noSlip) {
       if (config->GetMarker_All_PyCustom(m) || config->GetWallRoughnessProperties(tag).first != WALL_TYPE::SMOOTH)
@@ -595,10 +679,14 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
       face.monitor = monitoring[m];
       face.wall = solid || kind == SYMMETRY_PLANE;
       face.noSlip = noSlip;
+      if (face.noSlip && o.sst && mesh.deviceWall) {
+        face.wallIndex = wallVertices.size();
+        wallVertices.emplace_back(m, v);
+      }
       std::copy_n(vertex->GetNormal(), dim, face.normal);
       std::copy_n(geometry->nodes->GetCoord(face.node), dim, face.coord);
       using B = su2gpu::Boundary;
-      face.kind = periodic ? B::Periodic : face.wall ? B::Slip : B::Far;
+      face.kind = kind == OVERSET_BOUNDARY ? B::Overset : periodic ? B::Periodic : face.wall ? B::Slip : B::Far;
       face.area = sqrt(std::inner_product(face.normal, face.normal + dim, face.normal, 0.0));
       if (periodic) {
         const long donor = vertex->GetDonorPoint();
@@ -725,8 +813,13 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
           SU2_MPI::Error("Invalid outlet pressure or area.", CURRENT_FUNCTION);
       }
       if (face.noSlip && o.sst) {
-        face.spacing = vertex->GetNearestNeighborDistance();
-        if (!(face.spacing > 0)) SU2_MPI::Error("SST needs positive wall spacing.", CURRENT_FUNCTION);
+        if (plan && plan->UsesSnapshot()) face.oversetSpacing = plan->GetSSTWallSpacing(m, v);
+        // With resident wall distances the geometric value is computed
+        // only after device upload, including the all-wall-neighbor case.
+        if (!mesh.deviceWall) {
+          face.spacing = vertex->GetNearestNeighborDistance();
+          if (!(face.spacing > 0)) SU2_MPI::Error("SST needs positive wall spacing.", CURRENT_FUNCTION);
+        }
       } else if (viscous && (kind == FAR_FIELD || supersonicOutlet) && o.steps) {
         const auto* neighbor = geometry->nodes->GetCoord(vertex->GetNormal_Neighbor());
         for (unsigned d = 0; d < dim; ++d) face.spacing += pow(face.coord[d] - neighbor[d], 2);
@@ -746,6 +839,20 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
         for (unsigned d = 0; d < dim; ++d) face.arm[d] = (face.coord[d] - origin[d]) / o.lengthRef;
       }
       ++mesh.boundary[face.node + 1];
+      if (plan && plan->HasMixsur()) {
+        // Keep the original slot until the stable node sort below.
+        face.pair = mesh.mixsur.size();
+        auto& out = mesh.mixsur.emplace_back();
+        if (face.monitor >= 0) {
+          const auto& w = plan->Weight(m, v);
+          out.area = w.area;
+          for (int d = 0; d < 3; ++d) {
+            out.normal[d] = w.normal[d];
+            out.first[d] = w.first[d];
+            for (int j = 0; j < 3; ++j) out.tensor[d][j] = w.tensor[d][j];
+          }
+        }
+      }
       mesh.faces.push_back(face);
     }
   }
@@ -754,9 +861,35 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
   std::partial_sum(mesh.boundary.begin(), mesh.boundary.end(), mesh.boundary.begin());
   std::stable_sort(mesh.faces.begin(), mesh.faces.end(), [](const auto& a, const auto& b) { return a.node < b.node; });
 
+  if (!mesh.mixsur.empty()) {
+    auto weights = std::move(mesh.mixsur);
+    mesh.mixsur.resize(o.faces);
+    for (size_t j = 0; j < o.faces; ++j) mesh.mixsur[j] = weights[mesh.faces[j].pair];
+  }
   loads.resize((o.monitors + 1) * (viscous ? 3 : 1));
   dt.resize(o.points);
   const double* initial = flow.GetNodes()->GetSolution().data();
+  // A cold start may include a local intake state or user-supplied fields.
+  // Compare the actual owned rows before broadcasting the first one. Leave
+  // partitioning and restart paths on the original per-node upload.
+  bool uniform = !config->GetRestart() && !config->GetRestart_Flow() && !config->GetSubsonicEngine() &&
+                 !distributed && o.devices == 1 && !o.amgx;
+  if (uniform) {
+    int different = 0;
+    SU2_OMP(parallel for schedule(static) reduction(|:different) if(o.points > 32768))
+    for (unsigned i = 1; i < o.points; ++i) {
+      different |= std::memcmp(initial, initial + size_t(i) * (dim + 2), sizeof(double) * (dim + 2)) != 0;
+      if (o.scalars)
+        different |= std::memcmp(mesh.scalar.data(), mesh.scalar.data() + size_t(i) * o.scalars,
+                                 sizeof(double) * o.scalars) != 0;
+    }
+    uniform = !different;
+  }
+  if (uniform) {
+    mesh.initializeSolution = true;
+    std::copy_n(initial, geometry->GetnDim() + 2, mesh.initialState.flow);
+    if (o.scalars) std::copy_n(mesh.scalar.data(), o.scalars, mesh.initialState.scalar);
+  }
 #ifdef HAVE_MPI
   std::vector<double> state;
   if (distributed || o.amgx) {
@@ -765,9 +898,19 @@ CEulerGPU::CEulerGPU(CSolver** solvers, CGeometry* geometry, CConfig* config)
     rowStart = mesh.offsets[o.mpiRank];
   }
 #endif
+  if (residentMesh) su2gpu::ReleaseDeviceMeshWorkspace(*mesh.deviceMesh);
+  const auto deviceStart = Clock::now();
   device = su2gpu::MakeEuler(dim, mesh, o, initial);
+  const auto* timing = std::getenv("SU2_CUDA_WALL_TIMING");
+  if (timing && !std::strcmp(timing, "1")) {
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    std::cerr << "CUDA setup rank=" << o.mpiRank << " host_pack " << Milliseconds(deviceStart - packStart).count()
+              << " ms, device_setup " << Milliseconds(Clock::now() - deviceStart).count() << " ms" << std::endl;
+  }
   if (!device) SU2_MPI::Error("Insufficient visible CUDA devices or unsupported partition.", CURRENT_FUNCTION);
   if (SU2_MPI::GetRank() != MASTER_NODE) return;
+  std::cout << (uniform ? "CUDA initial state: uniform broadcast." : "CUDA initial state: per-node upload.") << std::endl;
+  if (residentMesh) std::cout << "CUDA mesh: solver reused resident geometry." << std::endl;
   if (o.checkLinearResidual) std::cout << "CUDA true linear residual check enabled" << std::endl;
   if (o.amgx) {
     if (o.amgx == 2)
@@ -839,7 +982,7 @@ void CEulerGPU::Step() {
       const double squares = k < nf ? r.volumeSquares[v] : extra.volumeSquares[v];
       if (!std::isfinite(squares))
         SU2_MPI::Error("Invalid control volume or non-finite CUDA RMS_RES_PER_VOLUME.", CURRENT_FUNCTION);
-      solver.Residual_RMS_PerVolume[v] = std::sqrt(squares / geometry->GetGlobal_nPointDomain());
+      solver.Residual_RMS_PerVolume[v] = std::sqrt(squares / r.solvePoints);
     }
     solver.Residual_Max[v] = k < nf ? r.maximum[v] : extra.maximum[v];
     solver.Point_Max[v] = static_cast<unsigned long>(maxima[k][0]);
@@ -953,8 +1096,7 @@ void CEulerGPU::PrepareOutput(CSolver** solvers, bool final) {
   /*--- Refresh derived fields for SU2's existing output writers only. ---*/
   if (SU2_MPI::GetSize() > 1) {
     for (auto* solver : {&flow, aux}) if (solver) {
-      solver->InitiateComms(geometry, config, MPI_QUANTITIES::SOLUTION);
-      solver->CompleteComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+      solver->RefreshOutputHalo(geometry, config);
     }
   }
   flow.Preprocessing(geometry, solvers, config, MESH_0, NO_RK_ITER, RUNTIME_FLOW_SYS, true);
@@ -970,6 +1112,24 @@ void CEulerGPU::PrepareOutput(CSolver** solvers, bool final) {
     for (size_t i = 0; i < dissipation.size(); ++i) nodes->SetRoe_Dissipation(i, dissipation[i]);
     flow.Pressure_Forces(geometry, config);
     flow.Friction_Forces(geometry, config);
+    if (!wallVertices.empty()) {
+      // Use the stress from this output sweep. The spacing never leaves the
+      // device, and corners with different marker normals have separate slots.
+      auto& ns = static_cast<CNSSolver&>(flow);
+      std::vector<double> units(wallVertices.size());
+      for (size_t a = 0; a < wallVertices.size(); ++a) {
+        const auto [m, k] = wallVertices[a];
+        const auto i = geometry->vertex[m][k]->GetNode();
+        const double rho = nodes->GetDensity(i);
+        const double uTau = std::sqrt(std::abs(ns.GetWallShearStress(m, k)) / rho);
+        units[a] = uTau * rho / nodes->GetLaminarViscosity(i);
+      }
+      device->ScaleWallUnits(units);
+      for (size_t a = 0; a < wallVertices.size(); ++a) {
+        const auto [m, k] = wallVertices[a];
+        ns.YPlus[m][k] = units[a];
+      }
+    }
     return;
   }
   const double q = flow.GetReferenceDynamicPressure();

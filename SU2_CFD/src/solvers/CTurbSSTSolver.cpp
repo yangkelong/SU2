@@ -25,6 +25,9 @@
  * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <numeric>
+#include <cstdint>
+#include "../../include/solvers/resident_init.hpp"
 #include "../../include/solvers/CTurbSSTSolver.hpp"
 #include "../../include/solvers/CScalarSolver.inl"
 #include "../../include/variables/CTurbSSTVariable.hpp"
@@ -34,6 +37,66 @@
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 
 
+#ifdef HAVE_OMP
+namespace {
+/* The GPU SST diffusion diagonal follows the original CPU reducer choice,
+ * even though GPU kernels do not use CPU edge lists. Mirror the balanced
+ * group order of colorSparsePattern using one conflict mask per point.
+ * Only counts survive each group; no edge CSR or color permutation is built. */
+bool ResidentSSTReducer(CGeometry& geometry) {
+  const auto edges = geometry.GetnEdge();
+  const auto group = geometry.GetEdgeColorGroupSize();
+  const auto threads = omp_get_max_threads();
+  // MPI uses the global degree sum in CEulerGPU, independent of local order.
+  if (SU2_MPI::GetSize() > 1 || !edges) return false;
+  const auto padded = [=](unsigned long n) {
+    return group * roundUpDiv(roundUpDiv(n, group), static_cast<unsigned long>(threads));
+  };
+  const double ideal = double(edges) / threads;
+  // With one thread the flow solver installs natural coloring. SST still
+  // tests the cached coloring, including its partially filled final group.
+  if (threads == 1 || group >= edges) return ideal / padded(edges) < COLORING_EFF_THRESH;
+
+  constexpr unsigned capacity = 64;
+  auto fullDecision = [&geometry]() {
+    su2double efficiency = 1.0;
+    geometry.GetEdgeColoring(&efficiency);
+    return efficiency < COLORING_EFF_THRESH;
+  };
+  if (geometry.GetnPoint() > (128ul << 23)) return fullDecision();
+  vector<uint64_t> mask(geometry.GetnPoint(), 0);
+  std::array<unsigned long, capacity> sizes{};
+  std::array<unsigned char, capacity> order{};
+  unsigned count = 1;
+  for (unsigned long first = 0; first < edges; first += group) {
+    const auto end = std::min(first + group, edges);
+    uint64_t used = 0;
+    for (auto e = first; e < end; ++e)
+      used |= mask[geometry.edges->GetNode(e, 0)] | mask[geometry.edges->GetNode(e, 1)];
+    std::iota(order.begin(), order.begin() + count, 0);
+    std::sort(order.begin(), order.begin() + count,
+              [&](unsigned char a, unsigned char b) { return sizes[a] < sizes[b]; });
+    unsigned color = count;
+    for (unsigned k = 0; k < count; ++k)
+      if (!(used & (uint64_t{1} << order[k]))) {
+        color = order[k];
+        break;
+      }
+    if (color == capacity) return fullDecision();
+    if (color == count) ++count;
+    sizes[color] += end - first;
+    for (auto e = first; e < end; ++e) {
+      mask[geometry.edges->GetNode(e, 0)] |= uint64_t{1} << color;
+      mask[geometry.edges->GetNode(e, 1)] |= uint64_t{1} << color;
+    }
+  }
+  unsigned long work = 0;
+  for (unsigned k = 0; k < count; ++k) work += padded(sizes[k]);
+  return ideal / work < COLORING_EFF_THRESH;
+}
+}  // namespace
+#endif
+
 CTurbSSTSolver::CTurbSSTSolver(CGeometry *geometry, CConfig *config, const CSolver* flow_solver,
                                unsigned short iMesh)
     : CTurbSolver(geometry, config, flow_solver, true) {
@@ -42,6 +105,10 @@ CTurbSSTSolver::CTurbSSTSolver(CGeometry *geometry, CConfig *config, const CSolv
   ifstream restart_file;
   string text_line;
 
+  const bool residentOutput = su2gpu::ResidentSSTStartup(*config, *geometry);
+#ifdef HAVE_OMP
+  if (residentOutput) ReducerStrategy = ResidentSSTReducer(*geometry);
+#endif
   bool multizone = config->GetMultizone_Problem();
   sstParsedOptions = config->GetSSTParsedOptions();
 
@@ -75,8 +142,12 @@ CTurbSSTSolver::CTurbSSTSolver(CGeometry *geometry, CConfig *config, const CSolv
       if (rank == MASTER_NODE) cout << "Initialize Jacobian structure (SST model)." << endl;
       Jacobian.Initialize(nPoint, nPointDomain, nVar, nVar, true, geometry, config, ReducerStrategy);
     }
-    LinSysSol.Initialize(nPoint, nPointDomain, nVar, 0.0);
-    LinSysRes.Initialize(nPoint, nPointDomain, nVar, 0.0);
+    if (residentOutput) {
+      LinSysRes.Initialize(nPoint, nPointDomain, nVar, nullptr);
+    } else {
+      LinSysSol.Initialize(nPoint, nPointDomain, nVar, 0.0);
+      LinSysRes.Initialize(nPoint, nPointDomain, nVar, 0.0);
+    }
     System.SetxIsZero(true);
 
     if (ReducerStrategy && !config->GetCudaFlow()) {
@@ -152,7 +223,7 @@ CTurbSSTSolver::CTurbSSTSolver(CGeometry *geometry, CConfig *config, const CSolv
 
   /*--- Initialize the solution to the far-field state everywhere. ---*/
 
-  nodes = new CTurbSSTVariable(kine_Inf, omega_Inf, muT_Inf, nPoint, nDim, nVar, constants, config);
+  nodes = new CTurbSSTVariable(kine_Inf, omega_Inf, muT_Inf, nPoint, nDim, nVar, constants, config, residentOutput);
   SetBaseClassPointerToNodes();
 
   /*--- Ghost states for boundary conditions, sized to the largest marker (see BoundaryFluxResidual). ---*/
@@ -219,6 +290,9 @@ void CTurbSSTSolver::Postprocessing(CGeometry *geometry, CSolver **solver_contai
                                     CConfig *config, unsigned short iMesh) {
   SU2_ZONE_SCOPED
 
+  // The resident solver initializes F1 and eddy viscosity from its own
+  // gradients and wall distances before capturing the first iteration.
+  if (geometry->deviceWall) return;
   const su2double a1 = constants[7];
 
   /*--- Compute turbulence gradients. ---*/
@@ -247,6 +321,10 @@ void CTurbSSTSolver::Postprocessing(CGeometry *geometry, CSolver **solver_contai
     const su2double VorticityMag = max(GeometryToolbox::Norm(3, flowNodes->GetVorticity(iPoint)), 1e-12);
     const su2double StrainMag = max(flowNodes->GetStrainMag(iPoint), 1e-12);
     nodes->SetBlendingFunc(iPoint, mu, dist, rho, config->GetKind_Trans_Model());
+
+    /*--- Wall receivers retain exact k = 0, making the cross-diffusion bound in F1 zero.
+     * Use the smooth-wall limit on both owned and halo copies without changing k or omega. ---*/
+    if (overset && overset->IsSSTWallReceiver(iPoint)) nodes->SetF1blending(iPoint, 1.0);
 
     const su2double F2 = nodes->GetF2blending(iPoint);
 
@@ -446,8 +524,10 @@ void CTurbSSTSolver::BC_HeatFlux_Wall(CGeometry *geometry, CSolver **solver_cont
     /*--- Check if the node belongs to the domain (i.e, not a halo node) ---*/
     if (!geometry->nodes->GetDomain(iPoint)) continue;
 
-    /*--- distance to closest neighbor ---*/
-    su2double wall_dist = geometry->vertex[val_marker][iVertex]->GetNearestNeighborDistance();
+    /*--- On overlapping grids a different patch may be closer than the local first layer. ---*/
+    const su2double wall_dist = (overset && overset->UsesSnapshot() && !rough_wall)
+                                    ? overset->GetSSTWallSpacing(val_marker, iVertex)
+                                    : geometry->vertex[val_marker][iVertex]->GetNearestNeighborDistance();
 
     su2double solution[MAXNVAR];
 

@@ -28,11 +28,34 @@
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 
 CFlowVariable::CFlowVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, unsigned long nprimvar,
-                             unsigned long nprimvargrad, const CConfig* config)
-    : CVariable(npoint, ndim, nvar, config),
+                             unsigned long nprimvargrad, const CConfig* config, bool residentOutput)
+    : CVariable(npoint, ndim, nvar, config, false, residentOutput),
       Gradient_Reconstruction(config->GetReconstructionGradientRequired() ? Gradient_Aux : Gradient_Primitive) {
   nPrimVar = nprimvar;
   nPrimVarGrad = nprimvargrad;
+
+  if (residentOutput) {
+    // PrepareOutput recomputes the primitive variables, their gradients and
+    // forces on the host. No CPU reconstruction, residual smoothing or time
+    // integration takes place. Keep the limiter field read by volume writers.
+    Primitive.resize(nPoint, nPrimVar);
+    Velocity2.resize(nPoint);
+    LocalCFL.resize(nPoint);
+    Delta_Time.resize(nPoint);
+    const auto limiter = config->GetKind_SlopeLimit_Flow();
+    if (limiter != LIMITER::NONE && limiter != LIMITER::VAN_ALBADA_EDGE)
+      Limiter_Primitive.resize(nPoint, nPrimVarGrad);
+    SU2_OMP(parallel for schedule(static) if(nPoint > 32768))
+    for (unsigned long i = 0; i < nPoint; ++i) {
+      for (unsigned short k = 0; k < nPrimVar; ++k) Primitive(i,k) = 0.0;
+      if (Limiter_Primitive.size())
+        for (unsigned short k = 0; k < nPrimVarGrad; ++k) Limiter_Primitive(i,k) = 0.0;
+      Velocity2(i) = LocalCFL(i) = Delta_Time(i) = 0.0;
+    }
+    Gradient_Primitive.resize(nPoint, nPrimVarGrad, nDim, 0.0);
+    if (config->GetLeastSquaresRequired()) Rmatrix.resize(nPoint, nDim, nDim, 0.0);
+    return;
+  }
 
   /*--- Allocate residual structures for multigrid. ---*/
 

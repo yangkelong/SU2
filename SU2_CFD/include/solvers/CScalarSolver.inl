@@ -29,6 +29,8 @@
 #include "../../include/solvers/CScalarSolver.hpp"
 #include "../../include/variables/CFlowVariable.hpp"
 
+#include "resident_init.hpp"
+
 template <class VariableType>
 CScalarSolver<VariableType>::CScalarSolver(CGeometry* geometry, CConfig* config, const CSolver* flow_solver,
                                            bool conservative, bool bounded_scalar,
@@ -49,29 +51,31 @@ CScalarSolver<VariableType>::CScalarSolver(CGeometry* geometry, CConfig* config,
   dynamic_grid = config->GetDynamic_Grid();
 
 #ifdef HAVE_OMP
-  /*--- Get the edge coloring, see notes in CEulerSolver's constructor. ---*/
-  su2double parallelEff = 1.0;
-#ifdef CODI_REVERSE_TYPE
-  /*--- For the discrete adjoint, the reducer strategy is costly. Prefer coloring, possibly with reduced edge color
-   *    group size. Find the maximum edge color group size that yields an efficient coloring. Also, allow larger numbers
-   *    of colors. ---*/
-  const bool relax =  config->GetEdgeColoringRelaxDiscAdj();
-  const auto& coloring = geometry->GetEdgeColoring(&parallelEff, relax);
-#else
-  const auto& coloring = geometry->GetEdgeColoring(&parallelEff);
-#endif
+  if (!su2gpu::ResidentSSTStartup(*config, *geometry)) {
+    /*--- Get the edge coloring, see notes in CEulerSolver's constructor. ---*/
+    su2double parallelEff = 1.0;
+  #ifdef CODI_REVERSE_TYPE
+    /*--- For the discrete adjoint, the reducer strategy is costly. Prefer coloring, possibly with reduced edge color
+     *    group size. Find the maximum edge color group size that yields an efficient coloring. Also, allow larger numbers
+     *    of colors. ---*/
+    const bool relax =  config->GetEdgeColoringRelaxDiscAdj();
+    const auto& coloring = geometry->GetEdgeColoring(&parallelEff, relax);
+  #else
+    const auto& coloring = geometry->GetEdgeColoring(&parallelEff);
+  #endif
 
-  ReducerStrategy = parallelEff < COLORING_EFF_THRESH;
+    ReducerStrategy = parallelEff < COLORING_EFF_THRESH;
 
-  if (ReducerStrategy && (coloring.getOuterSize() > 1)) geometry->SetNaturalEdgeColoring();
+    if (ReducerStrategy && (coloring.getOuterSize() > 1)) geometry->SetNaturalEdgeColoring();
 
-  if (!coloring.empty()) {
-    auto groupSize = static_cast<su2uint>(ReducerStrategy ? 1ul : geometry->GetEdgeColorGroupSize());
-    auto nColor = coloring.getOuterSize();
-    EdgeColoring.reserve(nColor);
+    if (!coloring.empty()) {
+      auto groupSize = static_cast<su2uint>(ReducerStrategy ? 1ul : geometry->GetEdgeColorGroupSize());
+      auto nColor = coloring.getOuterSize();
+      EdgeColoring.reserve(nColor);
 
-    for (auto iColor = 0ul; iColor < nColor; ++iColor)
-      EdgeColoring.emplace_back(coloring.innerIdx(iColor), coloring.getNumNonZeros(iColor), groupSize);
+      for (auto iColor = 0ul; iColor < nColor; ++iColor)
+        EdgeColoring.emplace_back(coloring.innerIdx(iColor), coloring.getNumNonZeros(iColor), groupSize);
+    }
   }
 
   nPoint = geometry->GetnPoint();
@@ -496,6 +500,10 @@ void CScalarSolver<VariableType>::PrepareImplicitIteration(CGeometry* geometry, 
 
   SU2_OMP_FOR_(schedule(static, omp_chunk_size) SU2_NOWAIT)
   for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+    if (IsOversetConstrained(iPoint)) {
+      FreezeOversetRow(iPoint);
+      continue;
+    }
     /*--- Modify matrix diagonal to improve diagonal dominance. ---*/
     const su2double dt = nodes->GetDelta_Time(iPoint);
 
@@ -541,6 +549,7 @@ void CScalarSolver<VariableType>::CompleteImplicitIteration(CGeometry* geometry,
 
       SU2_OMP_FOR_STAT(omp_chunk_size)
       for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+        if (IsOversetConstrained(iPoint)) continue;
         /*--- Multiply the Solution var with density to get the conservative transported quantity, if necessary. ---*/
         /* Note that for consistency with residual and jacobian calaulcations, use of current density for conservative variables
         * of the old solution is used. see pull request https://github.com/su2code/SU2/pull/2458*/
@@ -555,6 +564,7 @@ void CScalarSolver<VariableType>::CompleteImplicitIteration(CGeometry* geometry,
     } else {
       SU2_OMP_FOR_STAT(omp_chunk_size)
       for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+        if (IsOversetConstrained(iPoint)) continue;
         for (unsigned short iVar = 0; iVar < nVar; iVar++) {
           nodes->AddClippedSolution(iPoint, iVar, nodes->GetUnderRelaxation(iPoint) * LinSysSol(iPoint, iVar),
                                     lowerlimit[iVar], upperlimit[iVar]);
@@ -611,6 +621,11 @@ void CScalarSolver<VariableType>::ExplicitEuler_Iteration(CGeometry* geometry, C
 
   SU2_OMP_FOR_STAT(omp_chunk_size)
   for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+    if (IsOversetConstrained(iPoint)) {
+      LinSysRes.SetBlock_Zero(iPoint);
+      LinSysSol.SetBlock_Zero(iPoint);
+      continue;
+    }
     const su2double dt = nodes->GetDelta_Time(iPoint);
     const su2double Vol = geometry->nodes->GetVolume(iPoint) + geometry->nodes->GetPeriodicVolume(iPoint);
 

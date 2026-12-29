@@ -1560,11 +1560,31 @@ namespace CommHelpers {
   }
 }
 
+void CSolver::FreezeOversetRow(unsigned long point) {
+  LinSysRes.SetBlock_Zero(point);
+  LinSysSol.SetBlock_Zero(point);
+  for (unsigned short var = 0; var < nVar; ++var) Jacobian.DeleteValsRowi(point, var);
+}
+
 void CSolver::InitiateComms(CGeometry *geometry,
                             const CConfig *config,
                             MPI_QUANTITIES commType) {
   SU2_ZONE_SCOPED
 
+  /*--- Project current owned values first, so partition halos see the updated fringe. ---*/
+  if (overset && commType == MPI_QUANTITIES::SOLUTION) {
+    SU2_OMP_SAFE_GLOBAL_ACCESS(
+        overset->Apply(base_nodes->GetSolution(), config->GetKind_Turb_Model() == TURB_MODEL::SST && nVar == 2);)
+  }
+  InitiateHaloComms(geometry, config, commType);
+}
+
+void CSolver::RefreshOutputHalo(CGeometry* geometry, const CConfig* config) {
+  InitiateHaloComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+  CompleteComms(geometry, config, MPI_QUANTITIES::SOLUTION);
+}
+
+void CSolver::InitiateHaloComms(CGeometry* geometry, const CConfig* config, MPI_QUANTITIES commType) {
   /*--- Local variables ---*/
 
   unsigned short iVar, iDim;
@@ -2162,16 +2182,22 @@ void CSolver::InitResidualPerVolume(const CConfig& config) {
   if (enabled) Residual_RMS_PerVolume.resize(nVar, 0.0);
 }
 
+unsigned long CSolver::ResidualPointCount(const CGeometry& geometry, bool global) const {
+  // A reduced-communication rank can own only prescribed rows. Its local sum is then exactly zero.
+  if (overset) return global ? overset->SolveCount(true) : std::max(1ul, overset->SolveCount(false));
+  return global ? geometry.GetGlobal_nPointDomain() : geometry.GetnPointDomain();
+}
+
 void CSolver::FinishResidualPerVolume(const CGeometry& geometry, const CConfig& config) {
   if (geometry.GetMGLevel() != config.GetFinestMesh()) return;
   BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
     auto& sums = Residual_RMS_PerVolume;
-    unsigned long count = geometry.GetnPointDomain();
-    if (config.GetComm_Level() == COMM_FULL) {
+    const bool full = config.GetComm_Level() == COMM_FULL;
+    const auto count = ResidualPointCount(geometry, full);
+    if (full) {
       vector<su2double> global(nVar);
       SU2_MPI::Allreduce(sums.data(), global.data(), nVar, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
       sums.swap(global);
-      count = geometry.GetGlobal_nPointDomain();
     }
     for (auto& sum : sums) {
       if (!count || !std::isfinite(SU2_TYPE::GetValue(sum)))
@@ -2194,18 +2220,16 @@ void CSolver::SetResidual_RMS(const CGeometry *geometry, const CConfig *config, 
   /*--- Set the L2 Norm residual in all the processors. ---*/
 
   vector<su2double> rbuf_res(nVar * nDim);
-  unsigned long Global_nPointDomain = 0;
+  const auto Global_nPointDomain = ResidualPointCount(*geometry, config->GetComm_Level() == COMM_FULL);
 
   if (config->GetComm_Level() == COMM_FULL) {
 
     SU2_MPI::Allreduce(Residual_RMS.data(), rbuf_res.data(), nVar, MPI_DOUBLE, MPI_SUM, SU2_MPI::GetComm());
-    Global_nPointDomain = geometry->GetGlobal_nPointDomain();
   }
   else {
     /*--- Reduced MPI comms have been requested. Use a local residual only. ---*/
 
     for (unsigned short iVar = 0; iVar < nVar; iVar++) rbuf_res[iVar] = Residual_RMS[iVar];
-    Global_nPointDomain = geometry->GetnPointDomain();
   }
 
   for (unsigned short iVar = 0; iVar < nVar; iVar++) {
@@ -2223,6 +2247,20 @@ void CSolver::SetResidual_RMS(const CGeometry *geometry, const CConfig *config, 
 
   /*--- Set the Maximum residual in all the processors. ---*/
 
+  // The thread-local MAX accumulator uses a strict comparison against zero. In a uniform field
+  // its default location can be a hole or fringe, so select a real owned SOLVE point instead.
+  if (overset) {
+    unsigned long first = 0;
+    for (unsigned short var = 0; var < nVar; ++var) {
+      if (Residual_Max[var] != 0.0) continue;
+      while (first < nPointDomain && IsOversetConstrained(first)) ++first;
+      Point_Max[var] = first < nPointDomain ? geometry->nodes->GetGlobalIndex(first) : 0;
+      for (unsigned short d = 0; d < nDim; ++d)
+        Point_Max_Coord(var, d) = first < nPointDomain ? geometry->nodes->GetCoord(first, d)
+                                                       : std::numeric_limits<su2double>::lowest();
+    }
+  }
+
   if (config->GetComm_Level() == COMM_FULL) {
     SU2_MPI::Allreduce(Residual_Max.data(), rbuf_res.data(), nVar, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
     for (unsigned short iVar = 0; iVar < nVar; iVar++) {
@@ -2236,6 +2274,13 @@ void CSolver::SetResidual_RMS(const CGeometry *geometry, const CConfig *config, 
     }
     vector<unsigned long> rbuf_point(nVar);
     SU2_MPI::Allreduce(Point_Max.data(), rbuf_point.data(), nVar, MPI_UNSIGNED_LONG, MPI_MAX, SU2_MPI::GetComm());
+    // When several ranks tie on the maximum, use coordinates from the same point as the reported ID.
+    if (overset) {
+      for (unsigned short var = 0; var < nVar; ++var)
+        if (Point_Max[var] != rbuf_point[var])
+          for (unsigned short d = 0; d < nDim; ++d)
+            Point_Max_Coord(var, d) = std::numeric_limits<su2double>::lowest();
+    }
     SU2_MPI::Allreduce(Point_Max_Coord.data(), rbuf_res.data(), nVar*nDim, MPI_DOUBLE, MPI_MAX, SU2_MPI::GetComm());
     Point_Max = std::move(rbuf_point);
     for (unsigned short iVar = 0; iVar < nVar * nDim; iVar++) {

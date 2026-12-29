@@ -28,7 +28,11 @@
 #include "../../../include/toolboxes/CLinearPartitioner.hpp"
 #include "../../../include/geometry/meshreader/CSU2BinaryMeshReaderBase.hpp"
 
+#include "../../../include/parallelization/omp_structure.hpp"
+
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <set>
 
 CSU2BinaryMeshReaderBase::CSU2BinaryMeshReaderBase(CConfig* val_config, unsigned short val_iZone,
@@ -128,14 +132,21 @@ void CSU2BinaryMeshReaderBase::ReadPointCoordinates() {
   localPointCoordinates.resize(dimension);
   for (int k = 0; k < dimension; k++) localPointCoordinates[k].resize(numberOfLocalPoints);
 
-  /*--- Read the point coordinates into our data structure. ---*/
-  for (unsigned long i = 0; i < numberOfLocalPoints; ++i) {
-    double Coords[3];
-    ReadBinaryData<double>(Coords, dimension);
-    FileSeek64(mesh_file, size_conn_type, SEEK_CUR);
-
-    for (unsigned short iDim = 0; iDim < dimension; iDim++) {
-      localPointCoordinates[iDim][i] = Coords[iDim];
+  /*--- Each packed record ends in an unused point ID. With 32-bit IDs
+   the doubles in alternate rows can be unaligned. ---*/
+  if (dimension != 2 && dimension != 3) SU2_MPI::Error("Invalid SU2B dimension", CURRENT_FUNCTION);
+  const size_t stride = dimension * sizeof(double) + size_conn_type;
+  const size_t capacity = std::min<size_t>(numberOfLocalPoints, 1u << 18);
+  vector<char> records(capacity * stride);
+  for (size_t first = 0; first < numberOfLocalPoints; first += capacity) {
+    const size_t count = std::min<size_t>(capacity, numberOfLocalPoints - first);
+    ReadBinaryData(records.data(), count * stride);
+    SU2_OMP(parallel for schedule(static) if(count >= 8192))
+    for (size_t j = 0; j < count; ++j) {
+      double xyz[3];
+      std::memcpy(xyz, records.data() + j * stride, dimension * sizeof(double));
+      if (swap_bytes) SwapBytes(reinterpret_cast<char*>(xyz), sizeof(double), dimension);
+      for (unsigned short d = 0; d < dimension; ++d) localPointCoordinates[d][first + j] = xyz[d];
     }
   }
 
@@ -178,8 +189,68 @@ void CSU2BinaryMeshReaderBase::ReadVolumeElementConnectivity() {
      the connectivity array. */
   FileSeek64(mesh_file, pos_size_global_conn, SEEK_SET);
   const auto size_global_conn = ReadBinaryNEntities();
+#ifdef HAVE_MPI
   const auto pos_end_conn = FileTell64(mesh_file) + size_global_conn * size_conn_type;
+#endif
 
+  /*--- Convert [type, nodes..., global ID] to fixed-width SU2 rows.
+   Only the thread issuing the read handles I/O and reports errors. ---*/
+  auto allocateRows = [&]() {
+    numberOfLocalElements = offset.size() - 1;
+    if (numberOfLocalElements > localVolumeElementConnectivity.max_size() / SU2_CONN_SIZE)
+      SU2_MPI::Error("SU2B volume connectivity too large", CURRENT_FUNCTION);
+    localVolumeElementConnectivity.resize(numberOfLocalElements * SU2_CONN_SIZE);
+  };
+  auto unpack = [&](const auto* data, size_t first, size_t count) {
+    const auto begin = offset[first], end = offset[first + count];
+    int invalid = 0;
+    SU2_OMP(parallel for schedule(static) reduction(|:invalid) if(count >= 8192))
+    for (size_t i = first; i < first + count; ++i) {
+      const auto lo = offset[i], hi = offset[i + 1];
+      if (lo < begin || hi > end || hi <= lo || hi - lo > SU2_CONN_SIZE) {
+        invalid = 1;
+        continue;
+      }
+      const auto* row = data + (lo - begin);
+      const auto n = nPointsOfElementType(static_cast<unsigned short>(row[0]));
+      if (hi - lo != n + 2u) {
+        invalid = 1;
+        continue;
+      }
+      auto* out = localVolumeElementConnectivity.data() + i * SU2_CONN_SIZE;
+      out[0] = row[n + 1];
+      out[1] = row[0];
+      std::copy_n(row + 1, n, out + SU2_CONN_SKIP);
+    }
+    if (invalid) SU2_MPI::Error("Wrong number of items in volume connectivity", CURRENT_FUNCTION);
+  };
+
+  /*--- With one rank the file already contains exactly the desired cells.
+   Read bounded chunks at the native file width, without a send to self. ---*/
+  if (size == SINGLE_NODE) {
+    if (offset.front() != 0 || offset.back() != size_global_conn)
+      SU2_MPI::Error("Invalid SU2B volume offsets", CURRENT_FUNCTION);
+    allocateRows();
+    auto readBlocks = [&](auto word) {
+      const size_t capacity = std::min<size_t>(numberOfLocalElements, 1u << 17);
+      vector<decltype(word)> buffer(capacity * SU2_CONN_SIZE);
+      for (size_t first = 0; first < numberOfLocalElements; first += capacity) {
+        const size_t count = std::min<size_t>(capacity, numberOfLocalElements - first);
+        const auto begin = offset[first], end = offset[first + count];
+        if (end < begin || end > size_global_conn || end - begin > buffer.size())
+          SU2_MPI::Error("Invalid SU2B volume offsets", CURRENT_FUNCTION);
+        ReadBinaryData(buffer.data(), end - begin);
+        unpack(buffer.data(), first, count);
+      }
+    };
+    if (size_conn_type == 4)
+      readBlocks(uint32_t{});
+    else
+      readBlocks(uint64_t{});
+    return;
+  }
+
+#ifdef HAVE_MPI
   /* Read the connectivity data of the elements this rank should read.
      Store the data in uint64_t. */
   const auto size_conn = offset.back() - offset[0];
@@ -196,8 +267,6 @@ void CSU2BinaryMeshReaderBase::ReadVolumeElementConnectivity() {
 
   /* Jump to the end of the connectivity data. */
   FileSeek64(mesh_file, pos_end_conn, SEEK_SET);
-
-#ifdef HAVE_MPI
 
   /* Update the offset, such that it corresponds to the data in the
      local connectivity buffer. */
@@ -315,31 +384,9 @@ void CSU2BinaryMeshReaderBase::ReadVolumeElementConnectivity() {
     }
   }
 
+  allocateRows();
+  unpack(conn_buff.data(), 0, numberOfLocalElements);
 #endif
-
-  /*--- Extract the connectivity data from conn_buf and store the data
-        in the appropriate member variables. ---*/
-  numberOfLocalElements = offset.size() - 1;
-  array<unsigned long, N_POINTS_HEXAHEDRON> connectivity{};
-
-  for (unsigned long i = 0; i < numberOfLocalElements; ++i) {
-    auto ind = offset[i];
-    auto size_this_elem = static_cast<unsigned short>(offset[i + 1] - offset[i]);
-    auto VTK_Type = conn_buff[ind++];
-    const auto nPointsElem = nPointsOfElementType(static_cast<unsigned short>(VTK_Type));
-    if (size_this_elem != (nPointsElem + 2))
-      SU2_MPI::Error("Wrong number of items in volume connectivity", CURRENT_FUNCTION);
-
-    for (unsigned short j = 0; j < nPointsElem; ++j, ++ind) connectivity[j] = conn_buff[ind];
-    auto GlobalIndex = conn_buff[ind];
-
-    localVolumeElementConnectivity.push_back(GlobalIndex);
-    localVolumeElementConnectivity.push_back(VTK_Type);
-    /// TODO: Use a compressed format.
-    for (unsigned short j = 0; j < N_POINTS_HEXAHEDRON; ++j) {
-      localVolumeElementConnectivity.push_back(connectivity[j]);
-    }
-  }
 }
 
 void CSU2BinaryMeshReaderBase::ReadSurfaceElementConnectivity() {

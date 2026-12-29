@@ -61,6 +61,12 @@ struct IluPattern {
 template <int K, int D>
 __device__ inline void iluBlock(const View<D>& v, size_t i, size_t a, double* block) {
   constexpr int B = K * K;
+  // ILU, all scalar LU-SGS schedules and AmgX pack directed blocks here.
+  // Only the row owner controls the constraint, never the column.
+  if (v.overset && v.overset[i]) {
+    for (int k = 0; k < B; ++k) block[k] = 0.0;
+    return;
+  }
   if constexpr (K == D + 2) {
     const int idx = v.incident[a];
     const auto* src = (idx > 0 ? v.right : v.left) + size_t(abs(idx) - 1) * B;

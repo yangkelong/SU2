@@ -32,6 +32,8 @@
 #include "../numerics_simd/CNumericsSIMD.hpp"
 #include "CFVMFlowSolverBase.hpp"
 
+#include "resident_init.hpp"
+
 template <class V, ENUM_REGIME R>
 void CFVMFlowSolverBase<V, R>::AeroCoeffsArray::allocate(int size) {
   _size = size;
@@ -75,7 +77,7 @@ CFVMFlowSolverBase<V, R>::AeroCoeffsArray::~AeroCoeffsArray() {
 }
 
 template <class V, ENUM_REGIME R>
-void CFVMFlowSolverBase<V, R>::Allocate(const CConfig& config) {
+void CFVMFlowSolverBase<V, R>::Allocate(const CConfig& config, bool residentOutput) {
   SU2_ZONE_SCOPED
 
   /*--- Define some auxiliar vector related with the residual ---*/
@@ -98,10 +100,13 @@ void CFVMFlowSolverBase<V, R>::Allocate(const CConfig& config) {
    the residuals and updating the solution (always needed even for
    explicit schemes). ---*/
 
-  LinSysSol.Initialize(nPoint, nPointDomain, nVar, 0.0);
-  LinSysRes.Initialize(nPoint, nPointDomain, nVar, 0.0);
-
-  /*--- LinSysSol will always be init to 0. ---*/
+  if (residentOutput) {
+    // Download overwrites every residual block. The Krylov solution lives on device.
+    LinSysRes.Initialize(nPoint, nPointDomain, nVar, nullptr);
+  } else {
+    LinSysSol.Initialize(nPoint, nPointDomain, nVar, 0.0);
+    LinSysRes.Initialize(nPoint, nPointDomain, nVar, 0.0);
+  }
   System.SetxIsZero(true);
 
   /*--- Store the value of the characteristic primitive variables at the boundaries ---*/
@@ -285,6 +290,12 @@ void CFVMFlowSolverBase<V, R>::HybridParallelInitialization(const CConfig& confi
   SU2_ZONE_SCOPED
 
 #ifdef HAVE_OMP
+  // No CPU edge residual loops are scheduled on this path. The output
+  // routines still use the point-wise OpenMP work-sharing chunk size.
+  if (su2gpu::ResidentSSTStartup(config, geometry)) {
+    omp_chunk_size = computeStaticChunkSize(nPoint, omp_get_max_threads(), OMP_MAX_SIZE);
+    return;
+  }
   /*--- Get the edge coloring. If the expected parallel efficiency becomes too low setup the
    *    reducer strategy. Where one loop is performed over edges followed by a point loop to
    *    sum the fluxes for each cell and set the diagonal of the system matrix. ---*/
@@ -596,6 +607,7 @@ void CFVMFlowSolverBase<V, R>::CompleteImplicitIteration(CGeometry *geometry, CS
   if (!config->GetContinuous_Adjoint()) {
     SU2_OMP_FOR_STAT(omp_chunk_size)
     for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
+      if (IsOversetConstrained(iPoint)) continue;
       for (unsigned short iVar = 0; iVar < nVar; iVar++) {
         nodes->AddSolution(iPoint, iVar, nodes->GetUnderRelaxation(iPoint) * LinSysSol(iPoint, iVar));
       }
@@ -2241,6 +2253,12 @@ void CFVMFlowSolverBase<V, FlowRegime>::Pressure_Forces(const CGeometry* geometr
          halo cells (for visualization purposes), but not the forces ---*/
 
         if ((geometry->nodes->GetDomain(iPoint)) && (Monitoring == YES)) {
+          if (overset && overset->HasMixsur() && config->GetSolid_Wall(iMarker)) {
+            overset->Weight(iMarker, iVertex).Add(-(Pressure - RefPressure) * factor, nullptr, Origin.data(),
+                                                  RefLength, ForceInviscid, MomentInviscid, MomentX_Force,
+                                                  MomentY_Force, MomentZ_Force);
+            continue;
+          }
           const su2double* Normal = geometry->vertex[iMarker][iVertex]->GetNormal();
           const su2double* Coord = geometry->nodes->GetCoord(iPoint);
 
@@ -2700,6 +2718,14 @@ void CFVMFlowSolverBase<V, FlowRegime>::Friction_Forces(const CGeometry* geometr
        halo cells (for visualization purposes), but not the forces ---*/
 
       if ((geometry->nodes->GetDomain(iPoint)) && (Monitoring == YES)) {
+        if (overset && overset->HasMixsur()) {
+          const auto& w = overset->Weight(iMarker, iVertex);
+          w.Add(factor, TauTangent, Origin.data(), RefLength, ForceViscous, MomentViscous, MomentX_Force,
+                MomentY_Force, MomentZ_Force);
+          HF_Visc_Local += HeatFlux[iMarker][iVertex] * w.area;
+          if (w.area > 0) MaxHF_Visc_Local += pow(HeatFlux[iMarker][iVertex], MaxNorm);
+          continue;
+        }
         /*--- Axisymmetric simulations ---*/
 
         const su2double AxiFactor = axisymmetric ? su2double(2.0 * PI_NUMBER * geometry->nodes->GetCoord(iPoint, 1)) : su2double(1.0);

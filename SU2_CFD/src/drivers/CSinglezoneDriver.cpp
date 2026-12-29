@@ -29,6 +29,8 @@
 #include "../../include/definition_structure.hpp"
 #include "../../include/output/COutput.hpp"
 #include "../../include/iteration/CIteration.hpp"
+#include <iomanip>
+#include <sstream>
 
 CSinglezoneDriver::CSinglezoneDriver(char* confFile,
                        unsigned short val_nZone,
@@ -140,6 +142,19 @@ void CSinglezoneDriver::Preprocess(unsigned long TimeIter) {
                                                                             config_container[ZONE_0], TimeIter);
   }
 
+  /*--- Project a fresh initial condition once. RestartSolver already
+   * restored the state, including any lagged receiver values. ---*/
+  if (config_container[ZONE_0]->GetOverset() && !config_container[ZONE_0]->GetRestart() &&
+      !config_container[ZONE_0]->GetRestart_Flow()) {
+    auto* geometry = geometry_container[ZONE_0][INST_0][MESH_0];
+    auto** solvers = solver_container[ZONE_0][INST_0][MESH_0];
+    for (auto system : {FLOW_SOL, TURB_SOL}) {
+      if (!solvers[system]) continue;
+      solvers[system]->InitiateComms(geometry, config_container[ZONE_0], MPI_QUANTITIES::SOLUTION);
+      solvers[system]->CompleteComms(geometry, config_container[ZONE_0], MPI_QUANTITIES::SOLUTION);
+    }
+  }
+
   SU2_MPI::Barrier(SU2_MPI::GetComm());
 
   /*--- Run a predictor step ---*/
@@ -205,6 +220,24 @@ void CSinglezoneDriver::Output(unsigned long TimeIter) {
                                                                config_container[ZONE_0],
                                                                solver_container[ZONE_0][INST_0][MESH_0],
                                                                TimeIter, StopCalc);
+
+  if (StopCalc && config_container[ZONE_0]->GetOverset()) {
+    auto** solvers = solver_container[ZONE_0][INST_0][MESH_0];
+    const auto* flow = solvers[FLOW_SOL];
+    const auto* plan = flow->GetOversetPlan();
+    if (rank == MASTER_NODE && plan->HasMixsur()) {
+      std::ostringstream report;
+      report << std::setprecision(16) << "Overset wall loads: CL=" << flow->GetTotal_CL()
+             << " CD=" << flow->GetTotal_CD() << " CMy=" << flow->GetTotal_CMy()
+             << " CLp=" << flow->GetAllBound_CL_Inv() << " CDp=" << flow->GetAllBound_CD_Inv()
+             << " CLf=" << flow->GetAllBound_CL_Visc() << " CDf=" << flow->GetAllBound_CD_Visc();
+      cout << report.str() << endl;
+    }
+    if (config_container[ZONE_0]->GetWriteOversetTecplot()) {
+      plan->WriteTecplot(*geometry_container[ZONE_0][INST_0][MESH_0], *config_container[ZONE_0], solvers);
+      wrote_files = true;
+    }
+  }
 
   /*--- Save iteration solution for libROM ---*/
   if (config_container[MESH_0]->GetSave_libROM()) {

@@ -1872,6 +1872,7 @@ enum BC_TYPE {
   OUTLET_FLOW = 5,            /*!< \brief Boundary outlet flow definition. */
   PERIODIC_BOUNDARY = 6,      /*!< \brief Periodic boundary definition. */
   NEARFIELD_BOUNDARY = 7,     /*!< \brief Near-Field boundary definition. */
+  OVERSET_BOUNDARY = 8,       /*!< \brief Artificial boundary covered by external overset constraints. */
   CUSTOM_BOUNDARY = 10,       /*!< \brief custom boundary definition. */
   DISPLACEMENT_BOUNDARY = 14, /*!< \brief Boundary displacement definition. */
   LOAD_BOUNDARY = 15,         /*!< \brief Boundary Load definition. */

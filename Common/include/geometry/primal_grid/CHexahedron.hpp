@@ -53,6 +53,9 @@ struct CHexahedronConnectivity {
  * \author F. Palacios
  */
 class CHexahedron : public CPrimalGridWithConnectivity<CHexahedronConnectivity> {
+ protected:
+  CHexahedron(unsigned long* nodes, long* neighbors) : CPrimalGridWithConnectivity(nodes, neighbors) {}
+
  public:
   /*!
    * \brief Constructor using the nodes and index.
@@ -73,4 +76,17 @@ class CHexahedron : public CPrimalGridWithConnectivity<CHexahedronConnectivity> 
    * \brief Change the orientation of an element.
    */
   void Change_Orientation() override;
+};
+
+/*! Fixed-address storage for a block of linear hexahedra. No allocations per element. */
+class CPooledHexahedron final : public CHexahedron {
+  unsigned long nodeIDs[N_POINTS_HEXAHEDRON];
+  long neighbors[N_FACES_HEXAHEDRON];
+
+ public:
+  CPooledHexahedron() : CHexahedron(nodeIDs, neighbors) {
+    for (auto& id : neighbors) id = -1;
+  }
+  CPooledHexahedron(const CPooledHexahedron&) = delete;
+  CPooledHexahedron& operator=(const CPooledHexahedron&) = delete;
 };

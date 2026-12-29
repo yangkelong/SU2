@@ -8,6 +8,9 @@
 
 #include <memory>
 #include <vector>
+#include <utility>
+
+namespace su2wall { struct DeviceWall; }
 
 class CConfig;
 class CGeometry;
@@ -16,17 +19,20 @@ class CSolver;
 
 namespace su2gpu {
 
+struct DeviceMesh;
+
 struct Edge {
   unsigned left, right;
   double normal[3];
 };
 
-enum class Boundary { Far, Slip, HeatFlux, Temperature, HeatTransfer, Inlet, Outlet, SupersonicInlet, SupersonicOutlet, Periodic };
+enum class Boundary { Far, Slip, HeatFlux, Temperature, HeatTransfer, Inlet, Outlet, SupersonicInlet, SupersonicOutlet, Overset, Periodic };
 
 struct Face {
   Boundary kind;
   unsigned neighbor;
   bool atWall;
+  unsigned wallIndex;  // Owned no-slip output slot, preserved by sorting and partitioning.
   double value, temperature, direction[3], turb[2], area, normalDistance;
   unsigned node, pair;
   int monitor;
@@ -34,6 +40,9 @@ struct Face {
   double spacing;
   double normal[3], unit[3], coord[3], arm[3];
   double rotation[9], donorRotation[9];
+  // Local off-wall edge for lagged SST omega only. A zero value selects
+  // the standard geometric spacing, which is always used for Y+.
+  double oversetSpacing;
 };
 
 /*--- Signed edge indices are one-based, positive at the left node. Boundary
@@ -42,7 +51,34 @@ struct PeerRows {
   std::vector<unsigned> send, recv, sendEnd, recvEnd;
 };
 
+struct InitialState {
+  double flow[5]{};
+  double scalar[8]{};
+};
+
+struct MixsurWeight {
+  double area{}, normal[3]{}, first[3]{}, tensor[3][3]{};
+};
+
+/* Point IDs are local to the final partition. Sources >= owned address
+ * deduplicated receive slots, independent of the face/edge halo. */
+struct OversetPlan {
+  std::vector<unsigned char> kind;
+  std::vector<unsigned> receivers, offsets, sources;
+  std::vector<double> weights;
+  std::vector<PeerRows> peers;
+  unsigned remote = 0;
+  // Optional two-component verification field and CPU projection.
+  std::vector<double> probe, expected;
+};
+
 struct Mesh {
+  OversetPlan overset;
+  std::vector<MixsurWeight> mixsur;
+  bool initializeSolution = false;
+  InitialState initialState;
+  std::shared_ptr<DeviceMesh> deviceMesh;
+  std::shared_ptr<const su2wall::DeviceWall> deviceWall;
   std::vector<PeerRows> peers;
   std::vector<unsigned> offsets, globalRows;
   std::vector<unsigned char> periodicNode, physical;
@@ -68,6 +104,8 @@ struct Limiter {
 };
 
 struct Options {
+  bool overset;
+  unsigned solvePoints;
   Gradient gradient, reconstruction;
   FluxScheme scheme;
   RoeDissipation dissipation;
@@ -109,6 +147,8 @@ struct Options {
   double gamma, kappa, entropy, cfl, dtMax, maxUpdate, tolerance, epsilon;
   double rhoInf, pInf, velInf[3], forceRef, lengthRef;
   double cosAlpha, sinAlpha, cosBeta, sinBeta;
+  bool fixedTurb;
+  double fixedTurbDirection[3], fixedTurbThreshold;
 };
 
 struct CflStats {
@@ -116,6 +156,7 @@ struct CflStats {
 };
 
 struct Report {
+  unsigned solvePoints;
   CflStats cfl;
   double volumeSquares[5];
   double rms[5], maximum[5], dtMin, dtMax, linearResidual;
@@ -142,6 +183,7 @@ class DeviceEuler {
   virtual ~DeviceEuler() = default;
   virtual void Step(Report& report, Loads* loads, ScalarReport* extra, double* buffet, bool pastLimit) = 0;
   virtual void EndTimeStep() = 0;
+  virtual void ScaleWallUnits(std::vector<double>& values) const = 0;
   virtual void Download(double* solution, double* residual, double* dt, double* scalar, double* scalarRes,
                         double* eddy, double* dissipation, double* cfl, double* flowTurb) const = 0;
 };
@@ -159,6 +201,7 @@ class CEulerGPU {
   std::unique_ptr<su2gpu::DeviceEuler> device;
   std::vector<su2gpu::Loads> loads;
   std::vector<int> monitoring;
+  std::vector<std::pair<unsigned short, unsigned long>> wallVertices;
   unsigned rowStart = 0;
   std::vector<double> dt, eddy, buffet, dissipation, cfl, flowTurb;
 

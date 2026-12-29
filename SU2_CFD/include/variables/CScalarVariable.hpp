@@ -50,7 +50,7 @@ class CScalarVariable : public CVariable {
    * \param[in] nvar - Number of variables of the problem.
    * \param[in] config - Definition of the particular problem.
    */
-  CScalarVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig* config);
+  CScalarVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig* config, bool residentOutput = false);
 
   /*!
    * \brief Get the array of the reconstruction variables gradient at a node.

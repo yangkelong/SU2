@@ -58,7 +58,7 @@ public:
    * \param[in] config - Definition of the particular problem.
    */
   CTurbSSTVariable(su2double kine, su2double omega, su2double mut, unsigned long npoint,
-                   unsigned long ndim, unsigned long nvar, const su2double* constants, CConfig *config);
+                   unsigned long ndim, unsigned long nvar, const su2double* constants, CConfig *config, bool residentOutput = false);
 
   /*!
    * \brief Destructor of the class.

@@ -280,11 +280,11 @@ void CTurbSASolver::Postprocessing(CGeometry *geometry, CSolver **solver_contain
     const su2double nu = mu/rho;
     const su2double nu_hat = nodes->GetSolution(iPoint,0);
     const su2double roughness = geometry->nodes->GetRoughnessHeight(iPoint);
-    const su2double dist = geometry->nodes->GetWall_Distance(iPoint) + rough_const * roughness;
-
     su2double Ji = nu_hat/nu;
-    if (roughness > 1.0e-10)
+    if (roughness > 1.0e-10) {
+      const su2double dist = geometry->nodes->GetWall_Distance(iPoint) + rough_const * roughness;
       Ji += cR1*roughness/(dist+EPS);
+    }
 
     const su2double Ji_3 = Ji*Ji*Ji;
     const su2double fv1  = Ji_3/(Ji_3+cv1_3);

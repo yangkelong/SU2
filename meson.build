@@ -60,6 +60,23 @@ if get_option('enable-cuda')
   add_global_link_arguments('-ccbin=' + meson.get_compiler('cpp').cmd_array()[0], language : 'cuda')
 endif
 
+# Use a single triangle projection for ADT, CUDA wall queries and tests.
+# Propagate an existing manual compiler define to the other language too.
+triangle_define = '-DSU2_ADT_LEGACY_TRIANGLE'
+triangle_cpp = triangle_define in get_option('cpp_args') or (triangle_define + '=1') in get_option('cpp_args')
+triangle_cuda = false
+if get_option('enable-cuda')
+  triangle_cuda = triangle_define in get_option('cuda_args') or (triangle_define + '=1') in get_option('cuda_args')
+endif
+if get_option('SU2_ADT_LEGACY_TRIANGLE') or triangle_cpp or triangle_cuda
+  if not triangle_cpp
+    add_project_arguments(triangle_define, language : 'cpp')
+  endif
+  if get_option('enable-cuda') and not triangle_cuda
+    add_project_arguments(triangle_define, language : 'cuda')
+  endif
+endif
+
 su2_cpp_args = []
 su2_deps     = [declare_dependency(include_directories: 'externals/CLI11')]
 
@@ -249,6 +266,8 @@ if omp
 endif
 
 if get_option('enable-tecio')
+  assert(get_option('overset-tecio-root') == '',
+         'Use -Denable-tecio=false with -Doverset-tecio-root to avoid linking two TecIO implementations.')
   subdir('externals/tecio')
 endif
 
@@ -463,7 +482,8 @@ message('''---------------------------------------------------------------------
 
          Option          Value
          ---------------------
-         TecIO:          @2@
+         Bundled TecIO:  @2@
+         Overset TecIO:  @17@
          CGNS:           @3@
          AD (reverse):   @4@
          AD (forward):   @5@
@@ -493,7 +513,7 @@ message('''---------------------------------------------------------------------
            get_option('enable-autodiff'), get_option('enable-directdiff'), get_option('enable-pywrapper'), get_option('enable-mkl'),
            get_option('enable-openblas'), get_option('enable-pastix'), get_option('enable-mixedprec'), get_option('enable-librom'), get_option('enable-coolprop'),
            get_option('enable-mlpcpp'), get_option('tracy_enable'), meson.project_build_root().startswith(meson.project_source_root()) ? meson.project_build_root().split('/')[-1] : meson.project_build_root(),
-           get_option('enable-cantera')))
+           get_option('enable-cantera'), get_option('overset-tecio-root') == '' ? 'disabled' : get_option('overset-tecio-root')))
 
 if get_option('enable-mpp')
   if get_option('install-mpp')

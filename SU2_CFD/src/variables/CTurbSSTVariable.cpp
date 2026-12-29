@@ -29,10 +29,22 @@
 #include "../../include/variables/CTurbSSTVariable.hpp"
 
 
-CTurbSSTVariable::CTurbSSTVariable(su2double kine, su2double omega, su2double mut, unsigned long npoint, unsigned long ndim, unsigned long nvar, const su2double* constants, CConfig *config)
-  : CTurbVariable(npoint, ndim, nvar, config) {
+CTurbSSTVariable::CTurbSSTVariable(su2double kine, su2double omega, su2double mut, unsigned long npoint, unsigned long ndim, unsigned long nvar, const su2double* constants, CConfig *config, bool residentOutput)
+  : CTurbVariable(npoint, ndim, nvar, config, residentOutput) {
 
   sstParsedOptions = config->GetSSTParsedOptions();
+
+  if (residentOutput) {
+    // F1, F2 and CDkw are consumed only by the resident SST update.
+    muT.resize(nPoint);
+    SU2_OMP(parallel for schedule(static) if(nPoint > 32768))
+    for (unsigned long i = 0; i < nPoint; ++i) {
+      Solution_Old(i,0) = Solution(i,0) = kine;
+      Solution_Old(i,1) = Solution(i,1) = omega;
+      muT(i) = mut;
+    }
+    return;
+  }
 
   for(unsigned long iPoint=0; iPoint<nPoint; ++iPoint)
   {

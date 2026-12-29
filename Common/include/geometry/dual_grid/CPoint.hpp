@@ -200,6 +200,12 @@ class CPoint {
    */
   void SetElems(const vector<vector<long> >& elemsMatrix);
 
+  /*! \brief Install sorted CSR adjacency for RCM. Edge indices are allocated after permutation. */
+  void SetConnectivityForRCM(CCompressedSparsePatternL&& elements, CCompressedSparsePatternUL&& points);
+
+  /*! \brief Permute incidence rows, remap neighboring vertices and restore ascending CSR order. */
+  void PermuteConnectivity(const vector<unsigned long>& order, const vector<unsigned long>& inverse);
+
   /*!
    * \brief Reset the elements of a control volume.
    */

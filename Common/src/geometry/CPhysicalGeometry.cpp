@@ -26,8 +26,13 @@
  */
 
 #include "../../include/geometry/CPhysicalGeometry.hpp"
+#include "../../include/geometry/COversetDCI.hpp"
 #include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <memory>
+#include <new>
+#include "../../include/parallelization/omp_structure.hpp"
 #include <sstream>
 #include "../../include/adt/CADTPointsOnlyClass.hpp"
 #include "../../include/toolboxes/printing_toolbox.hpp"
@@ -183,6 +188,23 @@ CPhysicalGeometry::CPhysicalGeometry(CGeometry* geometry, CConfig* config) : CGe
   /*--- Recompute the linear partitioning offsets. ---*/
 
   PrepareOffsets(geometry->GetGlobal_nPoint());
+
+  auto* reader = dynamic_cast<CPhysicalGeometry*>(geometry);
+  if (UseCudaFastMesh(config) && reader) singleRankPointMap = reader->BuildSingleRankPointMap(config);
+  if (singleRankPointMap) {
+    cout << "CUDA mesh: reusing single-rank geometry." << endl;
+    if (config->GetSmoothGradient()) Sensitivity.resize(reader->GetnPoint(), nDim) = su2double(0.0);
+    LoadSingleRankGeometry(config, reader);
+    return;
+  }
+
+  /*--- A boundary or point-ownership check can still reject direct reuse.
+   Materialize the identity map only if the distributor actually needs it. ---*/
+  if (reader && !reader->hexBlocks.empty()) {
+    auto& ids = reader->Global_to_Local_Elem;
+    ids.reserve(reader->GetnElem());
+    for (unsigned long i = 0; i < reader->GetnElem(); ++i) ids.emplace(i, i);
+  }
 
   /*--- Communicate the coloring data so that each rank has a complete set
    of colors for all points that reside on it, including repeats. ---*/
@@ -435,7 +457,120 @@ CPhysicalGeometry::~CPhysicalGeometry() {
   }
 }
 
+bool CPhysicalGeometry::UseCudaMeshStage(const CConfig* config, const char* setting) const {
+  if (!config->GetCudaFlow() || size != SINGLE_NODE || nDim != 3 || nZone != 1 ||
+      config->GetKind_SU2() != SU2_COMPONENT::SU2_CFD || config->GetFEMSolver() || config->GetStructuralProblem() ||
+      config->GetDynamic_Grid() || config->GetDeform_Mesh() || config->GetnMGLevels()) return false;
+  const char* value = std::getenv(setting);
+  return !value || string(value) != "0";
+}
+
+bool CPhysicalGeometry::UseCudaFastMesh(const CConfig* config) const {
+  return UseCudaMeshStage(config, "SU2_CUDA_FAST_MESH") && !config->GetnMarker_Periodic() &&
+         !config->GetnMarker_ActDiskInlet() && !config->GetnMarker_ActDiskOutlet();
+}
+
+std::unique_ptr<unsigned long[]> CPhysicalGeometry::BuildSingleRankPointMap(const CConfig* config) const {
+  /*--- The distributor groups cells by type and sorts by global ID. Only elide
+   it when both orderings and point numbering are already identical. ---*/
+  if (!nPoint || !nElem || nElem != nelem_hexa || nElem != Global_nElem || nPoint != nPointDomain ||
+      nPoint != Global_nPoint || (hexBlocks.empty() && Global_to_Local_Elem.size() != nElem)) return nullptr;
+  for (const auto& entry : Global_to_Local_Elem)
+    if (entry.first != entry.second) return nullptr;
+
+  vector<unsigned char> used(nPoint);
+  for (unsigned long i = 0; i < nElem; ++i) {
+    for (unsigned short j = 0; j < elem[i]->GetnNodes(); ++j) {
+      const auto point = elem[i]->GetNode(j);
+      if (point >= nPoint) SU2_MPI::Error("Volume element point outside NPOIN.", CURRENT_FUNCTION);
+      used[point] = 1;
+    }
+  }
+  for (unsigned short m = 0; m < nMarker; ++m) {
+    if (!nElem_Bound[m] || config->GetMarker_All_SendRecv(m) != 0 ||
+        config->GetMarker_All_TagBound(m) == "SEND_RECEIVE") return nullptr;
+    for (unsigned long i = 0; i < nElem_Bound[m]; ++i) {
+      const auto* face = bound[m][i];
+      if (face->GetVTK_Type() != QUADRILATERAL) return nullptr;
+      for (unsigned short j = 0; j < face->GetnNodes(); ++j)
+        if (face->GetNode(j) >= nPoint) SU2_MPI::Error("Boundary point outside NPOIN.", CURRENT_FUNCTION);
+    }
+  }
+  // Validate coverage, ownership and numbering while building the inverse.
+  // This is a permutation of [0, nPoint) even after RCM renumbering.
+  std::unique_ptr<unsigned long[]> inverse(new unsigned long[nPoint]);
+  for (unsigned long i = 0; i < nPoint; ++i) {
+    if (!used[i]) SU2_MPI::Error("Mismatch between NPOIN and number of points listed in mesh file.", CURRENT_FUNCTION);
+    if (nodes->GetGlobalIndex(i) != i || nodes->GetColor(i) != static_cast<unsigned long>(rank)) return nullptr;
+    inverse[i] = i;
+  }
+  return inverse;
+}
+
+void CPhysicalGeometry::LoadSingleRankGeometry(CConfig* config, CPhysicalGeometry* geometry) {
+  nPoint = geometry->nPoint;
+  nPointDomain = geometry->nPointDomain;
+  nElem = geometry->nElem;
+  nMarker = geometry->nMarker;
+
+  Global_nPoint = geometry->Global_nPoint;
+  Global_nPointDomain = geometry->Global_nPointDomain;
+  Global_nElem = geometry->Global_nElem;
+  Global_nElemDomain = geometry->Global_nElemDomain;
+
+  nLocal_Point = nPoint;
+  nLocal_PointDomain = nPointDomain;
+  nLocal_Elem = nElem;
+  nGlobal_Elem = nElem;
+
+  nLocal_Hexa = nelem_hexa = nElem;
+  Global_nelem_hexa = Global_nElem;
+  cout << Global_nelem_hexa << " hexahedra." << endl;
+
+  /*--- Reuse the reader-owned objects and leave safe empty shells behind. ---*/
+
+  nodes = geometry->nodes;
+  geometry->nodes = nullptr;
+  nodes->FullAllocation(MESH_0, config);
+
+  elem = geometry->elem;
+  geometry->elem = nullptr;
+  hexBlocks = std::move(geometry->hexBlocks);
+  if (hexBlocks.empty()) {
+    for (unsigned long i = 0; i < nElem; ++i) elem[i]->SetGlobalIndex(i);
+  }
+
+  Max_GlobalPoint = nPoint - 1;
+
+  const auto nMarkerMax = config->GetnMarker_Max();
+  nElem_Bound = new unsigned long[nMarkerMax]();
+  Tag_to_Marker = new string[nMarkerMax];
+  Marker_All_SendRecv = new short[nMarkerMax]();
+  nMarker_Global = nMarker;
+  Marker_Tags.reserve(nMarker);
+
+  nelem_edge_bound = 0;
+  nelem_triangle_bound = 0;
+  nelem_quad_bound = 0;
+  for (unsigned short iMarker = 0; iMarker < nMarker; ++iMarker) {
+    nElem_Bound[iMarker] = geometry->nElem_Bound[iMarker];
+    Tag_to_Marker[iMarker] = config->GetMarker_All_TagBound(iMarker);
+    Marker_All_SendRecv[iMarker] = config->GetMarker_All_SendRecv(iMarker);
+    Marker_Tags.push_back(Tag_to_Marker[iMarker]);
+    nLocal_Bound_Elem += nElem_Bound[iMarker];
+  }
+  nLocal_BoundQuad = nelem_quad_bound = nGlobal_Bound_Elem = nLocal_Bound_Elem;
+  AllocateTurboStorage(config);
+
+  // The base destructor must have valid marker counts whenever it owns bound.
+  bound = geometry->bound;
+  geometry->bound = nullptr;
+}
+
 void CPhysicalGeometry::SetGlobal_to_Local_Point() {
+  // The static single-rank inverse is maintained during construction and RCM.
+  if (singleRankPointMap) return;
+
   Global_to_Local_Point.clear();
   for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
     Global_to_Local_Point[nodes->GetGlobalIndex(iPoint)] = iPoint;
@@ -2658,6 +2793,10 @@ void CPhysicalGeometry::LoadSurfaceElements(CConfig* config, CGeometry* geometry
     config->SetMarker_All_SendRecv(iMarker, Marker_All_SendRecv[iMarker]);
   }
 
+  AllocateTurboStorage(config);
+}
+
+void CPhysicalGeometry::AllocateTurboStorage(const CConfig* config) {
   /*--- Initialize pointers for turbomachinery computations  ---*/
 
   nSpanWiseSections = new unsigned short[2]();
@@ -2962,6 +3101,9 @@ void CPhysicalGeometry::SortAdjacency(const CConfig* config) {
 }
 
 void CPhysicalGeometry::SetSendReceive(const CConfig* config) {
+  // The reader proved all points are local and no communication markers exist.
+  if (singleRankPointMap) return;
+
   unsigned short Counter_Send, Counter_Receive, iMarkerSend, iMarkerReceive;
   unsigned long iVertex, LocalNode;
   unsigned short nMarker_Max = config->GetnMarker_Max();
@@ -3136,7 +3278,7 @@ void CPhysicalGeometry::SetSendReceive(const CConfig* config) {
   delete[] nVertexDomain;
 }
 
-void CPhysicalGeometry::SetBoundaries(CConfig* config) {
+void CPhysicalGeometry::ReorganizeBoundaries(CConfig* config) {
   unsigned long iElem_Bound, TotalElem, *nElem_Bound_Copy, iVertex_;
   string Grid_Marker;
   unsigned short iDomain, nDomain, iMarkersDomain, iLoop, *DomainCount, nMarker_Physical, Duplicate_SendReceive,
@@ -3338,9 +3480,23 @@ void CPhysicalGeometry::SetBoundaries(CConfig* config) {
     config->SetMarker_All_TagBound(iMarker, "SEND_RECEIVE");
   }
 
+  delete[] Marker_All_SendRecv_Copy;
+  delete[] nElem_Bound_Copy;
+}
+
+void CPhysicalGeometry::SetBoundaries(CConfig* config) {
+  // Keep the reader's physical faces in place. Both paths still update all
+  // marker attributes and boundary flags before connectivity construction.
+  if (singleRankPointMap) {
+    config->SetnMarker_All(nMarker);
+    cout << "CUDA mesh: reusing physical boundaries without MPI exchange." << endl;
+  } else {
+    ReorganizeBoundaries(config);
+  }
+
   /*--- Update config information storing the boundary information in the right place ---*/
 
-  for (iMarker = 0; iMarker < nMarker; iMarker++) {
+  for (unsigned short iMarker = 0; iMarker < nMarker; iMarker++) {
     string Marker_Tag = config->GetMarker_All_TagBound(iMarker);
 
     if (Marker_Tag != "SEND_RECEIVE") {
@@ -3394,7 +3550,7 @@ void CPhysicalGeometry::SetBoundaries(CConfig* config) {
       config->SetMarker_All_MixingPlaneInterface(iMarker, NO);
       config->SetMarker_All_SobolevBC(iMarker, NO);
 
-      for (iElem_Bound = 0; iElem_Bound < nElem_Bound[iMarker]; iElem_Bound++) {
+      for (unsigned long iElem_Bound = 0; iElem_Bound < nElem_Bound[iMarker]; iElem_Bound++) {
         if (config->GetMarker_All_SendRecv(iMarker) < 0)
           nodes->SetDomain(bound[iMarker][iElem_Bound]->GetNode(0), false);
       }
@@ -3423,9 +3579,6 @@ void CPhysicalGeometry::SetBoundaries(CConfig* config) {
       }
     }
   }
-
-  delete[] Marker_All_SendRecv_Copy;
-  delete[] nElem_Bound_Copy;
 }
 
 void CPhysicalGeometry::Read_Mesh(CConfig* config, const string& val_mesh_filename, unsigned short val_iZone,
@@ -3547,9 +3700,9 @@ void CPhysicalGeometry::Read_Mesh(CConfig* config, const string& val_mesh_filena
     LoadLinearlyPartitionedVolumeElements(config, Mesh);
     LoadUnpartitionedSurfaceElements(config, Mesh);
 
-    /*--- Prepare the nodal adjacency structures for ParMETIS. ---*/
+    /*--- A single rank needs no partitioning graph. ---*/
 
-    PrepareAdjacency(config);
+    if (!UseCudaFastMesh(config)) PrepareAdjacency(config);
   }
 
   /*--- Now that we have loaded all information from the mesh,
@@ -3573,11 +3726,11 @@ void CPhysicalGeometry::LoadLinearlyPartitionedPoints(CConfig* config, CMeshRead
    the first node that lies on our rank and increment. ---*/
 
   CLinearPartitioner pointPartitioner(Global_nPointDomain, 0);
-  unsigned long GlobalIndex = pointPartitioner.GetFirstIndexOnRank(rank);
-  for (unsigned long iPoint = 0; iPoint < nPoint; iPoint++) {
+  const auto first = pointPartitioner.GetFirstIndexOnRank(rank);
+  SU2_OMP(parallel for schedule(static) if(nPoint >= 8192))
+  for (unsigned long iPoint = 0; iPoint < nPoint; ++iPoint) {
     for (unsigned short iDim = 0; iDim < nDim; ++iDim) nodes->SetCoord(iPoint, iDim, gridCoords[iDim][iPoint]);
-    nodes->SetGlobalIndex(iPoint, GlobalIndex);
-    ++GlobalIndex;
+    nodes->SetGlobalIndex(iPoint, first + iPoint);
   }
 }
 
@@ -3594,6 +3747,46 @@ void CPhysicalGeometry::LoadLinearlyPartitionedVolumeElements(CConfig* config, C
    structure. Note that we only instantiate our rank's local set. ---*/
 
   elem = new CPrimalGrid*[nElem]();
+
+  /*--- The single-rank fast path can adopt a dense, ordered array of
+   hexahedra directly. Keep the original mapping and ownership otherwise. ---*/
+  if (config->GetMesh_FileFormat() == SU2_BIN && UseCudaFastMesh(config) && nElem && nElem == Global_nElem) {
+    int mismatch = 0;
+    SU2_OMP(parallel for schedule(static) reduction(|:mismatch) if(nElem >= 8192))
+    for (unsigned long i = 0; i < nElem; ++i) {
+      const auto* row = connElems.data() + i * SU2_CONN_SIZE;
+      mismatch |= (row[0] != i || row[1] != HEXAHEDRON);
+    }
+    if (!mismatch) {
+      constexpr unsigned long blockSize = 16384;
+      const auto blocks = 1 + (nElem - 1) / blockSize;
+      hexBlocks.resize(blocks);
+      int failed = 0;
+      SU2_OMP(parallel for schedule(static) reduction(|:failed) if(blocks > 1))
+      for (unsigned long b = 0; b < blocks; ++b) {
+        const auto first = b * blockSize;
+        const auto count = std::min(blockSize, nElem - first);
+        auto& block = hexBlocks[b];
+        block.reset(new (std::nothrow) CPooledHexahedron[count]);
+        if (!block) {
+          failed = 1;
+          continue;
+        }
+        for (unsigned long j = 0; j < count; ++j) {
+          const auto i = first + j;
+          const auto* points = connElems.data() + i * SU2_CONN_SIZE + SU2_CONN_SKIP;
+          auto& cell = block[j];
+          for (unsigned short k = 0; k < N_POINTS_HEXAHEDRON; ++k) cell.SetNode(k, points[k]);
+          cell.SetGlobalIndex(i);
+          elem[i] = &cell;
+        }
+      }
+      if (failed) SU2_MPI::Error("Could not allocate SU2B hexahedron blocks", CURRENT_FUNCTION);
+      nelem_hexa = Global_nelem_hexa = nElem;
+      cout << "SU2B: pooled " << nElem << " hexahedra in " << blocks << " blocks (identity IDs)." << endl;
+      return;
+    }
+  }
 
   /*--- Loop over all of the internal, local volumetric elements. ---*/
 
@@ -4494,7 +4687,10 @@ void CPhysicalGeometry::SetPoint_Connectivity() {
   END_SU2_OMP_PARALLEL
 }
 
-void CPhysicalGeometry::SetRCM_Ordering(CConfig* config) {
+void CPhysicalGeometry::SetRCM_Ordering(CConfig* config) { SetRCM_Ordering(config, false); }
+
+void CPhysicalGeometry::SetRCM_Ordering(CConfig* config, bool permuteConnectivity,
+                                        std::vector<unsigned long>* permutation) {
   /*--- The result is the RCM ordering, during the process it is also used as
    * the queue of new points considered by the algorithm. This is possible
    * because points move from the front of the queue to the back of the result,
@@ -4615,11 +4811,14 @@ void CPhysicalGeometry::SetRCM_Ordering(CConfig* config) {
   for (auto iPoint = nPointDomain; iPoint < nPoint; iPoint++) {
     Result.push_back(iPoint);
   }
+  if (permutation) *permutation = Result;
 
   /*--- Reset old data structures ---*/
 
-  nodes->ResetElems();
-  nodes->ResetPoints();
+  if (!permuteConnectivity) {
+    nodes->ResetElems();
+    nodes->ResetPoints();
+  }
 
   for (auto iPoint = 0ul; iPoint < nPoint; iPoint++) {
     nodes->ResetBoundary(iPoint);
@@ -4643,7 +4842,13 @@ void CPhysicalGeometry::SetRCM_Ordering(CConfig* config) {
   }
 
   for (auto iPoint = 0ul; iPoint < nPoint; iPoint++) {
-    nodes->SetGlobalIndex(iPoint, AuxGlobalIndex[Result[iPoint]]);
+    const auto global = AuxGlobalIndex[Result[iPoint]];
+    nodes->SetGlobalIndex(iPoint, global);
+    // VisualizeControlVolume can query this inverse before the driver's map pass.
+    if (singleRankPointMap) {
+      if (global >= nPoint) SU2_MPI::Error("Invalid global point after renumbering.", CURRENT_FUNCTION);
+      singleRankPointMap[global] = iPoint;
+    }
     nodes->SetCoord(iPoint, AuxCoord[Result[iPoint]]);
   }
 
@@ -4653,6 +4858,7 @@ void CPhysicalGeometry::SetRCM_Ordering(CConfig* config) {
   for (auto iPoint = 0ul; iPoint < nPoint; iPoint++) {
     InvResult[Result[iPoint]] = iPoint;
   }
+  if (permuteConnectivity) nodes->PermuteConnectivity(Result, InvResult);
 
   for (auto iElem = 0ul; iElem < nElem; iElem++) {
     for (auto iNode = 0u; iNode < elem[iElem]->GetnNodes(); iNode++) {
@@ -7385,7 +7591,8 @@ void CPhysicalGeometry::SetColorGrid_Parallel(const CConfig* config) {
   idx_t wgtflag = 2;
   idx_t numflag = 0;
   idx_t ncon = 1;
-  real_t ubvec = 1.0 + config->GetParMETIS_Tolerance();
+  const real_t tolerance = 1.0 + config->GetParMETIS_Tolerance();
+  real_t ubvec[2] = {tolerance, tolerance};
   idx_t nparts = size;
   idx_t options[METIS_NOPTIONS];
   METIS_SetDefaultOptions(options);
@@ -7453,6 +7660,76 @@ void CPhysicalGeometry::SetColorGrid_Parallel(const CConfig* config) {
     vwgt[iPoint] = wp + we * (xadj[iPoint + 1] - xadj[iPoint]);
   }
 
+  // File DCI uses original global point IDs. At this stage rows are still
+  // linearly distributed and the CSR below is private to the partitioner.
+  // Automatic assembly requires the final mesh and keeps the original graph.
+  int useDCI = 0;
+  if (config->GetOversetDCIFileName() != "NONE") {
+    if (rank == MASTER_NODE) {
+      const auto* env = std::getenv("SU2_OVERSET_PARTITION");
+      const string mode = env ? env : "MESH";
+      if (mode != "MESH" && mode != "DCI")
+        SU2_MPI::Error("SU2_OVERSET_PARTITION expects MESH or DCI.", CURRENT_FUNCTION);
+      useDCI = mode == "DCI";
+    }
+    MPI_Bcast(&useDCI, 1, MPI_INT, MASTER_NODE, comm);
+  }
+  if (useDCI) {
+    using Id = unsigned long;
+    const auto limit = static_cast<size_t>(std::numeric_limits<idx_t>::max());
+    if (Global_nPointDomain > limit) SU2_MPI::Error("Overset graph exceeds ParMETIS ID range.", CURRENT_FUNCTION);
+    const Id first = vtxdist[rank], last = vtxdist[rank + 1];
+    vector<std::pair<idx_t, idx_t>> extra;
+    vector<idx_t> weights(2 * nPoint);
+    for (Id i = 0; i < nPoint; ++i) {
+      weights[2 * i] = vwgt[i];  // Keep the physical point/edge cost independent of DCI degree.
+      weights[2 * i + 1] = 1;   // Only SOLVE points contribute to the second constraint.
+    }
+    auto exclude = [&](Id p) {
+      if (first <= p && p < last) weights[2 * (p - first) + 1] = 0;
+    };
+    auto arc = [&](Id p, Id q) {
+      if (first <= p && p < last) extra.emplace_back(p - first, q);
+    };
+    SU2Overset::ReadDCI(config->GetOversetDCIFileName(), Global_nPointDomain, exclude,
+                        [&](Id p, Id) { exclude(p); },
+                        [&](Id p, Id q, double) {
+                          if (p == q) return;
+                          arc(p, q);
+                          arc(q, p);
+                        });
+    std::sort(extra.begin(), extra.end());
+    vector<idx_t> graph;
+    graph.reserve(adjacency.size() + extra.size());
+    auto next = extra.begin();
+    idx_t start = 0;
+    for (Id i = 0; i < nPoint; ++i) {
+      const auto end = xadj[i + 1];
+      const auto row = graph.size();
+      graph.insert(graph.end(), adjacency.begin() + start, adjacency.begin() + end);
+      start = end;
+      if (next != extra.end() && next->first == static_cast<idx_t>(i)) {
+        do {
+          graph.push_back(next->second);
+          ++next;
+        } while (next != extra.end() && next->first == static_cast<idx_t>(i));
+        std::sort(graph.begin() + row, graph.end());
+        graph.erase(std::unique(graph.begin() + row, graph.end()), graph.end());
+      }
+      if (graph.size() > limit) SU2_MPI::Error("Overset graph exceeds ParMETIS CSR range.", CURRENT_FUNCTION);
+      xadj[i + 1] = static_cast<idx_t>(graph.size());
+    }
+    unsigned long added = graph.size() - adjacency.size(), total = 0;
+    MPI_Reduce(&added, &total, 1, MPI_UNSIGNED_LONG, MPI_SUM, MASTER_NODE, comm);
+    if (rank == MASTER_NODE)
+      cout << "Overset ParMETIS DCI: " << total / 2 << " added undirected edges, mesh and SOLVE weights." << endl;
+    adjacency.swap(graph);
+    vwgt.swap(weights);
+    ncon = 2;
+    tpwgts.resize(2 * size);
+    for (int p = size - 1; p >= 0; --p) tpwgts[2 * p + 1] = tpwgts[2 * p] = tpwgts[p];
+  }
+
   /*--- Create some structures that ParMETIS needs to output the partitioning. ---*/
 
   idx_t edgecut;
@@ -7463,7 +7740,7 @@ void CPhysicalGeometry::SetColorGrid_Parallel(const CConfig* config) {
   if (rank == MASTER_NODE) cout << "Calling ParMETIS...";
   auto err =
       ParMETIS_V3_PartKway(vtxdist.data(), xadj.data(), adjacency.data(), vwgt.data(), nullptr, &wgtflag, &numflag,
-                           &ncon, &nparts, tpwgts.data(), &ubvec, options, &edgecut, part.data(), &comm);
+                           &ncon, &nparts, tpwgts.data(), ubvec, options, &edgecut, part.data(), &comm);
   if (err != METIS_OK) SU2_MPI::Error("Partitioning failed.", CURRENT_FUNCTION);
   if (rank == MASTER_NODE) {
     cout << " graph partitioning complete (" << edgecut << " edge cuts)." << endl;
@@ -7495,11 +7772,9 @@ void CPhysicalGeometry::ComputeMeshQualityStatistics(const CConfig* config) {
 
   /*--- Helper vectors for holding intermediate values. ---*/
 
-  vector<su2double> SurfaceArea(nPoint, 0.0);
-  vector<su2double> Area_Max(nPoint, 0.0);
-  vector<su2double> Area_Min(nPoint, 1.e6);
-  vector<su2double> SubVolume_Max(nPoint, 0.0);
-  vector<su2double> SubVolume_Min(nPoint, 1.e6);
+  vector<su2double> surfaceArea(nPoint), areaMin(nPoint, 1.e6), areaMax(nPoint);
+  vector<su2double> subVolumeMin(nPoint, 1.e6), subVolumeMax(nPoint);
+  MeshQualityData metrics{surfaceArea.data(), areaMin.data(), areaMax.data(), subVolumeMin.data(), subVolumeMax.data()};
 
   /*--- Orthogonality and aspect ratio (areas) are computed by
    looping over all edges to check the angles and the face areas. ---*/
@@ -7544,13 +7819,13 @@ void CPhysicalGeometry::ComputeMeshQualityStatistics(const CConfig* config) {
      is better (closer to isotropic). ----*/
 
     if (nodes->GetDomain(iPoint)) {
-      Area_Min[iPoint] = min(Area_Min[iPoint], area);
-      Area_Max[iPoint] = max(Area_Max[iPoint], area);
+      metrics.areaMin[iPoint] = min(metrics.areaMin[iPoint], area);
+      metrics.areaMax[iPoint] = max(metrics.areaMax[iPoint], area);
     }
 
     if (nodes->GetDomain(jPoint)) {
-      Area_Min[jPoint] = min(Area_Min[jPoint], area);
-      Area_Max[jPoint] = max(Area_Max[jPoint], area);
+      metrics.areaMin[jPoint] = min(metrics.areaMin[jPoint], area);
+      metrics.areaMax[jPoint] = max(metrics.areaMax[jPoint], area);
     }
 
     if (area <= 0.0) {
@@ -7574,11 +7849,11 @@ void CPhysicalGeometry::ComputeMeshQualityStatistics(const CConfig* config) {
 
     if (nodes->GetDomain(iPoint)) {
       Orthogonality[iPoint] += area * (90.0 - acos(dotProduct) * 180.0 / PI_NUMBER);
-      SurfaceArea[iPoint] += area;
+      metrics.surfaceArea[iPoint] += area;
     }
     if (nodes->GetDomain(jPoint)) {
       Orthogonality[jPoint] += area * (90.0 - acos(dotProduct) * 180.0 / PI_NUMBER);
-      SurfaceArea[jPoint] += area;
+      metrics.surfaceArea[jPoint] += area;
     }
 
     /*--- Error check for zero volume of the dual CVs. ---*/
@@ -7593,31 +7868,6 @@ void CPhysicalGeometry::ComputeMeshQualityStatistics(const CConfig* config) {
       char buf[200];
       SPRINTF(buf, "Zero-area CV face found for point %lu.", GlobalIndex_j);
       SU2_MPI::Error(string(buf), CURRENT_FUNCTION);
-    }
-  }
-
-  /*--- Loop boundary edges to include the area of the boundary elements.  ---*/
-
-  for (unsigned short iMarker = 0; iMarker < nMarker; iMarker++) {
-    if ((config->GetMarker_All_KindBC(iMarker) != INTERNAL_BOUNDARY) &&
-        (config->GetMarker_All_KindBC(iMarker) != SEND_RECEIVE)) {
-      for (unsigned long iVertex = 0; iVertex < nVertex[iMarker]; iVertex++) {
-        const unsigned long iPoint = vertex[iMarker][iVertex]->GetNode();
-        const su2double* Normal = vertex[iMarker][iVertex]->GetNormal();
-
-        if (nodes->GetDomain(iPoint)) {
-          /*--- Face area (norm of the normal vector) ---*/
-
-          su2double area = 0.0;
-          for (unsigned short iDim = 0; iDim < nDim; iDim++) area += Normal[iDim] * Normal[iDim];
-          area = sqrt(area);
-
-          /*--- Check to store the area as the min or max for i or j. ---*/
-
-          Area_Min[iPoint] = min(Area_Min[iPoint], area);
-          Area_Max[iPoint] = max(Area_Max[iPoint], area);
-        }
-      }
     }
   }
 
@@ -7690,15 +7940,46 @@ void CPhysicalGeometry::ComputeMeshQualityStatistics(const CConfig* config) {
         /*--- Check if sub-elem volume is the min or max for iPoint. ---*/
 
         if (nodes->GetDomain(face_iPoint)) {
-          SubVolume_Min[face_iPoint] = min(SubVolume_Min[face_iPoint], Volume_i);
-          SubVolume_Max[face_iPoint] = max(SubVolume_Max[face_iPoint], Volume_i);
+          metrics.subVolumeMin[face_iPoint] = min(metrics.subVolumeMin[face_iPoint], Volume_i);
+          metrics.subVolumeMax[face_iPoint] = max(metrics.subVolumeMax[face_iPoint], Volume_i);
         }
 
         /*--- Check if sub-elem volume is the min or max for jPoint. ---*/
 
         if (nodes->GetDomain(face_jPoint)) {
-          SubVolume_Min[face_jPoint] = min(SubVolume_Min[face_jPoint], Volume_j);
-          SubVolume_Max[face_jPoint] = max(SubVolume_Max[face_jPoint], Volume_j);
+          metrics.subVolumeMin[face_jPoint] = min(metrics.subVolumeMin[face_jPoint], Volume_j);
+          metrics.subVolumeMax[face_jPoint] = max(metrics.subVolumeMax[face_jPoint], Volume_j);
+        }
+      }
+    }
+  }
+
+  FinalizeMeshQuality(config, metrics);
+}
+
+void CPhysicalGeometry::FinalizeMeshQuality(const CConfig* config, MeshQualityData& metrics) {
+  /*--- Loop boundary edges to include the area of the boundary elements.  ---*/
+
+  // The resident CFD backend provides normalized metrics. Keep Common independent
+  // of the solver so geometry-only targets never need to link CUDA flow kernels.
+  if (!deviceMesh) for (unsigned short iMarker = 0; iMarker < nMarker; iMarker++) {
+    if ((config->GetMarker_All_KindBC(iMarker) != INTERNAL_BOUNDARY) &&
+        (config->GetMarker_All_KindBC(iMarker) != SEND_RECEIVE)) {
+      for (unsigned long iVertex = 0; iVertex < nVertex[iMarker]; iVertex++) {
+        const unsigned long iPoint = vertex[iMarker][iVertex]->GetNode();
+        const su2double* Normal = vertex[iMarker][iVertex]->GetNormal();
+
+        if (nodes->GetDomain(iPoint)) {
+          /*--- Face area (norm of the normal vector) ---*/
+
+          su2double area = 0.0;
+          for (unsigned short iDim = 0; iDim < nDim; iDim++) area += Normal[iDim] * Normal[iDim];
+          area = sqrt(area);
+
+          /*--- Check to store the area as the min or max for i or j. ---*/
+
+          metrics.areaMin[iPoint] = min(metrics.areaMin[iPoint], area);
+          metrics.areaMax[iPoint] = max(metrics.areaMax[iPoint], area);
         }
       }
     }
@@ -7710,15 +7991,15 @@ void CPhysicalGeometry::ComputeMeshQualityStatistics(const CConfig* config) {
   su2double orthoMin = 1.e6, arMin = 1.e6, vrMin = 1.e6, volMin = 1.e6;
   su2double orthoMax = 0.0, arMax = 0.0, vrMax = 0.0, volMax = 0.0;
   for (unsigned long iPoint = 0; iPoint < nPointDomain; iPoint++) {
-    Orthogonality[iPoint] = Orthogonality[iPoint] / SurfaceArea[iPoint];
+    if (!deviceMesh) Orthogonality[iPoint] = Orthogonality[iPoint] / metrics.surfaceArea[iPoint];
     orthoMin = min(Orthogonality[iPoint], orthoMin);
     orthoMax = max(Orthogonality[iPoint], orthoMax);
 
-    Aspect_Ratio[iPoint] = Area_Max[iPoint] / Area_Min[iPoint];
+    if (!deviceMesh) Aspect_Ratio[iPoint] = metrics.areaMax[iPoint] / metrics.areaMin[iPoint];
     arMin = min(Aspect_Ratio[iPoint], arMin);
     arMax = max(Aspect_Ratio[iPoint], arMax);
 
-    Volume_Ratio[iPoint] = SubVolume_Max[iPoint] / SubVolume_Min[iPoint];
+    if (!deviceMesh) Volume_Ratio[iPoint] = metrics.subVolumeMax[iPoint] / metrics.subVolumeMin[iPoint];
     vrMin = min(Volume_Ratio[iPoint], vrMin);
     vrMax = max(Volume_Ratio[iPoint], vrMax);
 

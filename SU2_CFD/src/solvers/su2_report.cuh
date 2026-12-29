@@ -47,14 +47,19 @@ __device__ inline void reduce(Partial* shared) {
 }  // namespace statistics
 
 template <int D>
-__global__ void reducePoints(Options o, const double* residual, const double* rawDt, Partial* partial) {
+__global__ void reducePoints(Options o, const double* residual, const double* rawDt, Partial* partial,
+                             const unsigned char* overset) {
   __shared__ Partial shared[statistics::threads];
   const unsigned long i = blockIdx.x * statistics::threads + threadIdx.x;
   Partial local{};
   local.dtMin = 1e30;
+  for (int k = 0; k < D + 2; ++k) local.location[k] = ~0u;
   if (i < o.points) {
+    // Time-step statistics retain the native all-owned-point convention.
     local.dtMin = local.dtMax = rawDt[i];
     local.failed = !isfinite(rawDt[i]) || rawDt[i] < 0.0;
+  }
+  if (i < o.points && (!overset || !overset[i])) {
     for (int k = 0; k < D + 2; ++k) {
       const double r = fabs(residual[i * (D + 2) + k]);
       local.squares[k] = r * r;
@@ -73,21 +78,26 @@ __global__ void finishReport(Options o, const Partial* partial, unsigned blocks,
   __shared__ Partial shared[statistics::threads];
   Partial local{};
   local.dtMin = 1e30;
+  for (int k = 0; k < D + 2; ++k) local.location[k] = ~0u;
   for (unsigned i = threadIdx.x; i < blocks; i += statistics::threads) statistics::merge<D>(local, partial[i]);
   shared[threadIdx.x] = local;
   statistics::reduce<D>(shared);
   if (threadIdx.x != 0) return;
 
   const auto& total = shared[0];
-  const double floor = o.epsilon * o.epsilon;
+  const auto count = o.overset ? o.solvePoints : o.points;
+  report->solvePoints = count;
+  // Empty SOLVE sets are valid on individual partitions. Do not floor a
+  // local norm or maximum until the final overset reduction has run.
+  const double floor = o.overset && (o.devices > 1 || o.amgx) ? 0.0 : o.epsilon * o.epsilon;
   bool failed = total.failed || o.points == 0;
   for (int k = 0; k < D + 2; ++k) {
-    const double rms = sqrt(total.squares[k] / o.points);
+    const double rms = count ? sqrt(total.squares[k] / count) : 0.0;
     /*--- Check before flooring, since fmax would conceal NaN. ---*/
     failed |= !isfinite(rms) || rms > 1e20;
     report->rms[k] = fmax(floor, rms);
     report->maximum[k] = fmax(floor, total.maximum[k]);
-    report->location[k] = total.location[k];
+    report->location[k] = count ? total.location[k] : 0;
   }
   report->dtMin = total.dtMin;
   report->dtMax = total.dtMax;
@@ -105,7 +115,7 @@ __global__ void finishReport(Options o, const Partial* partial, unsigned blocks,
  * partitions before dividing by the global point count, with no local floor. ---*/
 template <int K, bool Finish, class Result>
 __global__ void volumeResidualSquares(unsigned count, const double* residual, const double* volume,
-                                      Partial* partial, Result* report) {
+                                      Partial* partial, Result* report, const unsigned char* overset) {
   static_assert(K <= 5, "Partial::squares holds up to five equations");
   __shared__ double sums[K][statistics::threads];
   const unsigned t = threadIdx.x;
@@ -115,7 +125,7 @@ __global__ void volumeResidualSquares(unsigned count, const double* residual, co
       for (int k = 0; k < K; ++k) local[k] += partial[i].squares[k];
   } else {
     const size_t i = size_t(blockIdx.x) * blockDim.x + t;
-    if (i < count) {
+    if (i < count && (!overset || !overset[i])) {
       const double vol = volume[i];
       for (int k = 0; k < K; ++k) {
         const double value = vol > 0 && isfinite(vol) ? residual[i * K + k] / vol : INFINITY;

@@ -57,7 +57,7 @@ public:
    * \param[in] config - Definition of the particular problem.
    */
   CNSVariable(su2double density, const su2double *velocity, su2double energy,
-              unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig *config);
+              unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig *config, bool residentOutput = false);
 
   /*!
    * \brief Set the laminar viscosity.

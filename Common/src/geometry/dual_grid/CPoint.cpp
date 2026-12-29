@@ -136,6 +136,45 @@ void CPoint::SetPoints(const vector<vector<unsigned long> >& pointsMatrix) {
   Edge = CCompressedSparsePatternL(Point.outerPtr(), Point.outerPtr() + Point.getOuterSize() + 1, long(-1));
 }
 
+void CPoint::SetConnectivityForRCM(CCompressedSparsePatternL&& elements, CCompressedSparsePatternUL&& points) {
+  Elem = std::move(elements);
+  Point = std::move(points);
+  Edge = CCompressedSparsePatternL();
+}
+
+void CPoint::PermuteConnectivity(const vector<unsigned long>& order, const vector<unsigned long>& inverse) {
+  const auto count = order.size();
+  assert(count == inverse.size() && count == Point.getOuterSize() && count == Elem.getOuterSize());
+  su2vector<su2int> elemOffsets(count + 1), elements(Elem.getNumNonZeros());
+  su2vector<su2uint> pointOffsets(count + 1), points(Point.getNumNonZeros());
+  su2vector<su2int> edgeOffsets(count + 1), edges(Point.getNumNonZeros());
+  elemOffsets(0) = pointOffsets(0) = edgeOffsets(0) = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const auto old = order[i];
+    elemOffsets(i + 1) = elemOffsets(i) + Elem.getNumNonZeros(old);
+    pointOffsets(i + 1) = pointOffsets(i) + Point.getNumNonZeros(old);
+    edgeOffsets(i + 1) = pointOffsets(i + 1);
+  }
+
+  SU2_OMP(parallel for schedule(static))
+  for (size_t i = 0; i < count; ++i) {
+    const auto old = order[i];
+    // Cell IDs do not change. Preserve their insertion order exactly.
+    const auto cells = Elem.getInnerIter(old);
+    std::copy(cells.begin(), cells.end(), elements.data() + elemOffsets(i));
+    auto* first = points.data() + pointOffsets(i);
+    auto* next = first;
+    for (const auto neighbor : Point.getInnerIter(old)) *next++ = inverse[neighbor];
+    std::sort(first, next);
+    SetnNeighbor(i, next - first);
+    std::fill(edges.data() + edgeOffsets(i), edges.data() + edgeOffsets(i + 1), -1);
+  }
+
+  Elem = CCompressedSparsePatternL(std::move(elemOffsets), std::move(elements));
+  Point = CCompressedSparsePatternUL(std::move(pointOffsets), std::move(points));
+  Edge = CCompressedSparsePatternL(std::move(edgeOffsets), std::move(edges));
+}
+
 void CPoint::SetVolume_n() {
   assert(Volume_n.size() == Volume.size());
   parallelCopy(Volume.size(), Volume.data(), Volume_n.data());

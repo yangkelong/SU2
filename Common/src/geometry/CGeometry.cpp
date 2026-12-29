@@ -28,6 +28,11 @@
 #include <unordered_set>
 
 #include "../../include/geometry/CGeometry.hpp"
+#if defined(SU2_CUDA_CUBQL) && defined(SU2_CUDA_FLOW)
+#include <cstdlib>
+#include <cstring>
+#include "wall_types.hpp"
+#endif
 #include "../../include/geometry/elements/CElement.hpp"
 #include "../../include/parallelization/omp_structure.hpp"
 #include "../../include/toolboxes/geometry_toolbox.hpp"
@@ -40,7 +45,9 @@ CGeometry::~CGeometry() {
   unsigned short iMarker;
 
   if (elem != nullptr) {
-    for (iElem = 0; iElem < nElem; iElem++) delete elem[iElem];
+    if (hexBlocks.empty()) {
+      for (iElem = 0; iElem < nElem; iElem++) delete elem[iElem];
+    }
     delete[] elem;
   }
 
@@ -4544,11 +4551,63 @@ su2double NearestNeighborDistance(CGeometry* geometry, const CConfig* config, co
 }
 }  // namespace
 
+#if defined(SU2_CUDA_CUBQL) && defined(SU2_CUDA_FLOW)
+namespace {
+/*--- All ranks must agree before entering the global wall gather, even when
+ a local partition owns no points or no wall faces. ---*/
+bool TryCuBQL(const CConfig* const* config, CGeometry**** geometry, int instance,
+              const vector<unsigned char>& needed, bool& allEmpty) {
+  const char* option = std::getenv("SU2_CUDA_WALL_DISTANCE");
+  enum WallMode : int { Invalid = -1, CpuAdt, Device, Verify };
+  int mode = option && std::strcmp(option, "ADT") == 0 ? CpuAdt : Device;
+  if (option && std::strcmp(option, "ADT") != 0) {
+    mode = std::strcmp(option, "CUBQL") == 0 ? Device : std::strcmp(option, "VERIFY") == 0 ? Verify : Invalid;
+  }
+  if (std::none_of(needed.begin(), needed.end(), [](unsigned char value) { return value != 0; })) mode = CpuAdt;
+  for (size_t i = 0; i < needed.size(); ++i) {
+    if (!config[i]->GetCudaFlow() || config[i]->GetFEMSolver() ||
+        geometry[i][instance][MESH_0]->GetnDim() != 3) mode = CpuAdt;
+  }
+
+  int lowest = mode, highest = mode;
+  if (SU2_MPI::GetSize() > 1) {
+    SU2_MPI::Allreduce(&mode, &lowest, 1, MPI_INT, MPI_MIN, SU2_MPI::GetComm());
+    SU2_MPI::Allreduce(&mode, &highest, 1, MPI_INT, MPI_MAX, SU2_MPI::GetComm());
+  }
+  if (lowest != highest || mode == Invalid) {
+    SU2_MPI::Error("Invalid or inconsistent SU2_CUDA_WALL_DISTANCE mode.", CURRENT_FUNCTION);
+  }
+  if (mode == CpuAdt) return false;
+  bool empty = true;
+  const bool success = su2wall::TryWallDistance(config, geometry, instance, needed.data(),
+                                               static_cast<int>(needed.size()), mode == Verify, empty);
+  if (!success) {
+    SU2_MPI::Error("cuBQL wall query or verification failed. Select SU2_CUDA_WALL_DISTANCE=ADT for CPU ADT.",
+                   CURRENT_FUNCTION);
+  }
+  allEmpty = allEmpty && empty;
+  if (SU2_MPI::GetRank() == MASTER_NODE) {
+    if (empty) {
+      cout << "No wall faces, setting wall distances to zero." << endl;
+    } else {
+      cout << "Wall distance: cuBQL FP64" << (mode == Verify ? " verified against CPU ADT." : " prepared for resident query.")
+#ifdef SU2_ADT_LEGACY_TRIANGLE
+           << " GPU AABB, Gram triangle projection." << endl;
+#else
+           << " GPU AABB, cross-product triangle projection." << endl;
+#endif
+    }
+  }
+  return true;
+}
+}  // namespace
+#endif
+
 void CGeometry::ComputeWallDistance(const CConfig* const* config_container, CGeometry**** geometry_container,
                                     const int record_zone) {
   int nZone = config_container[ZONE_0]->GetnZone();
   bool allEmpty = true;
-  vector<bool> wallDistanceNeeded(nZone, false);
+  vector<unsigned char> wallDistanceNeeded(nZone, false);
 
   for (int iInst = 0; iInst < config_container[ZONE_0]->GetnTimeInstances(); iInst++) {
     for (int iZone = 0; iZone < nZone; iZone++) {
@@ -4572,20 +4631,33 @@ void CGeometry::ComputeWallDistance(const CConfig* const* config_container, CGeo
        * This is necessary, because before a computed distance is set, it will be checked
        * whether the new distance is smaller than the currently stored one. ---*/
       CGeometry* geometry = geometry_container[iZone][iInst][MESH_0];
+      geometry->deviceWall.reset();
       if (wallDistanceNeeded[iZone]) geometry->SetWallDistance(numeric_limits<su2double>::max());
     }
 
-    /*--- Loop over all zones and compute the ADT based on the viscous walls in that zone ---*/
-    for (int iZone = 0; iZone < nZone; iZone++) {
-      unique_ptr<CADTElemClass> WallADT =
-          geometry_container[iZone][iInst][MESH_0]->ComputeViscousWallADT(config_container[iZone]);
-      if (WallADT && !WallADT->IsEmpty()) {
-        allEmpty = false;
-        /*--- Inner loop over all zones to update the wall distances.
-         * It might happen that there is a closer viscous wall in zone iZone for points in zone jZone. ---*/
-        for (int jZone = 0; jZone < nZone; jZone++) {
-          if (wallDistanceNeeded[jZone])
-            geometry_container[jZone][iInst][MESH_0]->SetWallDistance(WallADT.get(), config_container[jZone], iZone);
+#if defined(SU2_CUDA_CUBQL) && defined(SU2_CUDA_FLOW)
+    if (TryCuBQL(config_container, geometry_container, iInst, wallDistanceNeeded, allEmpty)) {
+      // Normal cuBQL mode defers the query until partition-local coordinates
+      // and the solver's final distance allocation exist. VERIFY uses the host path.
+      bool resident = false;
+      for (int zone = 0; zone < nZone; ++zone)
+        resident |= bool(geometry_container[zone][iInst][MESH_0]->deviceWall);
+      if (resident) continue;
+    } else
+#endif
+    {
+      /*--- Loop over all zones and compute the ADT based on the viscous walls in that zone ---*/
+      for (int iZone = 0; iZone < nZone; iZone++) {
+        unique_ptr<CADTElemClass> WallADT =
+            geometry_container[iZone][iInst][MESH_0]->ComputeViscousWallADT(config_container[iZone]);
+        if (WallADT && !WallADT->IsEmpty()) {
+          allEmpty = false;
+          /*--- Inner loop over all zones to update the wall distances.
+           * It might happen that there is a closer viscous wall in zone iZone for points in zone jZone. ---*/
+          for (int jZone = 0; jZone < nZone; jZone++) {
+            if (wallDistanceNeeded[jZone])
+              geometry_container[jZone][iInst][MESH_0]->SetWallDistance(WallADT.get(), config_container[jZone], iZone);
+          }
         }
       }
     }

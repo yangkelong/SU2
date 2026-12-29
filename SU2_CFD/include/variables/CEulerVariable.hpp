@@ -95,7 +95,7 @@ class CEulerVariable : public CFlowVariable {
    * \param[in] config - Definition of the particular problem.
    */
   CEulerVariable(su2double density, const su2double *velocity, su2double energy,
-                 unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig *config);
+                 unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig *config, bool residentOutput = false);
 
   /*!
    * \brief Get the density at time level n for dual-time stepping.

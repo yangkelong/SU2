@@ -66,7 +66,7 @@ class CFlowVariable : public CVariable {
    * \param[in] config - Definition of the particular problem.
    */
   CFlowVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, unsigned long nprimvar,
-                unsigned long nprimvargrad, const CConfig* config);
+                unsigned long nprimvargrad, const CConfig* config, bool residentOutput = false);
 
  public:
   mutable su2vector<int8_t> NonPhysicalEdgeCounter;  /*!< \brief Non-physical reconstruction counter for each edge. */

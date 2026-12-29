@@ -51,7 +51,7 @@ public:
    * \param[in] nvar - Number of variables of the problem.
    * \param[in] config - Definition of the particular problem.
    */
-  CTurbVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, CConfig *config);
+  CTurbVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, CConfig *config, bool residentOutput = false);
 
   /*!
    * \brief Destructor of the class.

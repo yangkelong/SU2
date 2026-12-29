@@ -27,9 +27,22 @@
 
 #include "../../include/variables/CScalarVariable.hpp"
 
-CScalarVariable::CScalarVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig* config)
-    : CVariable(npoint, ndim, nvar, config),
+CScalarVariable::CScalarVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar, const CConfig* config, bool residentOutput)
+    : CVariable(npoint, ndim, nvar, config, false, residentOutput),
       Gradient_Reconstruction(config->GetReconstructionGradientRequired() ? Gradient_Aux : Gradient) {
+  if (residentOutput) {
+    // SST gradients and reconstruction extrema are device-only. The host
+    // writers read the limiter even if it is not in the requested field list.
+    Limiter.resize(nPoint, nVar);
+    LocalCFL.resize(nPoint);
+    Delta_Time.resize(nPoint);
+    SU2_OMP(parallel for schedule(static) if(nPoint > 32768))
+    for (unsigned long i = 0; i < nPoint; ++i) {
+      for (unsigned short k = 0; k < nVar; ++k) Limiter(i,k) = 0.0;
+      LocalCFL(i) = Delta_Time(i) = 0.0;
+    }
+    return;
+  }
   /*--- Gradient related fields ---*/
 
   Gradient.resize(nPoint, nVar, nDim, 0.0);

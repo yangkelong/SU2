@@ -32,7 +32,7 @@ class MpiTransport {
     }
   };
   struct Peer { Slice send, recv; };
-  std::vector<Peer> peers;
+  std::vector<Peer> peers, oversetPeers;
   cudaStream_t transfer{};
   cudaEvent_t ready{}, arrived{};
   std::vector<MPI_Request> requests;
@@ -50,13 +50,13 @@ class MpiTransport {
   }
 #endif
   template <class Length>
-  void transferBuffers(Length length) {
+  void transferBuffers(Length length, std::vector<Peer>& links) {
 #ifdef SU2_CUDA_NCCL
     if (useNccl) {
       check(ncclGroupStart());
       for (int p = 0; p < size; ++p) {
-        auto& s = peers[p].send;
-        auto& r = peers[p].recv;
+        auto& s = links[p].send;
+        auto& r = links[p].recv;
         if (length(s)) check(ncclSend(s.device,length(s),ncclDouble,p,nccl,transfer));
         if (length(r)) check(ncclRecv(r.device,length(r),ncclDouble,p,nccl,transfer));
       }
@@ -69,12 +69,12 @@ class MpiTransport {
       gpuErrChk(cudaStreamSynchronize(transfer));
       int n = 0;
       for (int p = 0; p < size; ++p) {
-        auto& r = peers[p].recv;
+        auto& r = links[p].recv;
         if (length(r))
           MPI_Irecv(cudaAware ? r.device : r.host,length(r),MPI_DOUBLE,p,42,comm,&requests[n++]);
       }
       for (int p = 0; p < size; ++p) {
-        auto& s = peers[p].send;
+        auto& s = links[p].send;
         if (length(s))
           MPI_Isend(cudaAware ? s.device : s.host,length(s),MPI_DOUBLE,p,42,comm,&requests[n++]);
       }
@@ -151,6 +151,15 @@ class MpiTransport {
       setup(peers[p].send,e.send,e.sendEnd);
       setup(peers[p].recv,e.recv,e.recvEnd);
     }
+    if (o.overset) {
+      oversetPeers.resize(size);
+      for (int p = 0; p < size; ++p) {
+        const auto& e = mesh.overset.peers[p];
+        const unsigned ns = e.send.size(), nr = e.recv.size();
+        setup(oversetPeers[p].send, e.send, std::vector<unsigned>{ns, ns});
+        setup(oversetPeers[p].recv, e.recv, std::vector<unsigned>{nr, nr});
+      }
+    }
     if ((useNccl || cudaAware) && size > 1) {
       // Establish lazy device connections before the first timed solve.
       // Only touch transport scratch, never the solution or Krylov state.
@@ -161,7 +170,7 @@ class MpiTransport {
         auto& s = peer.send;
         if (s.device) gpuErrChk(cudaMemsetAsync(s.device, 0, sizeof(double) * length(s), transfer));
       }
-      transferBuffers(length);
+      transferBuffers(length, peers);
       auto* scratch = solver.template allocate<double>(size + 1);
       gpuErrChk(cudaMemsetAsync(scratch, 0, sizeof(double), transfer));
       if (o.steps) sum(scratch, 1, transfer);
@@ -174,8 +183,10 @@ class MpiTransport {
 #ifdef SU2_CUDA_NCCL
     if (useNccl) check(ncclCommDestroy(nccl));
 #endif
-    for (auto& p : peers) for (auto* s : {&p.send,&p.recv})
-      if (s->host) gpuErrChk(cudaFreeHost(s->host));
+    for (auto* group : {&peers, &oversetPeers})
+      for (auto& p : *group)
+        for (auto* s : {&p.send,&p.recv})
+          if (s->host) gpuErrChk(cudaFreeHost(s->host));
     gpuErrChk(cudaEventDestroy(ready));
     gpuErrChk(cudaEventDestroy(arrived));
     gpuErrChk(cudaStreamDestroy(transfer));
@@ -224,9 +235,10 @@ class MpiTransport {
 
   template <int K, int D, class Work>
   void exchange(View<D> v, Options o, cudaStream_t compute, int pair, size_t width, Work internalRows) {
+    auto& links = K == -7 || K == -8 ? oversetPeers : peers;
     gpuErrChk(cudaEventRecord(ready,compute));
     gpuErrChk(cudaStreamWaitEvent(transfer,ready,0));
-    for (auto& peer : peers) {
+    for (auto& peer : links) {
       auto& s = peer.send;
       unsigned n = s.count(K,pair);
       if (!n) continue;
@@ -234,8 +246,8 @@ class MpiTransport {
       if (!useNccl && !cudaAware) gpuErrChk(cudaMemcpyAsync(s.host,s.device,n*width*sizeof(double),cudaMemcpyDeviceToHost,transfer));
     }
     internalRows();
-    transferBuffers([&](const Slice& s) { return size_t(s.count(K, pair)) * width; });
-    for (auto& peer : peers) {
+    transferBuffers([&](const Slice& s) { return size_t(s.count(K, pair)) * width; }, links);
+    for (auto& peer : links) {
       auto& r = peer.recv;
       unsigned n = r.count(K,pair);
       if (!n) continue;

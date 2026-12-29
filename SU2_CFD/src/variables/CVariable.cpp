@@ -63,7 +63,7 @@ CVariable::CVariable(unsigned long npoint, unsigned long nvar, const CConfig *co
 }
 
 CVariable::CVariable(unsigned long npoint, unsigned long ndim, unsigned long nvar,
-                     const CConfig *config, bool adjoint) {
+                     const CConfig *config, bool adjoint, bool overwriteSolution) {
 
   CheckNotInParallelRegion();
 
@@ -74,9 +74,13 @@ CVariable::CVariable(unsigned long npoint, unsigned long ndim, unsigned long nva
 
   /*--- Allocate fields common to all problems. Do not allocate fields
    that are specific to one solver, i.e. not common, in this class. ---*/
-  Solution.resize(nPoint,nVar) = su2double(0.0);
-
-  Solution_Old.resize(nPoint,nVar) = su2double(0.0);
+  // The resident flow/SST constructors fill both states in the same pass.
+  Solution.resize(nPoint,nVar);
+  Solution_Old.resize(nPoint,nVar);
+  if (!overwriteSolution) {
+    Solution = su2double(0.0);
+    Solution_Old = su2double(0.0);
+  }
 
   if (config->GetTime_Domain())
     Solution_time_n.resize(nPoint,nVar) = su2double(0.0);
