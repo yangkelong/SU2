@@ -440,9 +440,12 @@ void CNEMONSSolver::BC_HeatFluxCatalytic_Wall(CGeometry *geometry,
         for (auto iSpecies = 0ul; iSpecies < nSpecies; iSpecies++) {
           Ys = V[RHOS_INDEX+iSpecies]/rho;
           dYdn[iSpecies] = 0.0;
-          for (auto iDim = 0ul; iDim < nDim; iDim++)
-            dYdn[iSpecies] += 1.0/rho * (GradV[RHOS_INDEX+iSpecies][iDim] -
-                Ys*GradV[RHO_INDEX][iDim])*Normal[iDim];
+          for (auto iDim = 0ul; iDim < nDim; iDim++) {
+            su2double dY = GradV[RHOS_INDEX+iSpecies][iDim];
+            if (config->GetKind_Gradient_Method() != GREEN_GAUSS)
+              dY = 1.0/rho * (dY - Ys*GradV[RHO_INDEX][iDim]);
+            dYdn[iSpecies] += dY*Normal[iDim];
+          }
         }
 
         /*--- Calculate supplementary quantities ---*/

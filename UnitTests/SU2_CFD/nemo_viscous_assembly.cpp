@@ -252,3 +252,55 @@ TEST_CASE("NEMO viscous solver assembles edge fluxes and Jacobian blocks with th
   CHECK(offdiag_error <= tolerance * jacobian_scale);
   CHECK(diagonal_error <= tolerance * jacobian_scale);
 }
+
+TEST_CASE("NEMO species diffusion on a skew face with variable density", "[NEMO][Diffusion]") {
+  // rho = 2 + .2 y, Y0 = .25 + .02 x + .1 y, Y1 = 1 - Y0.
+  // The two dual centers are (0,0) and (1,0), normal times area is (1,.5).
+  // J0 = rho * (Y1 D0 + Y0 D1) grad(Y0) dot n, including the correction velocity.
+  constexpr double exact = 2.0 * (.74 * .01 + .26 * .02) * (.02 + .5 * .1);
+  for (bool gg : {false, true}) {
+    CAPTURE(gg);
+    std::stringstream options;
+    options << "SOLVER= NEMO_NAVIER_STOKES\nFLUID_MODEL= SU2_NONEQ\nTIME_DISCRE_FLOW= EULER_EXPLICIT\n"
+            << "GAS_MODEL= N2\nGAS_COMPOSITION= (.88,.12)\nNUM_METHOD_GRAD= "
+            << (gg ? "GREEN_GAUSS" : "WEIGHTED_LEAST_SQUARES") << "\n";
+    CConfig config(options, SU2_COMPONENT::SU2_CFD, false);
+    constexpr unsigned np = 12;
+    su2double v[2][np]{}, grad[2][np * 2]{}, x[2][2]{{0.,0.},{1.,0.}};
+    su2double normal[2]{1.,.5}, diffusion[2]{.01,.02}, eve[2]{15000.,5000.}, cv[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+      const double y = .25 + .02 * i;
+      v[i][0] = 2. * y;
+      v[i][1] = 2. * (1. - y);
+      v[i][2] = 3000.;
+      v[i][3] = 2000.;
+      v[i][7] = 2.;
+      grad[i][0] = gg ? .02 : .04;
+      grad[i][1] = gg ? .1 : .2 + .2 * y;
+      grad[i][2] = -grad[i][0];
+      grad[i][3] = gg ? -.1 : -.2 + .2 * (1. - y);
+      grad[i][15] = .2;
+    }
+    auto verify = [&](CNumerics& flux) {
+      flux.SetCoord(x[0], x[1]);
+      flux.SetNormal(normal);
+      flux.SetPrimitive(v[0], v[1]);
+      flux.SetPrimVarGradient({grad[0], 2}, {grad[1], 2});
+      flux.SetEve(eve, eve);
+      flux.SetCvve(cv, cv);
+      flux.SetDiffusionCoeff(diffusion, diffusion);
+      flux.SetLaminarViscosity(0., 0.);
+      flux.SetEddyViscosity(0., 0.);
+      flux.SetThermalConductivity(0., 0.);
+      flux.SetThermalConductivity_ve(0., 0.);
+      const auto result = flux.ComputeResidual(&config);
+      CHECK(result[0] == Approx(exact).epsilon(1.e-12));
+      CHECK(result[0] + result[1] == Approx(0.).margin(1.e-14));
+      CHECK(result[5] == Approx(exact * 10000.).epsilon(1.e-12));
+    };
+    CAvgGradCorrected_NEMO fine(2, 6, np, np, &config);
+    CAvgGrad_NEMO coarse(2, 6, np, np, &config);
+    verify(fine);
+    verify(coarse);
+  }
+}
