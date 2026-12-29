@@ -2,6 +2,8 @@
 
 查阅 [GPU 功能覆盖与限制](GPU_Coverage.md)，可按物理模型、数值方法和边界条件核对配置组合。
 
+本分支的 [NEMO 双温求解器](GPU_NEMO_Port.md)覆盖非平衡 Euler 和层流 Navier–Stokes。流场、源项、输运、线性求解、残差及力和热流积分常驻 GPU。支持原生四种气体和可选的 Mutation++ 路径。参见[确定性归约](GPU_NEMO_FGMRES.md)、[组分保正重构](GPU_AIR5_Positivity.md)和[压缩楔独立参考解](GPU_AIR5_Wedge.md)。
+
 本分支以 SU2 8.6.0（`6c0e5c5c72`）为基线。GPU 路径覆盖定常可压缩和不可压缩无黏流、可压缩层流、SA 和 SST 湍流及被动组分输运。可压缩 Euler、层流与 RANS 还支持单进程多卡、MPI 一进程一卡和固定步长非定常推进。每步从原始变量、通量、边界条件到更新流场、归约残差和计算气动力均在 GPU 上完成。初始网格处理和文件读写使用 SU2 的主机代码。外层收敛与输出调度继续使用原有监控器，根据 GPU 返回的统计量判断。
 
 | 配置组合 | 计算位置 | 适用场景 |
@@ -44,7 +46,7 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 
 ### 已实现的物理模型与数值方法
 
-所有路径使用双精度、单区、固定二维或三维网格，求直接问题。离散采用节点中心有限体积、局部伪时间步，支持固定或自适应 CFL，要求 `MGLEVEL= 0`。压缩流采用标准空气或理想气体。以下算例均为独立配置，建议每个配置单独使用一个输出目录。
+以下配置使用双精度、单区、固定二维或三维网格，求解直接问题。常规可压缩流采用标准空气或理想气体，要求 `MGLEVEL= 0`。NEMO 另有几何多重网格和双温化学模型，参数组合见 [NEMO 详表](GPU_NEMO_Port.md)。建议每个配置单独使用一个输出目录。
 
 | 物理模型 | GPU 上的离散与推进 | 边界和示例 |
 | --- | --- | --- |
@@ -54,6 +56,8 @@ cp QuickStart/euler_box_cuda.cfg "$out/box/"
 | 可压缩湍流 `RANS` | 上述黏性离散加 Spalart–Allmaras 单方程，`KIND_TURB_MODEL= SA`、`SA_OPTIONS= NONE`，标量一阶或 MUSCL 二阶迎风，流动和 SA 同时采用显式或隐式 Euler | 对称面、滑移壁、光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。支持定常和非定常的多对平移或旋转周期面。[SA 箱体](../QuickStart/rans_sa_box_cuda.cfg) |
 | 可压缩湍流 `RANS` + `SST` | Menter k–ω SST，`SST_OPTIONS= V1994m` 或 `V2003m`（默认）。流动和湍流可分别启用二阶重构，均用显式或均用隐式 Euler | 对称面、滑移壁、光滑静止无滑移热壁面、远场、总状态或质量流量入口、静压出口和超声速进出口。支持定常和非定常的多对平移或旋转周期面。[二阶隐式 SST 箱体](../QuickStart/rans_sst_box_cuda.cfg) |
 | 无反应多组分 `NAVIER_STOKES` + `SPECIES_TRANSPORT` | 层流速度场驱动 1 到 8 个被动质量分数，标量一阶迎风、常扩散率和显式 Euler，无质量分数裁剪。剩余组分由 1 减去已输运质量分数之和确定 | 壁面零组分通量、远场给定质量分数。[两个输运方程的示例](../QuickStart/species_box_cuda.cfg) |
+| [非平衡 Euler](GPU_NEMO_Port.md) `NEMO_EULER` | 六种通量、一阶或 MUSCL 二阶、温度反演、组分源项和振动电子能交换、稳态或非定常、显式或隐式 | [氮气热浴](GPU_NEMO.md)、[激波管及压缩楔](GPU_AIR5.md)、对称、滑移、远场、超声速进出口、静压出口、平移周期 |
+| [非平衡层流](GPU_NEMO_Port.md) `NEMO_NAVIER_STOKES` | 双温导热、扩散、黏性应力、轴对称源项、显式或隐式 | 等温、热流、催化和 Maxwell 滑移。离化、部分催化及外部库有组合限制 |
 
 ### 低马赫数与 Roe 耗散
 
@@ -145,7 +149,7 @@ taskset -c 32-39 python3 TestCases/cuda_scaling.py build-gpu/SU2_CFD/src/SU2_CFD
 
 ### 固定时间步的非定常推进
 
-设置 `TIME_DOMAIN= YES`、正的 `TIME_STEP`、`UNST_CFL_NUMBER= 0` 和 `TIME_ITER`。可压缩 Euler 与层流支持 `TIME_MARCHING= TIME_STEPPING`。这两个模型及 SA、SST 还支持 `DUAL_TIME_STEPPING-1ST_ORDER` 和 `DUAL_TIME_STEPPING-2ND_ORDER`，用 `INNER_ITER` 指定每个物理步的最大伪迭代数。暂不支持从非定常重启场续算、随 CFL 变化的物理步长、不可压缩流及组分输运的非定常推进。
+常规可压缩 Euler 与层流支持 `TIME_MARCHING= TIME_STEPPING`。这两个模型及 SA、SST 还支持 `DUAL_TIME_STEPPING-1ST_ORDER` 和 `DUAL_TIME_STEPPING-2ND_ORDER`，用 `INNER_ITER` 指定每个物理步的最大伪迭代数。设置 `TIME_DOMAIN= YES`、正的 `TIME_STEP`、`UNST_CFL_NUMBER= 0` 和 `TIME_ITER`。这些常规模型暂不支持从非定常重启场续算或由 CFL 选定物理步长。NEMO 的时间推进与重启见 [NEMO GPU 支持范围](GPU_NEMO_Port.md)。
 
 [非定常 SST 示例](../QuickStart/rans_sst_unsteady_cuda.cfg)运行 5 个物理步，每步最多 4 次隐式伪迭代。BDF1 采用一层历史，BDF2 使用两层历史，与 SU2 CPU 相同，起始两层取相同初值。历史量驻留显存，仅在物理步完成后滚动。为兼容 SU2 时间平均及输出，一个物理步结束时回传一次全场，伪迭代仅回传统计量。非定常计算建议设置 `HISTORY_WRT_FREQ_INNER= 1`，按 `Time_Iter` 汇总该步的 `FlowIterTime(s)`。
 

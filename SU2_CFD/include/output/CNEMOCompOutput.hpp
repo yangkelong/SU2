@@ -37,6 +37,12 @@ class CVariable;
  */
 class CNEMOCompOutput final: public CFlowOutput {
 private:
+  bool traceIterations = false;
+  vector<string> primitiveLimiterKeys;  //!< Raw NEMO primitive order on the finest mesh.
+  vector<string> volumeResidualKeys;  //!< Conservative order, starting with all partial densities.
+  unsigned long volumeReferenceTime = 0;
+  unsigned short volumeReferenceMesh = MESH_0;
+  bool WriteVolumeOutput(CConfig* config, unsigned long iter, bool force, unsigned short file) override;
   TURB_MODEL turb_model;   /*!< \brief Kind of turbulence model */
   unsigned short nSpecies; /*!< \brief Number of species */
 public:

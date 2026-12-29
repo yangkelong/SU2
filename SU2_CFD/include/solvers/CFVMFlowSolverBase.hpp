@@ -36,6 +36,7 @@ template <class VariableType, ENUM_REGIME FlowRegime>
 class CFVMFlowSolverBase : public CSolver {
 #ifdef SU2_CUDA_FLOW
   friend class CEulerGPU;
+  friend class CNEMOGPU;
 #endif
  private:
   static void recursiveAssign() {}

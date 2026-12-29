@@ -229,7 +229,18 @@ if get_option('enable-normal')
     if mpi
       cuda_flow_args += ['-DSU2_CUDA_MPI', '-DMPICH_SKIP_MPICXX', '-DOMPI_SKIP_MPICXX']
     endif
-    cuda_flow_src = files('solvers/CEulerGPU.cpp', 'solvers/CEulerGPU.cu')
+    # Optional device eigensolver for the NEMO FGCRODR harmonic Ritz pencil.
+    cuda_ritz_dep = dependency('cuda', modules: ['cusolver'], required: false)
+    if cuda_ritz_dep.found() and cuda_ritz_dep.version().version_compare('>=12.8')
+      cuda_flow_deps += [cuda_ritz_dep]
+      cuda_flow_args += ['-DSU2_NEMO_CUSOLVER']
+    endif
+    cuda_flow_src = files('solvers/CEulerGPU.cpp', 'solvers/CEulerGPU.cu',
+                          'fluid/CNEMOGasTable.cpp', 'solvers/CNEMOGPU.cpp', 'solvers/CNEMOGPU.cu')
+    if get_option('enable-mpp')
+      cuda_flow_args += ['-DSU2_CUDA_MPP']
+      cuda_flow_src += files('fluid/CNEMOMutationTable.cpp')
+    endif
   endif
   su2_cfd_lib = static_library('SU2core',
                                su2_cfd_src, cuda_flow_src,

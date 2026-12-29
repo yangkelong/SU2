@@ -34,6 +34,9 @@ struct KrylovSystem {
   KrylovData* data;
   cudaStream_t stream;
   unsigned grid, stride;
+  // Optional [window][grid] scratch owned by this system, reused in stream order.
+  // Null selects the original atomic reduction, including for legacy callers.
+  double* partials = nullptr;
   double* column(unsigned i) const { return h + size_t(i) * stride; }
 };
 
@@ -41,9 +44,9 @@ namespace fgmres {
 
 constexpr unsigned threads = 256;
 
-/*--- Only the last stage of a block reduction needs an atomic operation.
- * The consumer runs in the next kernel on the same stream. ---*/
-__device__ inline void reduce(double sum, double* result) {
+/*--- Fixed warp tree, then one warp over the eight warp sums. Only thread 0
+ * consumes the result. All threads in the block must participate. ---*/
+__device__ inline double blockSum(double sum) {
   __shared__ double partial[threads / 32];
   const unsigned lane = threadIdx.x % 32;
   for (int offset = 16; offset; offset /= 2) sum += __shfl_down_sync(0xffffffffu, sum, offset);
@@ -52,25 +55,56 @@ __device__ inline void reduce(double sum, double* result) {
   if (threadIdx.x < 32) {
     sum = lane < threads / 32 ? partial[lane] : 0.0;
     for (int offset = 16; offset; offset /= 2) sum += __shfl_down_sync(0xffffffffu, sum, offset);
-    if (lane == 0) atomicAdd(result, sum);
   }
+  return sum;
+}
+
+__device__ inline void reduce(double sum, double* result, double* partials = nullptr) {
+  sum = blockSum(sum);
+  if (threadIdx.x == 0) {
+    if (partials)
+      partials[size_t(blockIdx.y) * gridDim.x + blockIdx.x] = sum;
+    else
+      atomicAdd(result, sum);
+  }
+}
+
+// One independent block per scalar. Neither producer completion order nor
+// scheduling of different rows can change the addition order. Never consume
+// stale partials when the solver has already stopped (also under graph replay).
+static __global__ void fold(const double* partials, unsigned count, double* result, const KrylovData* data) {
+  if (data->done) return;
+  const auto* row = partials + size_t(blockIdx.x) * count;
+  double sum = 0.0;
+  for (size_t i = threadIdx.x; i < count; i += threads) sum += row[i];
+  sum = blockSum(sum);
+  if (threadIdx.x == 0) result[blockIdx.x] = sum;
+}
+
+inline void finishReduction(const KrylovSystem& s, unsigned count, double* out) {
+  if (s.partials) fold<<<count, threads, 0, s.stream>>>(s.partials, s.grid, out, s.data);
 }
 
 /*--- Each row of the launch grid evaluates a distinct projection. ---*/
 static __global__ void dot(unsigned long size, const double* basis, const double* w, double* sums,
-                           const KrylovData* data) {
+                           const KrylovData* data, double* partials) {
   if (data->done) return;
   const auto* v = basis + blockIdx.y * size;
   double sum = 0.0;
-  for (unsigned long j = blockIdx.x * threads + threadIdx.x; j < size; j += gridDim.x * threads)
+  for (unsigned long j = size_t(blockIdx.x) * threads + threadIdx.x; j < size; j += size_t(gridDim.x) * threads)
     sum += v[j] * w[j];
-  reduce(sum, sums + blockIdx.y);
+  reduce(sum, sums + blockIdx.y, partials);
+}
+
+inline void dots(const KrylovSystem& s, unsigned count, const double* v, const double* w, double* out) {
+  dot<<<dim3(s.grid, count), threads, 0, s.stream>>>(s.size, v, w, out, s.data, s.partials);
+  finishReduction(s, count, out);
 }
 
 static __global__ void residual(size_t size, const double* rhs, const double* ax, double* r,
                                 const KrylovData* data) {
   if (data->done) return;
-  for (size_t j = blockIdx.x * threads + threadIdx.x; j < size; j += gridDim.x * threads)
+  for (size_t j = size_t(blockIdx.x) * threads + threadIdx.x; j < size; j += size_t(gridDim.x) * threads)
     r[j] = rhs[j] - ax[j];
 }
 
@@ -87,7 +121,7 @@ static __global__ void initialize(double tol, bool first, KrylovData* data) {
 
 static __global__ void normalize(unsigned long size, const double* input, double* output, const KrylovData* data) {
   if (data->done) return;
-  for (unsigned long j = blockIdx.x * threads + threadIdx.x; j < size; j += gridDim.x * threads)
+  for (unsigned long j = size_t(blockIdx.x) * threads + threadIdx.x; j < size; j += size_t(gridDim.x) * threads)
     output[j] = input[j] / data->norm;
 }
 
@@ -107,15 +141,15 @@ __device__ inline double combination(unsigned long size, unsigned long j, unsign
 /*--- Classical Gram-Schmidt. Accumulate the norm on the final pass only.
  * h[i][i+1] is disjoint from the dot products in h[i][0..i]. ---*/
 static __global__ void project(unsigned long size, unsigned i, const double* basis, double* w, const double* weights,
-                               bool last, double* norm2, KrylovData* data) {
+                               bool last, double* norm2, KrylovData* data, double* partials) {
   if (data->done) return;
   double sum = 0.0;
-  for (unsigned long j = blockIdx.x * threads + threadIdx.x; j < size; j += gridDim.x * threads) {
+  for (unsigned long j = size_t(blockIdx.x) * threads + threadIdx.x; j < size; j += size_t(gridDim.x) * threads) {
     const double value = combination(size, j, i + 1, basis, weights, w[j], true);
     w[j] = value;
     if (last) sum += value * value;
   }
-  if (last) reduce(sum, norm2);
+  if (last) reduce(sum, norm2, partials);
 }
 
 __device__ inline void rotate(double s, double c, double& x, double& y) {
@@ -174,7 +208,7 @@ static __global__ void backsolve(KrylovData* data, const double* h, unsigned str
 
 static __global__ void update(unsigned long size, const double* directions, double* increment, const KrylovData* data) {
   if (data->failed || !data->cycle) return;
-  for (unsigned long j = blockIdx.x * threads + threadIdx.x; j < size; j += gridDim.x * threads)
+  for (unsigned long j = size_t(blockIdx.x) * threads + threadIdx.x; j < size; j += size_t(gridDim.x) * threads)
     increment[j] = combination(size, j, data->cycle, directions, data->g, increment[j], false);
 }
 
@@ -216,7 +250,7 @@ void solveFGMRES(unsigned steps, unsigned window, double tol, bool check, Each e
       }
       gpuErrChk(cudaMemsetAsync(s.h, 0, size_t(length) * s.stride * sizeof(double), s.stream));
       auto* r = first ? s.rhs : s.basis;
-      fgmres::dot<<<s.grid, t, 0, s.stream>>>(s.size, r, r, &s.data->squared, s.data);
+      fgmres::dots(s, 1, r, r, &s.data->squared);
     });
     sum(1, [](KrylovSystem s) { return &s.data->squared; });
     each([&](KrylovSystem s) {
@@ -230,13 +264,16 @@ void solveFGMRES(unsigned steps, unsigned window, double tol, bool check, Each e
         auto field = [=](KrylovSystem s) { return pass ? s.data->correction : s.column(i); };
         each([&](KrylovSystem s) {
           auto* w = s.basis + (i + 1) * s.size;
-          fgmres::dot<<<dim3(s.grid, i + 1), t, 0, s.stream>>>(s.size, s.basis, w, field(s), s.data);
+          fgmres::dots(s, i + 1, s.basis, w, field(s));
         });
         sum(i + 1, field);
         each([&](KrylovSystem s) {
           auto* w = s.basis + (i + 1) * s.size;
-          fgmres::project<<<s.grid, t, 0, s.stream>>>(s.size, i, s.basis, w, field(s), pass + 1 == passes,
-                                                     s.column(i) + i + 1, s.data);
+          const bool last = pass + 1 == passes;
+          auto* norm2 = s.column(i) + i + 1;
+          fgmres::project<<<s.grid, t, 0, s.stream>>>(s.size, i, s.basis, w, field(s), last, norm2, s.data,
+                                                     s.partials);
+          if (last) fgmres::finishReduction(s, 1, norm2);
         });
       }
       sum(1, [=](KrylovSystem s) { return s.column(i) + i + 1; });
@@ -257,7 +294,7 @@ void solveFGMRES(unsigned steps, unsigned window, double tol, bool check, Each e
     apply(0, true);
     each([](KrylovSystem s) {
       fgmres::residual<<<s.grid, t, 0, s.stream>>>(s.size, s.rhs, s.basis, s.basis, s.data);
-      fgmres::dot<<<s.grid, t, 0, s.stream>>>(s.size, s.basis, s.basis, &s.data->squared, s.data);
+      fgmres::dots(s, 1, s.basis, s.basis, &s.data->squared);
     });
     sum(1, [](KrylovSystem s) { return &s.data->squared; });
     each([](KrylovSystem s) { fgmres::finishCheck<<<1, 1, 0, s.stream>>>(s.data); });

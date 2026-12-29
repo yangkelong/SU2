@@ -18,6 +18,8 @@ option('blas-name', type : 'string', value : 'openblas', description: 'name of t
 option('enable-pastix', type : 'boolean', value : false, description: 'enable PaStiX support')
 option('custom-mpi',  type : 'boolean', value : false, description: 'enable MPI assuming the compiler and/or env vars give the correct include dirs and linker args.')
 option('enable-tests',  type : 'boolean', value : false, description: 'compile Unit Tests')
+option('enable-nemo-gpu-tests', type : 'boolean', value : false, description: 'run the generated FP64 NEMO CPU/GPU matrix on one explicitly selected CUDA device')
+option('enable-nemo-wedge-tests', type : 'boolean', value : false, description: 'run long FP64 AIR-5 wedge regressions with SU2_CFD (requires enable-tests)')
 option('enable-mixedprec', type : 'boolean', value : false, description: 'use single precision floating point arithmetic for sparse algebra')
 option('enable-singleprec', type : 'boolean', value : false, description: 'use single precision floating point arithmetic for everything')
 option('extra-deps', type : 'string', value : '', description: 'comma-separated list of extra (custom) dependencies to add for compilation')

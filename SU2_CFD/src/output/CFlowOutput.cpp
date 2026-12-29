@@ -36,6 +36,9 @@
 #include "../../../Common/include/adt/CADTPointsOnlyClass.hpp"
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 #include "../../include/solvers/CSolver.hpp"
+#ifdef SU2_CUDA_FLOW
+#include "../../include/solvers/CNEMOEulerSolver.hpp"
+#endif
 #include "../../include/variables/CPrimitiveIndices.hpp"
 #include "../../include/fluid/CCoolProp.hpp"
 
@@ -192,9 +195,14 @@ void CFlowOutput::SetAnalyzeSurface(const CSolver* const*solver, const CGeometry
   su2double  Tot_SecondOverUniformity      = 0.0;
   vector<su2double> Tot_Surface_Species(nSpecies,0.0);
 
-  /*--- Compute the numerical fan face Mach number, and the total area of the inflow ---*/
-
-  for (iMarker = 0; iMarker < nMarker; iMarker++) {
+  /*--- Resident NEMO already integrated owned vertices of the active level.
+   *    Keep the ordinary CPU loop for initial output and all other solvers. ---*/
+  bool deviceSums = false;
+#ifdef SU2_CUDA_FLOW
+  const auto* nemo = nMarker_Analyze ? dynamic_cast<const CNEMOEulerSolver*>(solver[FLOW_SOL]) : nullptr;
+  deviceSums = nemo && nemo->GetSurfaceIntegrals().size() == nMarker_Analyze;
+#endif
+  for (iMarker = 0; !deviceSums && iMarker < nMarker; iMarker++) {
 
     if (config->GetMarker_All_Analyze(iMarker) == YES) {
 
@@ -323,9 +331,28 @@ void CFlowOutput::SetAnalyzeSurface(const CSolver* const*solver, const CGeometry
 
   vector<su2double> Surface_MomentumDistortion_Total (nMarker_Analyze,0.0);
 
-  /*--- Compute the numerical fan face Mach number, mach number, temperature and the total area ---*/
-
-  for (iMarker = 0; iMarker < nMarker; iMarker++) {
+#ifdef SU2_CUDA_FLOW
+  if (deviceSums) {
+    using S = su2gpu::nemo::SurfaceIntegral;
+    for (unsigned m = 0; m < nMarker_Analyze; ++m) {
+      const auto& v = nemo->GetSurfaceIntegrals()[m].data;
+      Surface_Area_Local[m] = v[S::area];
+      Surface_MassFlow_Local[m] = v[S::mass];
+      Surface_MassFlow_Abs_Local[m] = v[S::absMass];
+      Surface_Mach_Local[m] = v[S::mach];
+      Surface_Temperature_Local[m] = v[S::temperature];
+      Surface_Density_Local[m] = v[S::density];
+      Surface_Enthalpy_Local[m] = v[S::enthalpy];
+      Surface_NormalVelocity_Local[m] = v[S::normal];
+      Surface_StreamVelocity2_Local[m] = v[S::stream2];
+      Surface_TransvVelocity2_Local[m] = v[S::transverse2];
+      Surface_Pressure_Local[m] = v[S::pressure];
+      Surface_TotalTemperature_Local[m] = v[S::totalT];
+      Surface_TotalPressure_Local[m] = v[S::totalP];
+    }
+  }
+#endif
+  for (iMarker = 0; !deviceSums && iMarker < nMarker; iMarker++) {
 
     if (config->GetMarker_All_Analyze(iMarker) == YES)  {
 

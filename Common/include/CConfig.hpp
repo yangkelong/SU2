@@ -598,11 +598,15 @@ private:
 
   bool MUSCL,              /*!< \brief MUSCL scheme (for the runtime eq. system). */
   MUSCL_Flow,              /*!< \brief MUSCL scheme for the flow equations.*/
+  NEMO_MUSCL_Positivity,   /*!< \brief Limit NEMO partial densities during MUSCL reconstruction. */
   MUSCL_Turb,              /*!< \brief MUSCL scheme for the turbulence equations.*/
   MUSCL_Heat,              /*!< \brief MUSCL scheme for the (fvm) heat equation.*/
   MUSCL_AdjFlow,           /*!< \brief MUSCL scheme for the adj flow equations.*/
   MUSCL_AdjTurb,           /*!< \brief MUSCL scheme for the adj turbulence equations.*/
   MUSCL_Species;           /*!< \brief MUSCL scheme for the species equations.*/
+  bool NEMO_MUSCL_Pressure_Jacobian;  /*!< \brief Evaluate dP/dU on reconstructed NEMO states. */
+  bool NEMO_Legacy_Species_Gradient;  /*!< \brief Reapply the density conversion to Green-Gauss species gradients. */
+  bool NEMO_Legacy_MPP_Wall_Enthalpy; /*!< \brief Reproduce the historical Mutation++ catalytic wall state. */
   su2double MUSCL_Kappa,   /*!< \brief Blending coefficient for U-MUSCL scheme (for the runtime eq. system). */
   MUSCL_Kappa_Flow,        /*!< \brief Blending coefficient for U-MUSCL scheme for the flow equations.*/
   MUSCL_Kappa_Turb,        /*!< \brief Blending coefficient for U-MUSCL scheme for the turbulence equations.*/
@@ -4859,6 +4863,22 @@ public:
    * \return MUSCL scheme.
    */
   bool GetMUSCL_Flow(void) const { return MUSCL_Flow; }
+
+  /*! \brief Apply the NEMO positivity limiter to reconstructed partial densities. */
+  bool GetNEMO_MUSCL_Positivity() const { return NEMO_MUSCL_Positivity; }
+
+  /*! \brief Restore pressure derivatives in the implicit NEMO face blocks. */
+  bool GetNEMO_MUSCL_Pressure_Jacobian() const { return NEMO_MUSCL_Pressure_Jacobian; }
+
+  /*! \brief NEMO viscous GG differentiates mass fractions, LS differentiates partial densities. */
+  bool GetNEMOUseMassFractionGradient() const {
+    return Kind_Gradient_Method == GREEN_GAUSS && !NEMO_Legacy_Species_Gradient;
+  }
+
+  /*! \brief Use node-local Mutation++ enthalpies for catalytic wall residuals and snapshots. */
+  bool GetNEMOLocalMPPWallEnthalpy() const {
+    return Kind_FluidModel == MUTATIONPP && !NEMO_Legacy_MPP_Wall_Enthalpy;
+  }
 
   /*!
    * \brief Get if the upwind scheme used MUSCL or not.

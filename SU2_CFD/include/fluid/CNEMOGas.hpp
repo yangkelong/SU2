@@ -206,6 +206,9 @@ public:
    */
   void ComputedPdU(const su2double *V, const vector<su2double>& val_eves, su2double *val_dPdU);
 
+  /*! \brief Evaluate dP/dU at a single Roe, MSW or central face state. */
+  void ComputeFacePressureDerivatives(const su2double* V, su2double* dPdU);
+
   /*!
    * \brief Compute derivative of temperature w.r.t. conservative variables.
    */

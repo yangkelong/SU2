@@ -26,6 +26,9 @@
  */
 
 #include "../../include/integration/CMultiGridIntegration.hpp"
+#ifdef SU2_CUDA_FLOW
+#include "../../include/solvers/CNEMOGPU.hpp"
+#endif
 #include "../../../Common/include/parallelization/omp_structure.hpp"
 #include "../../../Common/include/toolboxes/printing_toolbox.hpp"
 #include <algorithm>
@@ -195,6 +198,19 @@ void CMultiGridIntegration::SetCoarseGridCFL(CGeometry ****geometry, CSolver ***
   END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
   /*--- Propagate the ramped CFL to every point of the finest grid. ---*/
+#ifdef SU2_CUDA_FLOW
+  if (nemo) {
+    // The finest-level ramp is deliberately absent from config.GetCFL(0).
+    if (mesh0_ramp_window) nemo->SetStartupCFL(sol_f->GetAvg_CFL_Local());
+    for (unsigned short lvl = 1; lvl <= nMGLevels; ++lvl) {
+      const double value = config[iZone]->GetCFL(lvl);
+      solver_container[iZone][iInst][lvl][Solver_Position]->SetCFL_Local_Stats(value);
+      if (FinestMesh || mesh0_ramp_window) nemo->Level(lvl).SetStartupCFL(value);
+    }
+    return;
+  }
+#endif
+
   if (mesh0_ramp_window) {
     CGeometry* geo_f = geometry[iZone][iInst][MESH_0];
     const passivedouble cfl_mesh0 = SU2_TYPE::GetValue(sol_f->GetAvg_CFL_Local());
@@ -240,6 +256,22 @@ void CMultiGridIntegration::SetCoarseGridCFL(CGeometry ****geometry, CSolver ***
   }
 }
 
+#ifdef SU2_CUDA_FLOW
+void CMultiGridIntegration::NEMOIteration(CNEMOGPU& gpu, CGeometry**** geometry, CSolver***** solver,
+                                          CNumerics****** numerics, CConfig** config,
+                                          unsigned short zone, unsigned short instance) {
+  config[zone]->SetGlobalParam(config[zone]->GetKind_Solver(), RUNTIME_FLOW_SYS);
+  nemo = &gpu;
+  try {
+    MultiGrid_Iteration(geometry, solver, numerics, config, RUNTIME_FLOW_SYS, zone, instance);
+  } catch (const std::exception& error) {
+    nemo = nullptr;
+    SU2_MPI::Error(error.what(), CURRENT_FUNCTION);
+  }
+  nemo = nullptr;
+}
+#endif
+
 void CMultiGridIntegration::MultiGrid_Iteration(CGeometry ****geometry,
                                                 CSolver *****solver_container,
                                                 CNumerics ******numerics_container,
@@ -282,7 +314,7 @@ void CMultiGridIntegration::MultiGrid_Iteration(CGeometry ****geometry,
 
   /*--- Start an OpenMP parallel region covering the entire MG iteration, if the solver supports it. ---*/
 
-  SU2_OMP_PARALLEL_(if(solver_container[iZone][iInst][MESH_0][Solver_Position]->GetHasHybridParallel()))
+  SU2_OMP_PARALLEL_(if(!nemo && solver_container[iZone][iInst][MESH_0][Solver_Position]->GetHasHybridParallel()))
   {
 
   su2double monitor = 1.0;
@@ -338,12 +370,19 @@ void CMultiGridIntegration::MultiGrid_Iteration(CGeometry ****geometry,
 
   if (Convergence_FullMG && direct && (RunTime_EqSystem == RUNTIME_FLOW_SYS)) {
 
-    SetProlongated_Solution(RunTime_EqSystem,
-                            solver_container[iZone][iInst][FinestMesh-1][Solver_Position],
-                            solver_container[iZone][iInst][FinestMesh][Solver_Position],
-                            geometry[iZone][iInst][FinestMesh-1],
-                            geometry[iZone][iInst][FinestMesh],
-                            config[iZone]);
+#ifdef SU2_CUDA_FLOW
+    if (nemo) {
+      nemo->Promote(FinestMesh);
+    } else
+#endif
+    {
+      SetProlongated_Solution(RunTime_EqSystem,
+                              solver_container[iZone][iInst][FinestMesh-1][Solver_Position],
+                              solver_container[iZone][iInst][FinestMesh][Solver_Position],
+                              geometry[iZone][iInst][FinestMesh-1],
+                              geometry[iZone][iInst][FinestMesh],
+                              config[iZone]);
+    }
 
     /*--- The scalar equations only restrict downward, so hand the new level their solution too,
      *    otherwise they restart from their initial condition at every promotion. ---*/
@@ -451,18 +490,25 @@ void CMultiGridIntegration::MultiGrid_Iteration(CGeometry ****geometry,
         geometry[iZone][iInst][FinestMesh], config[iZone], true);
   }
 
-  /*--- Computes primitive variables and gradients in the finest mesh (useful for the next solver (turbulence) and output ---*/
+#ifdef SU2_CUDA_FLOW
+  if (nemo) {
+    nemo->FinishCycle(FinestMesh, mg_ramp_mesh0_active);
+  } else
+#endif
+  {
+    /*--- Computes primitive variables and gradients in the finest mesh (useful for the next solver (turbulence) and output ---*/
 
-  solver_container[iZone][iInst][MESH_0][Solver_Position]->Preprocessing(geometry[iZone][iInst][MESH_0],
-                                                                         solver_container[iZone][iInst][MESH_0],
-                                                                         config[iZone], MESH_0, NO_RK_ITER,
-                                                                         RunTime_EqSystem, true);
+    solver_container[iZone][iInst][MESH_0][Solver_Position]->Preprocessing(geometry[iZone][iInst][MESH_0],
+                                                                           solver_container[iZone][iInst][MESH_0],
+                                                                           config[iZone], MESH_0, NO_RK_ITER,
+                                                                           RunTime_EqSystem, true);
 
-  /*--- Compute non-dimensional parameters and the convergence monitor ---*/
+    /*--- Compute non-dimensional parameters and the convergence monitor ---*/
 
-  NonDimensional_Parameters(geometry[iZone][iInst], solver_container[iZone][iInst],
-                            numerics_container[iZone][iInst], config[iZone],
-                            FinestMesh, RunTime_EqSystem, &monitor);
+    NonDimensional_Parameters(geometry[iZone][iInst], solver_container[iZone][iInst],
+                              numerics_container[iZone][iInst], config[iZone],
+                              FinestMesh, RunTime_EqSystem, &monitor);
+  }
 
   /*--- Adapt the damping factors, only meaningful when MG_SMOOTH_EARLY_EXIT= YES. ---*/
   const auto& mgOptsZone = config[iZone]->GetMGOptions();
@@ -615,42 +661,50 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
     CSolver* solver_coarse = solver_container_coarse[Solver_Position];
     CNumerics** numerics_coarse = numerics_container[iZone][iInst][iMesh+1][Solver_Position];
 
-    /*--- Temporarily disable implicit integration, for what follows we do not need the Jacobian. ---*/
-
-    if (implicit) {
-      SU2_OMP_SAFE_GLOBAL_ACCESS(config->SetKind_TimeIntScheme(EULER_EXPLICIT);)
-    }
-
-    /*--- Compute $r_k = P_k + F_k(u_k)$ ---*/
-
-    solver_fine->Preprocessing(geometry_fine, solver_container_fine, config, iMesh, NO_RK_ITER, RunTime_EqSystem, false);
-
-    Space_Integration(geometry_fine, solver_container_fine, numerics_fine, config, iMesh, NO_RK_ITER, RunTime_EqSystem);
-
-    /*--- LinSysRes = R(u_N) here, before tau is added by SetResidual_Term. ---*/
-    BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+#ifdef SU2_CUDA_FLOW
+    if (nemo) {
       lastPreSmoothRMS[iMesh][1] = ComputeLinSysResRMS(solver_fine);
-    }
-    END_SU2_OMP_SAFE_GLOBAL_ACCESS
+      nemo->Restrict(iMesh);
+    } else
+#endif
+    {
+      /*--- Temporarily disable implicit integration, for what follows we do not need the Jacobian. ---*/
 
-    SetResidual_Term(geometry_fine, solver_fine);
+      if (implicit) {
+        SU2_OMP_SAFE_GLOBAL_ACCESS(config->SetKind_TimeIntScheme(EULER_EXPLICIT);)
+      }
 
-    /*--- Compute $r_(k+1) = F_(k+1)(I^(k+1)_k u_k)$ ---*/
+      /*--- Compute $r_k = P_k + F_k(u_k)$ ---*/
 
-    SetRestricted_Solution(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
+      solver_fine->Preprocessing(geometry_fine, solver_container_fine, config, iMesh, NO_RK_ITER, RunTime_EqSystem, false);
 
-    solver_coarse->Preprocessing(geometry_coarse, solver_container_coarse, config, iMesh+1, NO_RK_ITER, RunTime_EqSystem, false);
+      Space_Integration(geometry_fine, solver_container_fine, numerics_fine, config, iMesh, NO_RK_ITER, RunTime_EqSystem);
 
-    Space_Integration(geometry_coarse, solver_container_coarse, numerics_coarse, config, iMesh+1, NO_RK_ITER, RunTime_EqSystem);
+      /*--- LinSysRes = R(u_N) here, before tau is added by SetResidual_Term. ---*/
+      BEGIN_SU2_OMP_SAFE_GLOBAL_ACCESS {
+        lastPreSmoothRMS[iMesh][1] = ComputeLinSysResRMS(solver_fine);
+      }
+      END_SU2_OMP_SAFE_GLOBAL_ACCESS
 
-    /*--- Compute $P_(k+1) = I^(k+1)_k(r_k) - r_(k+1) ---*/
+      SetResidual_Term(geometry_fine, solver_fine);
 
-    SetForcing_Term(solver_fine, solver_coarse, geometry_fine, geometry_coarse, config, iMesh+1);
+      /*--- Compute $r_(k+1) = F_(k+1)(I^(k+1)_k u_k)$ ---*/
 
-    /*--- Restore the time integration settings. ---*/
+      SetRestricted_Solution(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
 
-    if (implicit) {
-      SU2_OMP_SAFE_GLOBAL_ACCESS(config->SetKind_TimeIntScheme(EULER_IMPLICIT);)
+      solver_coarse->Preprocessing(geometry_coarse, solver_container_coarse, config, iMesh+1, NO_RK_ITER, RunTime_EqSystem, false);
+
+      Space_Integration(geometry_coarse, solver_container_coarse, numerics_coarse, config, iMesh+1, NO_RK_ITER, RunTime_EqSystem);
+
+      /*--- Compute $P_(k+1) = I^(k+1)_k(r_k) - r_(k+1) ---*/
+
+      SetForcing_Term(solver_fine, solver_coarse, geometry_fine, geometry_coarse, config, iMesh+1);
+
+      /*--- Restore the time integration settings. ---*/
+
+      if (implicit) {
+        SU2_OMP_SAFE_GLOBAL_ACCESS(config->SetKind_TimeIntScheme(EULER_IMPLICIT);)
+      }
     }
 
     /*--- Recursive call to MultiGrid_Cycle (this routine). ---*/
@@ -670,12 +724,19 @@ void CMultiGridIntegration::MultiGrid_Cycle(CGeometry ****geometry,
     /*--- Compute prolongated solution, and smooth the correction $u^(new)_k = u_k +
           Smooth(I^k_(k+1)(u_(k+1)-I^(k+1)_k u_k))$ ---*/
 
-    GetProlongated_Correction(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
+#ifdef SU2_CUDA_FLOW
+    if (nemo) {
+      lastCorrecSmoothRMS[iMesh][1] = nemo->Correct(iMesh);
+    } else
+#endif
+    {
+      GetProlongated_Correction(RunTime_EqSystem, solver_fine, solver_coarse, geometry_fine, geometry_coarse, config);
 
-    const auto& mgOpts = config->GetMGOptions();
-    SmoothProlongated_Correction(RunTime_EqSystem, solver_fine, geometry_fine, mgOpts.MG_CorrecSmooth[iMesh], mgOpts.MG_Smooth_Coeff, config, iMesh);
+      const auto& mgOpts = config->GetMGOptions();
+      SmoothProlongated_Correction(RunTime_EqSystem, solver_fine, geometry_fine, mgOpts.MG_CorrecSmooth[iMesh], mgOpts.MG_Smooth_Coeff, config, iMesh);
 
-    SetProlongated_Correction(solver_fine, geometry_fine, config, iMesh);
+      SetProlongated_Correction(solver_fine, geometry_fine, config, iMesh);
+    }
 
     /*--- Solution post-smoothing in the prolongated grid. ---*/
 
@@ -750,23 +811,30 @@ void CMultiGridIntegration::PreSmoothing(unsigned short RunTime_EqSystem,
     for (unsigned short iRKStep = 0; iRKStep < iRKLimit; iRKStep++) {
 
       /*--- Send-Receive boundary conditions, and preprocessing ---*/
-      solver_fine->Preprocessing(geometry_fine, solver_container_fine, config, iMesh, iRKStep, RunTime_EqSystem, false);
+#ifdef SU2_CUDA_FLOW
+      if (nemo) {
+        nemo->Level(iMesh).Step(iRKStep);
+      } else
+#endif
+      {
+        solver_fine->Preprocessing(geometry_fine, solver_container_fine, config, iMesh, iRKStep, RunTime_EqSystem, false);
 
-      if (iRKStep == 0) {
+        if (iRKStep == 0) {
 
-        /*--- Set the old solution ---*/
-        solver_fine->Set_OldSolution();
+          /*--- Set the old solution ---*/
+          solver_fine->Set_OldSolution();
 
-        if (classical_rk4) solver_fine->Set_NewSolution();
-        solver_fine->SetTime_Step(geometry_fine, solver_container_fine, config, iMesh, timeIter);
-        Adjoint_Setup(geometry, solver_container, config_container, RunTime_EqSystem, timeIter, iZone);
+          if (classical_rk4) solver_fine->Set_NewSolution();
+          solver_fine->SetTime_Step(geometry_fine, solver_container_fine, config, iMesh, timeIter);
+          Adjoint_Setup(geometry, solver_container, config_container, RunTime_EqSystem, timeIter, iZone);
+        }
+
+        /*--- Space integration ---*/
+        Space_Integration(geometry_fine, solver_container_fine, numerics_fine, config, iMesh, iRKStep, RunTime_EqSystem);
+
+        /*--- Time integration, update solution using the old solution plus the solution increment ---*/
+        Time_Integration(geometry_fine, solver_container_fine, config, iRKStep, RunTime_EqSystem);
       }
-
-      /*--- Space integration ---*/
-      Space_Integration(geometry_fine, solver_container_fine, numerics_fine, config, iMesh, iRKStep, RunTime_EqSystem);
-
-      /*--- Time integration, update solution using the old solution plus the solution increment ---*/
-      Time_Integration(geometry_fine, solver_container_fine, config, iRKStep, RunTime_EqSystem);
 
       /*--- At iRKStep==0 LinSysRes = R(u_k). ---*/
       if (iRKStep == 0 && need_initial_rms) {
@@ -825,21 +893,28 @@ void CMultiGridIntegration::PostSmoothing(unsigned short RunTime_EqSystem,
   for (unsigned short iPostSmooth = 0; iPostSmooth < nPostSmooth; iPostSmooth++) {
 
     for (unsigned short iRKStep = 0; iRKStep < iRKLimit; iRKStep++) {
-      solver_fine->Preprocessing(geometry_fine, solver_container_fine, config, iMesh, iRKStep, RunTime_EqSystem, false);
-      if (iRKStep == 0) {
+#ifdef SU2_CUDA_FLOW
+      if (nemo) {
+        nemo->Level(iMesh).Step(iRKStep);
+      } else
+#endif
+      {
+        solver_fine->Preprocessing(geometry_fine, solver_container_fine, config, iMesh, iRKStep, RunTime_EqSystem, false);
+        if (iRKStep == 0) {
 
-        /*--- Set the old solution ---*/
-        solver_fine->Set_OldSolution();
+          /*--- Set the old solution ---*/
+          solver_fine->Set_OldSolution();
 
-        if (classical_rk4) solver_fine->Set_NewSolution();
-        solver_fine->SetTime_Step(geometry_fine, solver_container_fine, config, iMesh, timeIter);
+          if (classical_rk4) solver_fine->Set_NewSolution();
+          solver_fine->SetTime_Step(geometry_fine, solver_container_fine, config, iMesh, timeIter);
+        }
+
+        /*--- Space integration ---*/
+        Space_Integration(geometry_fine, solver_container_fine, numerics_fine, config, iMesh, iRKStep, RunTime_EqSystem);
+
+        /*--- Time integration, update solution using the old solution plus the solution increment ---*/
+        Time_Integration(geometry_fine, solver_container_fine, config, iRKStep, RunTime_EqSystem);
       }
-
-      /*--- Space integration ---*/
-      Space_Integration(geometry_fine, solver_container_fine, numerics_fine, config, iMesh, iRKStep, RunTime_EqSystem);
-
-      /*--- Time integration, update solution using the old solution plus the solution increment ---*/
-      Time_Integration(geometry_fine, solver_container_fine, config, iRKStep, RunTime_EqSystem);
 
       /*--- At iRKStep==0 LinSysRes = R(u_k) ---*/
       if (iRKStep == 0 && need_per_step_rms) {

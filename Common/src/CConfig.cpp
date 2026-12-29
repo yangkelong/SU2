@@ -2181,6 +2181,10 @@ void CConfig::SetConfig_Options() {
 
   /*!\brief MUSCL_FLOW \n DESCRIPTION: Check if the MUSCL scheme should be used \ingroup Config*/
   addBoolOption("MUSCL_FLOW", MUSCL_Flow, true);
+  addBoolOption("NEMO_MUSCL_POSITIVITY", NEMO_MUSCL_Positivity, false);
+  addBoolOption("NEMO_MUSCL_PRESSURE_JACOBIAN", NEMO_MUSCL_Pressure_Jacobian, false);
+  addBoolOption("NEMO_LEGACY_SPECIES_GRADIENT", NEMO_Legacy_Species_Gradient, false);
+  addBoolOption("NEMO_LEGACY_MPP_WALL_ENTHALPY", NEMO_Legacy_MPP_Wall_Enthalpy, false);
   /*!\brief MUSCL_KAPPA_FLOW \n DESCRIPTION: Blending coefficient for the U-MUSCL scheme \ingroup Config*/
   addDoubleOption("MUSCL_KAPPA_FLOW", MUSCL_Kappa_Flow, 0.0);
   /*!\brief RAMP_MUSCL \n DESCRIPTION: Enable ramping of the MUSCL scheme from 1st to 2nd order using specified method*/
@@ -3719,19 +3723,26 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
 #endif
     if (!Enable_Cuda) SU2_MPI::Error("CUDA_FLOW requires ENABLE_CUDA= YES.", CURRENT_FUNCTION);
     const bool supported = Kind_Solver == MAIN_SOLVER::EULER || Kind_Solver == MAIN_SOLVER::NAVIER_STOKES ||
-                           Kind_Solver == MAIN_SOLVER::RANS || Kind_Solver == MAIN_SOLVER::INC_EULER;
+                           Kind_Solver == MAIN_SOLVER::RANS || Kind_Solver == MAIN_SOLVER::INC_EULER ||
+                           Kind_Solver == MAIN_SOLVER::NEMO_EULER || Kind_Solver == MAIN_SOLVER::NEMO_NAVIER_STOKES;
     if (Kind_Species_Model != SPECIES_MODEL::NONE && MUSCL_Species)
       SU2_MPI::Error("CUDA_FLOW requires first-order species transport.", CURRENT_FUNCTION);
     const bool dual = TimeMarching == TIME_MARCHING::DT_STEPPING_1ST || TimeMarching == TIME_MARCHING::DT_STEPPING_2ND;
     const bool marching = TimeMarching == TIME_MARCHING::TIME_STEPPING;
+    if (nemo && nWall_Catalytic && Supercatalytic_Wall && nSpecies_Cat_Wall != nSpecies)
+      SU2_MPI::Error("CUDA NEMO requires one SUPERCATALYTIC_WALL_COMPOSITION value per species.", CURRENT_FUNCTION);
+    if (nemo && nMarker_Supersonic_Inlet && nSpecies_inlet != nSpecies)
+      SU2_MPI::Error("CUDA NEMO requires INLET_GAS_COMPOSITION for each gas species.", CURRENT_FUNCTION);
     if (Time_Domain && ((!dual && !marching) || Kind_Solver == MAIN_SOLVER::INC_EULER ||
-                        Kind_Species_Model != SPECIES_MODEL::NONE || Restart || Unst_CFL != 0 || !(Time_Step > 0) ||
+                        Kind_Species_Model != SPECIES_MODEL::NONE || (Restart && !nemo) ||
+                        (Unst_CFL != 0 && (!nemo || !(Unst_CFL > 0))) || (Unst_CFL == 0 && !(Time_Step > 0)) ||
                         (marching && Kind_Solver == MAIN_SOLVER::RANS)))
-      SU2_MPI::Error("Unsteady CUDA_FLOW needs fixed TIME_STEP, UNST_CFL_NUMBER=0 and compressible flow without "
-                     "restart or species. RANS requires dual time stepping.", CURRENT_FUNCTION);
+      SU2_MPI::Error("Unsteady CUDA_FLOW needs a positive TIME_STEP or, for NEMO, positive UNST_CFL_NUMBER, "
+                     "and compressible flow without passive species. Restart is limited to NEMO. "
+                     "RANS requires dual time stepping.", CURRENT_FUNCTION);
     if (val_software != SU2_COMPONENT::SU2_CFD || !supported || Multizone_Problem ||
         (!Time_Domain && TimeMarching != TIME_MARCHING::STEADY) || ContinuousAdjoint || DiscreteAdjoint) {
-      SU2_MPI::Error("CUDA_FLOW requires a single-zone, direct EULER, INC_EULER, NAVIER_STOKES or RANS case.", CURRENT_FUNCTION);
+      SU2_MPI::Error("CUDA_FLOW requires a single-zone, direct EULER, INC_EULER, NAVIER_STOKES, RANS, NEMO_EULER or NEMO_NAVIER_STOKES case.", CURRENT_FUNCTION);
     }
   }
 
@@ -4045,6 +4056,17 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
       MUSCL_AdjFlow = false;
     }
   }
+
+  if (NEMO_MUSCL_Pressure_Jacobian &&
+      (!nemo || Kind_FluidModel != SU2_NONEQ || !MUSCL_Flow || Kind_ConvNumScheme_Flow != SPACE_UPWIND ||
+       Kind_TimeIntScheme_Flow != EULER_IMPLICIT))
+    SU2_MPI::Error("NEMO_MUSCL_PRESSURE_JACOBIAN requires implicit SU2_NONEQ and an upwind MUSCL flux.",
+                   CURRENT_FUNCTION);
+
+  if (NEMO_MUSCL_Positivity &&
+      (!nemo || !noneq_gas || !MUSCL_Flow || Kind_ConvNumScheme_Flow != SPACE_UPWIND || !nSpecies))
+    SU2_MPI::Error("NEMO_MUSCL_POSITIVITY requires a NEMO gas, an upwind flux and MUSCL_FLOW= YES.",
+                   CURRENT_FUNCTION);
 
   if (!MUSCL_Flow || (Kind_ConvNumScheme_Flow == SPACE_CENTERED)) Kind_SlopeLimit_Flow = LIMITER::NONE;
   if (!MUSCL_AdjFlow || (Kind_ConvNumScheme_AdjFlow == SPACE_CENTERED)) Kind_SlopeLimit_AdjFlow = LIMITER::NONE;

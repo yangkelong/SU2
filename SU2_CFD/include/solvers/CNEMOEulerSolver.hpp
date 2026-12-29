@@ -29,6 +29,9 @@
 
 #include "../variables/CNEMOEulerVariable.hpp"
 #include "../fluid/CNEMOGas.hpp"
+#ifdef SU2_CUDA_FLOW
+#include "../output/CNEMOSurface.hpp"
+#endif
 #include "CFVMFlowSolverBase.hpp"
 
 /*!
@@ -58,6 +61,10 @@ protected:
 
   CNEMOGas  *FluidModel;          /*!< \brief fluid model used in the solver */
 
+#ifdef SU2_CUDA_FLOW
+  friend class CNEMOGPU;
+  std::vector<su2gpu::nemo::SurfaceIntegral> surfaceIntegrals;
+#endif
   CNEMOEulerVariable* node_infty = nullptr;
 
   /*!
@@ -88,6 +95,9 @@ protected:
   void SetReferenceValues(const CConfig& config) final;
 
 public:
+#ifdef SU2_CUDA_FLOW
+  const auto& GetSurfaceIntegrals() const { return surfaceIntegrals; }
+#endif
   CNEMOEulerSolver() = delete;
 
   /*!
@@ -142,11 +152,12 @@ public:
    * \param[out] d*dU - reconstructed secondaryvariables.
    * \param[out] val_eves - reconstructed eve per species.
    * \param[out] val_cvves - reconstructed cvve per species.
+   * \param[in] pressureJacobian - evaluate the pressure derivatives for the implicit flux.
    * \param[out] Gamma - reconstructed gamma.
    */
   static su2double ComputeConsistentExtrapolation(CNEMOGas *fluidmodel, unsigned short nSpecies, su2double *V,
                                                   su2double* dPdU, su2double* dTdU, su2double* dTvedU,
-                                                  su2double* val_eves, su2double* val_cvves);
+                                                  su2double* val_eves, su2double* val_cvves, bool pressureJacobian = false);
   /*!
    * \brief Source term integration.
    * \param[in] geometry - Geometrical definition of the problem.

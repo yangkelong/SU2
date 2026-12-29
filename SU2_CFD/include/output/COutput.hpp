@@ -29,6 +29,7 @@
 
 #include <fstream>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <iomanip>
@@ -67,6 +68,9 @@ using namespace std;
  */
 class COutput {
 protected:
+  // Resident solvers defer host materialization until an output actually
+  // consumes the fields. A weak capture avoids extending solver lifetimes.
+  std::function<void()> prepareVolumeSnapshot;
   friend class CHeatOutput;
   friend class CAdjHeatOutput;
 
@@ -350,6 +354,8 @@ public:
    * \brief Constructor of the class.
    */
   COutput(const CConfig *config, unsigned short nDim, bool femOutput);
+
+  void SetVolumeSnapshotProvider(std::function<void()> provider) { prepareVolumeSnapshot = std::move(provider); }
 
   /*!
    * \brief Preprocess the volume output by setting the requested volume output fields.

@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include "../gradients/computeGradientsGreenGauss.hpp"
 #include "../gradients/computeGradientsLeastSquares.hpp"
 #include "../limiters/computeLimiters.hpp"
@@ -629,6 +630,18 @@ void CFVMFlowSolverBase<V, R>::ImplicitEuler_Iteration(CGeometry *geometry, CSol
     LinSysSol.SetBlock_Zero(iPoint);
   }
   END_SU2_OMP_FOR
+
+#ifdef HAVE_MPI
+  // Identity skips the preconditioner (and its halo exchange). The first
+  // Krylov vector is scaled directly from the RHS when x0 is zero. Publish
+  // its owned entries before SpMV, just as for the later Krylov vectors.
+  const auto prec = config->GetKind_Linear_Solver_Prec();
+  if (config->GetNEMOProblem() && SU2_MPI::GetSize() > 1 && (prec == IDENTITY || prec == Q_IDENTITY)) {
+    SU2_OMP_BARRIER
+    CSysMatrixComms::Initiate(LinSysRes, geometry, config);
+    CSysMatrixComms::Complete(LinSysRes, geometry, config);
+  }
+#endif
 
   auto iter = System.Solve(Jacobian, LinSysRes, LinSysSol, geometry, config);
 
@@ -2683,11 +2696,14 @@ void CFVMFlowSolverBase<V, FlowRegime>::Friction_Forces(const CGeometry* geometr
           const auto& hs = nodes->GetEnthalpys(iPoint);
           const su2double rho = PrimVar[prim_idx.Density()];
 
+          const bool massFractionGradient = config->GetNEMOUseMassFractionGradient();
           su2double sumJhs = 0.0;
           for (auto iSpecies = 0u; iSpecies < nSpecies; iSpecies++) {
             for (auto iDim = 0u; iDim < nDim; iDim++) {
-              su2double dYdn = 1.0/rho*(Grad_PrimVar[iSpecies][iDim] - PrimVar[iSpecies]*Grad_PrimVar[prim_idx.Density()][iDim]/rho);
-              sumJhs += rho*Ds[iSpecies]*hs[iSpecies]*dYdn*UnitNormal[iDim];
+              su2double dY = Grad_PrimVar[iSpecies][iDim];
+              if (!massFractionGradient)
+                dY = 1.0/rho*(dY - PrimVar[iSpecies]*Grad_PrimVar[prim_idx.Density()][iDim]/rho);
+              sumJhs += rho*Ds[iSpecies]*hs[iSpecies]*dY*UnitNormal[iDim];
             }
           }
           /*--- Surface energy balance: mass diffusion ---*/
@@ -2973,7 +2989,14 @@ void CFVMFlowSolverBase<V, FlowRegime>::ComputeAxisymmetricAuxGradients(CGeometr
 template <class V, ENUM_REGIME FlowRegime>
 void CFVMFlowSolverBase<V, FlowRegime>::MultigridProjectEulerWall(CGeometry* geometry, const CConfig* config,
                                                                    bool use_solution_old) {
-  const auto iVel = prim_idx.Velocity();
+  // Both Solution and Solution_Old store momentum immediately after the
+  // species. Primitive velocity follows TWO additional temperatures, so
+  // using prim_idx here would project energy equations onto the wall.
+  auto iVel = prim_idx.Velocity();
+  if (config->GetNEMOProblem()) {
+    const auto* legacy = std::getenv("SU2_NEMO_MG_LEGACY_WALL");
+    if (!legacy || std::string(legacy) != "1") iVel = config->GetnSpecies();
+  }
   const auto nDim = geometry->GetnDim();
 
   for (auto iMarker = 0u; iMarker < config->GetnMarker_All(); iMarker++) {

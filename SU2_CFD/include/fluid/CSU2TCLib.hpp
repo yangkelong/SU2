@@ -37,6 +37,7 @@
 class CSU2TCLib : public CNEMOGas {
 
 private:
+  friend struct CNEMOGasTableBuilder;  ///< Snapshot native coefficients once for CUDA.
 
   unsigned short nReactions,        /*!< \brief Number of reactions in chemical model. */
   iEl;                              /*!< \brief Common iteration counter for electrons */

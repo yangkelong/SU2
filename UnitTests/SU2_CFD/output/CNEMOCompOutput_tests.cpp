@@ -41,7 +41,7 @@
 
 namespace {
 
-std::unique_ptr<CConfig> MakeNEMOConfig(bool multizone) {
+std::unique_ptr<CConfig> MakeNEMOConfig(bool multizone, const std::string& extra = "") {
   std::stringstream options;
   options << "SOLVER= NEMO_EULER\n"
           << "GAS_MODEL= AIR-5\n"
@@ -52,6 +52,7 @@ std::unique_ptr<CConfig> MakeNEMOConfig(bool multizone) {
           << "FREESTREAM_PRESSURE= 101325.0\n"
           << "FREESTREAM_TEMPERATURE= 288.15\n"
           << "FREESTREAM_TEMPERATURE_VE= 288.15\n";
+  options << extra;
   auto config = std::make_unique<CConfig>(options, SU2_COMPONENT::SU2_CFD, false);
   config->SetMultizone_Problem(multizone);
   return config;
@@ -81,6 +82,7 @@ class CTestSolver final : public CSolver {
     nPoint = nPointDomain = 1;
 
     Residual_RMS.resize(nVar);
+    InitResidualPerVolume(*config);
     Residual_Max.resize(nVar);
     Residual_BGS.resize(nVar);
     Residual_Max_BGS.resize(nVar);
@@ -99,6 +101,14 @@ class CTestSolver final : public CSolver {
     SetBaseClassPointerToNodes();
     SetCFL_Local_Stats(1.0);
     SetResLinSolver(1.0);
+  }
+
+  void VolumeSample(const CGeometry& geometry, const CConfig& config, int step) {
+    for (unsigned short var = 0; var < nVar; ++var) {
+      const double q = (rank + 1.) * std::pow(10., step * (1. + var));
+      Residual_RMS_PerVolume[var] = q * q;
+    }
+    FinishResidualPerVolume(geometry, config);
   }
 
   void SeedResidualSums() {
@@ -169,6 +179,7 @@ void CheckLoadedResiduals(unsigned short dimension, bool multizone) {
   CTestGeometry geometry(dimension);
   CTestSolver flow(config.get(), dimension);
   flow.SeedResidualSums();
+  CHECK_FALSE(flow.HasResidualPerVolume());
 
   /* Exercise full communication with one local point and distinct residuals on each rank. */
   flow.SetResidual_RMS(&geometry, config.get());
@@ -176,6 +187,11 @@ void CheckLoadedResiduals(unsigned short dimension, bool multizone) {
 
   CNEMOCompOutput output(config.get(), dimension);
   output.SetHistoryOutputFields(config.get());
+  CHECK(output.GetHistoryFields().count("FLOW_ITER_TIME") == (multizone ? 0u : 1u));
+  if (!multizone) {
+    output.SetFlowIterationTime(0.125);
+    CHECK(SU2_TYPE::GetValue(output.GetHistoryFieldValue("FLOW_ITER_TIME")) == 0.125);
+  }
   const auto nSpecies = config->GetnSpecies();
   const unsigned short nVar = nSpecies + dimension + 2;
   const auto rmsFields = ExpectedResidualFields("RMS", dimension, nSpecies);
@@ -252,6 +268,42 @@ TEST_CASE("NEMO history loads reduced residuals by species-first index", "[NEMO]
     for (bool multizone : {false, true}) {
       CAPTURE(multizone);
       CheckLoadedResiduals(dimension, multizone);
+    }
+  }
+}
+
+TEST_CASE("NEMO volume residuals retain the first reference per species and energy", "[NEMO][Output]") {
+  for (unsigned short dim : {2, 3}) {
+    for (const bool dual : {false, true}) {
+      CAPTURE(dim, dual);
+      auto config = MakeNEMOConfig(false, string("HISTORY_OUTPUT= (ITER, RMS_RES_PER_VOLUME)\n") +
+          (dual ? "TIME_DOMAIN= YES\nTIME_MARCHING= DUAL_TIME_STEPPING-2ND_ORDER\nTIME_STEP= 1e-8\n" : ""));
+      CTestGeometry geometry(dim);
+      CTestSolver flow(config.get(), dim);
+      REQUIRE(flow.HasResidualPerVolume());
+      flow.SeedResidualSums();
+      flow.SetResidual_RMS(&geometry, config.get());
+      std::array<CSolver*, MAX_SOLS> solvers{};
+      solvers[FLOW_SOL] = &flow;
+      CNEMOCompOutput output(config.get(), dim);
+      output.SetHistoryOutputFields(config.get());
+      const auto keys = ExpectedResidualFields("RMS", dim, config->GetnSpecies());
+      const auto labels = ExpectedFieldNames("relVol", dim, config->GetnSpecies());
+      const auto fields = output.GetHistoryGroup("RMS_RES_PER_VOLUME");
+      REQUIRE(fields.size() == keys.size());
+      for (size_t v = 0; v < keys.size(); ++v) CHECK(fields[v].fieldName == labels[v]);
+
+      // Growth must not reset the reference. Changing the physical step does so only in dual time.
+      for (int sample : {0, 1, -1, 2}) {
+        output.SetIteration(sample == 2 ? 1 : 0, 0, sample == 2 ? 0 : std::abs(sample));
+        flow.VolumeSample(geometry, *config, sample);
+        output.LoadHistoryData(config.get(), &geometry, solvers.data());
+        for (size_t v = 0; v < keys.size(); ++v) {
+          const auto actual = SU2_TYPE::GetValue(output.GetHistoryFieldValue(keys[v] + "_PER_VOLUME"));
+          const double expected = dual && sample == 2 ? 0. : sample * (1. + v);
+          CHECK(actual == Approx(expected).margin(1.e-13));
+        }
+      }
     }
   }
 }

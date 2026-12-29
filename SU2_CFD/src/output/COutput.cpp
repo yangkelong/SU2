@@ -877,14 +877,21 @@ bool COutput::SetResultFiles(CGeometry *geometry, CConfig *config, CSolver** sol
   /*--- Check if the data sorters are allocated, if not, allocate them. --- */
   AllocateDataSorters(config, geometry);
 
+  bool sample = config->GetTime_Domain();
+  if (sample && prepareVolumeSnapshot) {
+    // Use resolved field offsets, including individual selections (MEAN_*,
+    // RMS_*, Reynolds stresses), not just a literal TIME_AVERAGE request.
+    sample = std::any_of(volumeOutput_Map.begin(), volumeOutput_Map.end(), [](const auto& f) {
+      return f.second.outputGroup == "TIME_AVERAGE" && f.second.offset != -1;
+    });
+  }
   for (unsigned short iFile = 0; iFile < nVolumeFiles; iFile++) {
 
-    /*--- Collect the volume data from the solvers.
-     *  If time-domain is enabled, we also load the data although we don't output it,
-     *  since we might want to do time-averaging. ---*/
+    /*--- Collect volume fields for the writer or a time-average sample. ---*/
     const bool write_file = WriteVolumeOutput(config, iter, force_writing || cauchyTimeConverged, iFile);
 
-    if ((write_file || config->GetTime_Domain()) && !dataIsLoaded) {
+    if ((write_file || sample) && !dataIsLoaded) {
+      if (prepareVolumeSnapshot) prepareVolumeSnapshot();
       LoadDataIntoSorter(config, geometry, solver_container);
       dataIsLoaded = true;
     }

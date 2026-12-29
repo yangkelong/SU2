@@ -107,10 +107,7 @@ CNumerics::ResidualType<> CUpwRoe_NEMO::ComputeResidual(const CConfig *config) {
   for (auto iVar = 0ul; iVar < nPrimVar; iVar++)
     RoeV[iVar] = (R*V_j[iVar] + V_i[iVar])/(R+1);
 
-  const auto& roe_eves = fluidmodel->ComputeSpeciesEve(RoeV[TVE_INDEX]);
-
-  /*--- Calculate derivatives of pressure ---*/
-  fluidmodel->ComputedPdU(RoeV, roe_eves, RoedPdU);
+  fluidmodel->ComputeFacePressureDerivatives(RoeV, RoedPdU);
 
   /*--- Calculate dual grid tangent vectors for P & invP ---*/
   su2double l[MAXNDIM], m[MAXNDIM];

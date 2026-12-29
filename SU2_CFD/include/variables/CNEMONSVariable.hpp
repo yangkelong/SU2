@@ -88,6 +88,14 @@ public:
    */
   bool SetPrimVar(unsigned long iPoint, CFluidModel *FluidModel) final;
 
+  /*! Update output quantities after a resident solve without calling the host gas model. */
+  inline void SetTransport(unsigned long i, su2double mu, su2double ktr, su2double kve, const su2double* diff) {
+    Primitive(i, LAM_VISC_INDEX) = LaminarViscosity(i) = mu;
+    ThermalCond(i) = ktr;
+    ThermalCond_ve(i) = kve;
+    for (unsigned s = 0; s < nSpecies; ++s) DiffusionCoeff(i, s) = diff[s];
+  }
+
   /*!
    * \overload
    * \param[in] eddy_visc - Value of the eddy viscosity.

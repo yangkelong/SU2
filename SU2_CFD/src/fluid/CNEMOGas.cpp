@@ -153,6 +153,16 @@ su2double CNEMOGas::ComputerhoCvve() {
     return rhoCvve;
 }
 
+void CNEMOGas::ComputeFacePressureDerivatives(const su2double* V, su2double* dPdU) {
+  // Numerical fluxes own a separate gas object. Mutation++ needs a valid
+  // composition and translational temperature before evaluating mode energies.
+  // Consume its scratch vector before the next face can overwrite it.
+  std::copy_n(V, nSpecies, rhos.begin());
+  SetTDStateRhosTTv(rhos, V[nSpecies], V[nSpecies + 1]);
+  const auto& energies = ComputeSpeciesEve(V[nSpecies + 1]);
+  ComputedPdU(V, energies, dPdU);
+}
+
 void CNEMOGas::ComputedPdU(const su2double *V, const vector<su2double>& val_eves, su2double *val_dPdU){
 
   // Note: Electron energy not included properly.
@@ -162,8 +172,13 @@ void CNEMOGas::ComputedPdU(const su2double *V, const vector<su2double>& val_eves
   }
 
   /*--- Determine the electron density (if ionized) ---*/
-  su2double rho_el = 0.0;
-  if (ionization) { rho_el = rhos[0]; }
+  const su2double rho_el = ionization ? V[0] : 0.0;
+  // The historical heavy-species loop below uses [nEl, nHeavy).
+  // Initialize the omitted entries before the ionization correction uses -=.
+  if (nEl) {
+    val_dPdU[0] = 0.0;
+    val_dPdU[nSpecies - 1] = 0.0;
+  }
 
   /*--- Necessary indexes to assess primitive variables ---*/
   unsigned long RHOS_INDEX    = 0;
@@ -184,6 +199,7 @@ void CNEMOGas::ComputedPdU(const su2double *V, const vector<su2double>& val_eves
   su2double rhoCvtr = V[RHOCVTR_INDEX];
   su2double rhoCvve = V[RHOCVVE_INDEX];
   T = V[T_INDEX];
+  Tve = V[T_INDEX + 1];
 
   /*--- Pre-compute useful quantities ---*/
   su2double CvtrBAR = 0.0;
@@ -231,8 +247,8 @@ void CNEMOGas::ComputedPdU(const su2double *V, const vector<su2double>& val_eves
   val_dPdU[nSpecies+nDim]   = conc*Ru / rhoCvtr;
 
   /*--- Vib.-el energy derivative ---*/
-  val_dPdU[nSpecies+nDim+1] = -val_dPdU[nSpecies+nDim] +
-                               rho_el*Ru/MolarMass[0]*1.0/rhoCvve;
+  val_dPdU[nSpecies+nDim+1] = -val_dPdU[nSpecies+nDim];
+  if (ionization) val_dPdU[nSpecies+nDim+1] += rho_el*Ru/MolarMass[0]*1.0/rhoCvve;
 
 }
 

@@ -69,8 +69,6 @@ void computeGradientsGreenGauss(CSolver* solver, MPI_QUANTITIES kindMpiComm, PER
   const auto chunkSize = computeStaticChunkSize(nPointDomain, omp_get_max_threads(), OMP_MAX_CHUNK);
 #endif
 
-  static constexpr size_t MAXNVAR = 20;
-
   /*--- For each (non-halo) volume integrate over its faces (edges). ---*/
 
   SU2_OMP_FOR_DYN(chunkSize)
@@ -123,8 +121,6 @@ void computeGradientsGreenGauss(CSolver* solver, MPI_QUANTITIES kindMpiComm, PER
   }
   END_SU2_OMP_FOR
 
-  su2double flux[MAXNVAR] = {0.0};
-
   /*--- Add edges of markers that contribute to the gradients ---*/
   for (size_t iMarker = 0; iMarker < geometry.GetnMarker(); ++iMarker) {
     if ((config.GetMarker_All_KindBC(iMarker) != INTERNAL_BOUNDARY) &&
@@ -145,14 +141,13 @@ void computeGradientsGreenGauss(CSolver* solver, MPI_QUANTITIES kindMpiComm, PER
         su2double volume = nodes->GetVolume(iPoint) + nodes->GetPeriodicVolume(iPoint);
         const auto area = geometry.vertex[iMarker][iVertex]->GetNormal();
 
-        for (size_t iVar = varBegin; iVar < varEnd; iVar++)
-          flux[iVar] = field(iPoint,iVar) / volume;
-
-        for (size_t iVar = varBegin; iVar < varEnd; iVar++) {
-          for (size_t iDim = 0; iDim < nDim; iDim++) {
-            gradient(iPoint, iVar, iDim) -= flux[iVar] * area[iDim];
-          }
-        } // loop over variables
+        // The NEMO primitive gradient can have more than 20 components.
+        // Consume each flux in place, including for nonzero variable offsets.
+        for (size_t iVar = varBegin; iVar < varEnd; ++iVar) {
+          const su2double flux = field(iPoint, iVar) / volume;
+          for (size_t iDim = 0; iDim < nDim; ++iDim)
+            gradient(iPoint, iVar, iDim) -= flux * area[iDim];
+        }
       } // vertices
       END_SU2_OMP_FOR
     } //found right marker

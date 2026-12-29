@@ -32,6 +32,7 @@
 #include <memory>
 
 class CEulerGPU;
+class CNEMOGPU;
 
 /*!
  * \class CFluidIteration
@@ -42,6 +43,7 @@ class CEulerGPU;
 class CFluidIteration : public CIteration {
   /*--- Preserve device fields, time levels and the captured graph across physical steps. ---*/
   std::shared_ptr<CEulerGPU> gpu;
+  std::shared_ptr<CNEMOGPU> nemoGPU;
 
  public:
   /*!

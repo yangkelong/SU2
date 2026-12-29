@@ -27,6 +27,8 @@
 
 #include "CIntegration.hpp"
 
+class CNEMOGPU;
+
 /*!
  * \class CMultiGridIntegration
  * \ingroup Drivers
@@ -39,6 +41,12 @@ public:
    * \brief Constructor of the class.
    */
   CMultiGridIntegration();
+
+#ifdef SU2_CUDA_FLOW
+  /// Use SU2's native hierarchy, cycle policy, stopping rules and damping.
+  void NEMOIteration(CNEMOGPU& gpu, CGeometry**** geometry, CSolver***** solver, CNumerics****** numerics,
+                     CConfig** config, unsigned short zone, unsigned short instance);
+#endif
 
   /*!
    * \brief This subroutine calls the MultiGrid_Cycle and also prepare the multigrid levels and the monitoring.
@@ -66,6 +74,7 @@ public:
   unsigned long GetLevelStartIter() const override { return mg_ramp_level_start_iter; }
 
 private:
+  CNEMOGPU* nemo = nullptr;  ///< Non-owning, scoped to one CUDA NEMO cycle.
   /*!
    * \brief Perform a Full-Approximation Storage (FAS) Multigrid.
    * \param[in] geometry - Geometrical definition of the problem.

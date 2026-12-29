@@ -25,6 +25,8 @@
  * License along with SU2. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <cstdlib>
+#include "../../include/numerics/NEMO/NEMO_species_limiter.hpp"
 #include "../../include/solvers/CNEMOEulerSolver.hpp"
 #include "../../include/variables/CNEMONSVariable.hpp"
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
@@ -95,6 +97,10 @@ CNEMOEulerSolver::CNEMOEulerSolver(CGeometry *geometry, CConfig *config,
   nDim         = geometry->GetnDim();
   nPoint       = geometry->GetnPoint();
   nPointDomain = geometry->GetnPointDomain();
+#ifdef HAVE_OMP
+  /* NEMO skips HybridParallelInitialization but still uses chunked point loops. */
+  omp_chunk_size = computeStaticChunkSize(nPoint, omp_get_max_threads(), OMP_MAX_SIZE);
+#endif
 
   /*--- Set size of the conserved and primitive vectors ---*/
   //     U: [rho1, ..., rhoNs, rhou, rhov, rhow, rhoe, rhoeve]^T
@@ -129,7 +135,9 @@ CNEMOEulerSolver::CNEMOEulerSolver(CGeometry *geometry, CConfig *config,
   Allocate(*config);
 
   /*--- Allocate Jacobians for implicit time-stepping ---*/
-  if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) {
+  if (config->GetCudaFlow()) {
+    /* CNEMOGPU owns the entire block matrix on the device. */
+  } else if (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) {
 
     /*--- Jacobians and vector  structures for implicit computations ---*/
     if (rank == MASTER_NODE) cout << "Initialize Jacobian structure (" << description << "). MG level: " << iMesh <<"." << endl;
@@ -215,6 +223,9 @@ CNEMOEulerSolver::CNEMOEulerSolver(CGeometry *geometry, CConfig *config,
   /*--- Initial comms. ---*/
 
   CommunicateInitialState(geometry, config);
+  // The generic flow setup enables vector rotations unconditionally.
+  // Pure translations require no rotation of the species or the momentum.
+  if (config->GetnMarker_Periodic()) SetRotatePeriodic(HasPeriodicRotation(*config));
 
   /*--- Add the solver name. ---*/
   SolverName = "NEMO.FLOW";
@@ -282,7 +293,7 @@ void CNEMOEulerSolver::CommonPreprocessing(CGeometry *geometry, CSolver **solver
 
   if(!ReducerStrategy && !Output) {
     LinSysRes.SetValZero();
-    if (implicit) Jacobian.SetValDiagonalZero();
+    if (implicit && !config->GetCudaFlow()) Jacobian.SetValDiagonalZero();
   }
 }
 
@@ -472,6 +483,8 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
 
   /*--- Set booleans based on config settings ---*/
   const bool implicit         = (config->GetKind_TimeIntScheme() == EULER_IMPLICIT);
+  const bool pressureJacobian = implicit && config->GetNEMO_MUSCL_Pressure_Jacobian();
+  const bool positive         = config->GetNEMO_MUSCL_Positivity() && (iMesh == MESH_0);
   const bool muscl            = (config->GetMUSCL_Flow() && (iMesh == MESH_0));
   const bool limiter          = (config->GetKind_SlopeLimit_Flow() != LIMITER::NONE);
   const bool van_albada       = (config->GetKind_SlopeLimit_Flow() == LIMITER::VAN_ALBADA_EDGE);
@@ -480,6 +493,7 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
   const su2double musclRamp   = config->GetMUSCLRampValue() * config->GetNewtonKrylovRelaxation();
 
   /*--- Non-physical counter. ---*/
+  unsigned long limited = 0, invalidSpecies = 0;
   unsigned long counter_local = 0;
   SU2_OMP_MASTER
   ErrorCounter = 0;
@@ -578,8 +592,18 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
       /*--- Check for non-physical solutions after reconstruction. If found, use the
        cell-average value of the solution. This is a locally 1st order approximation,
        which is typically only active during the start-up of a calculation. ---*/
-      bool chk_err_i = CheckNonPhys(Primitive_i);
-      bool chk_err_j = CheckNonPhys(Primitive_j);
+      bool bad_i = false, bad_j = false;
+      if (positive) {
+        const auto rho = nodes->GetRhoIndex();
+        const auto li = su2nemo::LimitSpecies(V_i, Primitive_i, rho, nSpecies);
+        const auto lj = su2nemo::LimitSpecies(V_j, Primitive_j, rho, nSpecies);
+        limited += (li == su2nemo::SpeciesFace::Limited) + (lj == su2nemo::SpeciesFace::Limited);
+        bad_i = li == su2nemo::SpeciesFace::Invalid;
+        bad_j = lj == su2nemo::SpeciesFace::Invalid;
+        invalidSpecies += bad_i + bad_j;
+      }
+      bool chk_err_i = bad_i || CheckNonPhys(Primitive_i);
+      bool chk_err_j = bad_j || CheckNonPhys(Primitive_j);
 
       nodes->SetNon_Physical(iPoint, chk_err_i);
       nodes->SetNon_Physical(jPoint, chk_err_j);
@@ -591,8 +615,8 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
       counter_local += chk_err_i + chk_err_j;
 
       /*--- Compute Secondary variables in a thermaodynamically consistent way. ---*/
-      if (!chk_err_i) Gamma_i = ComputeConsistentExtrapolation(GetFluidModel(), nSpecies, Primitive_i, dPdU_i, dTdU_i, dTvedU_i, Eve_i, Cvve_i);
-      if (!chk_err_j) Gamma_j = ComputeConsistentExtrapolation(GetFluidModel(), nSpecies, Primitive_j, dPdU_j, dTdU_j, dTvedU_j, Eve_j, Cvve_j);
+      if (!chk_err_i) Gamma_i = ComputeConsistentExtrapolation(GetFluidModel(), nSpecies, Primitive_i, dPdU_i, dTdU_i, dTvedU_i, Eve_i, Cvve_i, pressureJacobian);
+      if (!chk_err_j) Gamma_j = ComputeConsistentExtrapolation(GetFluidModel(), nSpecies, Primitive_j, dPdU_j, dTdU_j, dTvedU_j, Eve_j, Cvve_j, pressureJacobian);
 
       /*--- Recompute Conserved variables if Roe or MSW scheme ---*/
       if ((config->GetKind_Upwind_Flow() == UPWIND::ROE) || (config->GetKind_Upwind_Flow() == UPWIND::MSW)){
@@ -630,6 +654,14 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
     }
   }
 
+  if (positive && std::getenv("SU2_NEMO_LINEAR_REPORT") && rank == MASTER_NODE) {
+    SU2_OMP_MASTER
+    {
+      std::printf("[NEMO_POSITIVITY] limited=%lu invalid=%lu fallback=%lu\n", limited, invalidSpecies, counter_local);
+    }
+    END_SU2_OMP_MASTER
+  }
+
   /*--- Warning message about non-physical reconstructions. ---*/
   if ((iMesh == MESH_0) && (config->GetComm_Level() == COMM_FULL)) {
     /*--- Add counter results for all threads. ---*/
@@ -648,10 +680,11 @@ void CNEMOEulerSolver::Upwind_Residual(CGeometry *geometry, CSolver **solver_con
 
 su2double CNEMOEulerSolver::ComputeConsistentExtrapolation(CNEMOGas *fluidmodel, unsigned short nSpecies, su2double *V,
                                                            su2double* dPdU, su2double* dTdU, su2double* dTvedU,
-                                                           su2double* val_eves, su2double *val_Cvves) {
+                                                           su2double* val_eves, su2double *val_Cvves,
+                                                           bool pressureJacobian) {
   SU2_ZONE_SCOPED
 
-  //NOTE: TODO - this doesnt compute Cvves/ dPdU,etc.yet
+  // Only the pressure derivative is consumed by the implicit upwind face block.
 
   /*--- Rename index information ---*/
   const unsigned short T_INDEX   = nSpecies;
@@ -675,6 +708,12 @@ su2double CNEMOEulerSolver::ComputeConsistentExtrapolation(CNEMOGas *fluidmodel,
     *it = v;  ++it;
   }
 
+  if (pressureJacobian) {
+    // The ionized reference accumulates an electron correction into some
+    // heavy-species entries. Never carry a contribution over from another face.
+    std::fill_n(dPdU, nSpecies, 0.);
+    fluidmodel->ComputedPdU(V, ref, dPdU);
+  }
   const su2double val_gamma = fluidmodel->ComputeGamma();
 
   return val_gamma;
@@ -2227,6 +2266,11 @@ void CNEMOEulerSolver::BC_Supersonic_Inlet(
     conv_numerics->SetdTvedU(nodes->GetdTvedU(iPoint), node_inlet.GetdTvedU(0));
     conv_numerics->SetEve(nodes->GetEve(iPoint), node_inlet.GetEve(0));
     conv_numerics->SetCvve(nodes->GetCvve(iPoint), node_inlet.GetCvve(0));
+    // The numerical flux object is reused across markers. A supersonic
+    // inlet can be the first boundary visited, before any far-field face.
+    conv_numerics->SetGamma(nodes->GetGamma(iPoint), node_inlet.GetGamma(0));
+    if (config->GetKind_Upwind_Flow() == UPWIND::AUSMPLUSM)
+      conv_numerics->SetSensor(nodes->GetSensor(iPoint), nodes->GetSensor(iPoint));
 
     const bool dynamic_grid = config->GetGrid_Movement();
     if (dynamic_grid)
@@ -2343,6 +2387,8 @@ void CNEMOEulerSolver::BC_Supersonic_Outlet(
     conv_numerics->SetEve(nodes->GetEve(iPoint), nodes->GetEve(iPoint));
     conv_numerics->SetCvve(nodes->GetCvve(iPoint), nodes->GetCvve(iPoint));
     conv_numerics->SetGamma(nodes->GetGamma(iPoint), nodes->GetGamma(iPoint));
+    if (config->GetKind_Upwind_Flow() == UPWIND::AUSMPLUSM)
+      conv_numerics->SetSensor(nodes->GetSensor(iPoint), nodes->GetSensor(iPoint));
 
     const bool dynamic_grid = config->GetGrid_Movement();
     if (dynamic_grid)

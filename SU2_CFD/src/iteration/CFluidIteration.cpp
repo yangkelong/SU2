@@ -29,6 +29,8 @@
 #include "../../include/output/COutput.hpp"
 #ifdef SU2_CUDA_FLOW
 #include "../../include/solvers/CEulerGPU.hpp"
+#include "../../include/solvers/CNEMOGPU.hpp"
+#include "../../include/integration/CMultiGridIntegration.hpp"
 #endif
 
 void CFluidIteration::Preprocess(COutput* output, CIntegration**** integration, CGeometry**** geometry,
@@ -175,6 +177,11 @@ void CFluidIteration::Update(COutput* output, CIntegration**** integration, CGeo
                              CVolumetricMovement*** grid_movement, CFreeFormDefBox*** FFDBox, unsigned short val_iZone,
                              unsigned short val_iInst) {
   SU2_ZONE_SCOPED
+
+#ifdef SU2_CUDA_FLOW
+  // The NEMO device shifts both dual-time levels and resets local CFL on the next physical step.
+  if (nemoGPU) return;
+#endif
 
   /*--- Dual time stepping strategy ---*/
 
@@ -403,6 +410,11 @@ void CFluidIteration::Postprocess(COutput* output, CIntegration**** integration,
                                   CFreeFormDefBox*** FFDBox, unsigned short val_iZone, unsigned short val_iInst) {
   SU2_ZONE_SCOPED
 
+#ifdef SU2_CUDA_FLOW
+  // For static single-zone NEMO, tractions are produced with the corresponding host snapshot.
+  if (nemoGPU) return;
+#endif
+
   /*--- Temporary: enable only for single-zone driver. This should be removed eventually when generalized. ---*/
   if (!config[val_iZone]->GetMultizone_Problem()) {
 
@@ -434,7 +446,17 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
              val_iZone, INST_0);
 
 #ifdef SU2_CUDA_FLOW
-  if (config[val_iZone]->GetCudaFlow() && (!gpu || steady)) {
+  if (config[val_iZone]->GetCudaFlow() && config[val_iZone]->GetNEMOProblem()) {
+    if (!nemoGPU) {
+      nemoGPU = std::make_shared<CNEMOGPU>(*solver[val_iZone][val_iInst][MESH_0][FLOW_SOL],
+                                           *geometry[val_iZone][val_iInst][MESH_0], *config[val_iZone]);
+      output->SetVolumeSnapshotProvider([weak = std::weak_ptr<CNEMOGPU>(nemoGPU)]() {
+        if (const auto live = weak.lock()) live->PrepareOutput();
+      });
+      if (config[val_iZone]->GetnMGLevels() && !config[val_iZone]->GetNewtonKrylov())
+        nemoGPU->BuildHierarchy(solver[val_iZone][val_iInst], geometry[val_iZone][val_iInst]);
+    }
+  } else if (config[val_iZone]->GetCudaFlow() && (!gpu || steady)) {
     gpu = std::make_shared<CEulerGPU>(solver[val_iZone][val_iInst][MESH_0],
                                       geometry[val_iZone][val_iInst][MESH_0], config[val_iZone]);
   }
@@ -451,12 +473,21 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
      * must not affect this interval. The GPU step synchronizes its stream. ---*/
 #if defined(SU2_CUDA_FLOW) && defined(HAVE_MPI)
     // Exclude skew from monitoring and output before measuring the slowest rank.
-    if (gpu && timeFlow && SU2_MPI::GetSize() > 1) MPI_Barrier(SU2_MPI::GetComm());
+    if ((gpu || nemoGPU) && timeFlow && SU2_MPI::GetSize() > 1) MPI_Barrier(SU2_MPI::GetComm());
 #endif
     const auto stepStart = timeFlow ? SU2_MPI::Wtime() : 0.0;
 #ifdef SU2_CUDA_FLOW
-    if (gpu) {
-      gpu->Step();
+    if (gpu || nemoGPU) {
+      if (nemoGPU && !steady && !Inner_Iter) nemoGPU->BeginPhysicalStep();
+      if (nemoGPU && config[val_iZone]->GetnMGLevels() && !config[val_iZone]->GetNewtonKrylov()) {
+        auto* cycle = dynamic_cast<CMultiGridIntegration*>(integration[val_iZone][val_iInst][FLOW_SOL]);
+        if (!cycle) SU2_MPI::Error("CUDA NEMO requires multigrid integration for MGLEVEL > 0.", CURRENT_FUNCTION);
+        cycle->NEMOIteration(*nemoGPU, geometry, solver, numerics, config, val_iZone, val_iInst);
+      } else if (nemoGPU) {
+        nemoGPU->Step();
+      } else {
+        gpu->Step();
+      }
       if (timeFlow) {
         double elapsed = SU2_MPI::Wtime() - stepStart;
 #ifdef HAVE_MPI
@@ -475,6 +506,10 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
                   val_iZone, val_iInst);
     }
 
+#ifdef SU2_CUDA_FLOW
+    // Reduce monitored surface integrals without downloading the volume field.
+    if (nemoGPU) nemoGPU->Monitor();
+#endif
     /*--- Monitor the pseudo-time ---*/
     StopCalc = Monitor(output, integration, geometry, solver, numerics, config, surface_movement, grid_movement, FFDBox,
                        val_iZone, INST_0);
@@ -496,6 +531,7 @@ void CFluidIteration::Solve(COutput* output, CIntegration**** integration, CGeom
   /*--- SU2's time-averaging output reads every physical state, even if
    * no file is written. No fields are downloaded during pseudo-iterations. ---*/
   if (gpu && !steady) gpu->PrepareOutput(solver[val_iZone][val_iInst][MESH_0], true);
+  if (nemoGPU && config[val_iZone]->GetSave_libROM()) nemoGPU->PrepareOutput();
 #endif
 
   if (multizone && steady) {

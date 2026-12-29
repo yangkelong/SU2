@@ -2,6 +2,8 @@
 
 **核对日期** 2026-12-15 · **分支** `feature/gpu` · **求解器提交** `085205f3ca` · **SU2 版本** 8.6.0
 
+**NEMO 增补**　2026-12-27 · `gpu-nemo` 基于 `feature/gpu` 的 `55f6c8cd5b`。详见 [NEMO 求解与回归](GPU_NEMO_Port.md)、[确定性 FGMRES](GPU_NEMO_FGMRES.md)和[压缩楔独立参考解](GPU_AIR5_Wedge.md)。
+
 本文适用于 `SU2_CFD` 的双精度 CUDA 驻留求解路径，要求同时设置 `ENABLE_CUDA= YES` 和 `CUDA_FLOW= YES`。适用范围为单区、二维或三维固定网格、直接求解。构建命令、配置示例和性能复现步骤见 [GPU 技术方案](GPU.md)。
 
 **选型要点**　可压缩 Euler、层流、SA 和 SST 支持单机多卡、隐式推进与二阶 MUSCL。定常和非定常均可使用多对匹配周期面及迎风二阶重构，适用格式见第 10 节。不可压缩 Euler 和被动组分输运仅支持单卡定常显式求解。
@@ -33,8 +35,10 @@
 | [RANS-SST](../QuickStart/rans_sst_box_cuda.cfg) | ✅ | 流动和湍流可分别启用二阶 | ✅ 显式、隐式 | ⚠️ 仅双时间步 | ✅ | `V1994m` 或 `V2003m`，无附加修正 |
 | [不可压缩 Euler](../QuickStart/inc_euler_box_cuda.cfg) | ⚠️ | 一阶 FDS | ⚠️ 仅显式 | ❌ | ❌ | 常密度、人工可压缩法、关闭能量方程 |
 | [无反应被动组分](../QuickStart/species_box_cuda.cfg) | ⚠️ | 组分一阶标量迎风 | ⚠️ 仅显式 | ❌ | ❌ | 仅与可压缩层流组合。输运 1～8 个质量分数，常扩散率，不裁剪，不反馈流体物性 |
+| [NEMO 非平衡 Euler](GPU_NEMO_Port.md) | ✅ | AUSM、AUSM+up2、AUSM+M、Roe、MSW、Lax。迎风支持 MUSCL | ✅ 显式、隐式、Newton–Krylov | ✅ 物理步及双时间步 | ⚠️ MPI 分区单卡验证 | 量纲 SI，ARGON、N₂/N、AIR-5、AIR-7，可选 Mutation++ |
+| [NEMO 非平衡层流](GPU_NEMO_Port.md) | ✅ | 上述对流格式、黏性、扩散、双温导热及轴对称源项 | ✅ 显式、隐式 | ✅ | ⚠️ MPI 分区单卡验证 | 等温、热流、催化、Maxwell 滑移等，详见气体与边界组合 |
 
-可压缩流使用 `STANDARD_AIR` 或 `IDEAL_GAS`。黏性流的梯度采用 Green–Gauss 或加权最小二乘，黏度模型可用 `CONSTANT_VISCOSITY` 或 `SUTHERLAND`，导热模型为 `CONSTANT_PRANDTL`。RANS 的流动、湍流方程必须同时显式或同时隐式，湍流对流格式为 `SCALAR_UPWIND`。
+常规可压缩流使用 `STANDARD_AIR` 或 `IDEAL_GAS`。NEMO 独立配置限制见上表，后续关于常规流动求解器的通量、时间步、重启和多卡说明不适用于 NEMO。黏性流的梯度采用 Green–Gauss 或加权最小二乘，黏度模型可用 `CONSTANT_VISCOSITY` 或 `SUTHERLAND`，导热模型为 `CONSTANT_PRANDTL`。RANS 的流动、湍流方程必须同时显式或同时隐式，湍流对流格式为 `SCALAR_UPWIND`。
 
 ### 物性与模型选项
 
@@ -54,7 +58,7 @@
 | 不可压缩能量方程 | ❌ | 必须设置 `INC_ENERGY_EQUATION= NO` |
 | 被动质量分数输运 | ⚠️ | `KIND_SCALAR_MODEL= SPECIES_TRANSPORT`，仅层流、常扩散率，剩余组分由 1 减去已输运质量分数之和得到 |
 | 组分质量分数裁剪 | ❌ | 组分输运须关闭裁剪 |
-| 组分对流体物性的反馈 | ❌ | 只做被动输运 |
+| 被动组分对流体物性的反馈 | ❌ | 此限制只适用于 SPECIES_TRANSPORT |
 | RANS 与组分联算 | ❌ | 当前组分模型要求 `NAVIER_STOKES` |
 
 ### 尚未覆盖的物理模型与求解模式
@@ -65,8 +69,8 @@
 | 不可压缩 RANS-SA | ❌ | `INC_RANS` |
 | 不可压缩 RANS-SST | ❌ | `INC_RANS` |
 | 真实气体 | ❌ | 可压缩流只接受上表两种气体模型 |
-| 热化学非平衡 NEMO | ❌ | 非平衡流动求解器 |
-| 化学反应流 | ❌ | 暂缓开发，现有组分方程只描述被动输运 |
+| NEMO 湍流与转捩 | ❌ | 原生 NEMO 没有对应的湍流方程 |
+| 任意外部化学机理 | ⚠️ | 可选 Mutation++ 支持规定范围内的 RRHO、Arrhenius 机理和输运模型。常规被动组分方程不含反应 |
 | 多相流 | ❌ | 多相耦合 |
 | 转捩模型 | ❌ | 不接受额外转捩方程 |
 | LES | ❌ | 大涡模拟 |

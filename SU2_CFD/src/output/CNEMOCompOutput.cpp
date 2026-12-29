@@ -27,11 +27,18 @@
 
 #include "../../include/output/CNEMOCompOutput.hpp"
 
+#include <cstdlib>
+
 #include "../../../Common/include/geometry/CGeometry.hpp"
 #include "../../include/solvers/CSolver.hpp"
 
 CNEMOCompOutput::CNEMOCompOutput(const CConfig *config, unsigned short nDim) : CFlowOutput(config, nDim, false) {
 
+  // Regression only. Normal steady output omits index zero even at
+  // frequency one. Request the whole trajectory without changing the
+  // numerical inputs or the file frequency of the timed runs.
+  const char* trace = std::getenv("SU2_NEMO_OUTPUT_EVERY_STEP");
+  traceIterations = config->GetCudaFlow() && !config->GetTime_Domain() && trace && std::string(trace) == "1";
   turb_model = config->GetKind_Turb_Model();
   nSpecies      = config->GetnSpecies();
 
@@ -104,7 +111,16 @@ CNEMOCompOutput::CNEMOCompOutput(const CConfig *config, unsigned short nDim) : C
   }
 }
 
+bool CNEMOCompOutput::WriteVolumeOutput(CConfig* config, unsigned long iter, bool force, unsigned short file) {
+  return CFlowOutput::WriteVolumeOutput(config, iter, force || traceIterations, file);
+}
+
 void CNEMOCompOutput::SetHistoryOutputFields(CConfig *config){
+
+  if (!config->GetMultizone_Problem()) {
+    AddHistoryOutput("FLOW_ITER_TIME", "FlowIterTime(s)", ScreenOutputFormat::SCIENTIFIC, "FLOW_ITER_TIME",
+                     "Flow iteration in seconds, excluding initialization, monitoring and file output.");
+  }
 
   const auto addResidualFields = [&](const string& prefix, const string& namePrefix, const string& description,
                                      const string& energyVEDescription) {
@@ -131,6 +147,24 @@ void CNEMOCompOutput::SetHistoryOutputFields(CConfig *config){
   /// BEGIN_GROUP: RMS_RES, DESCRIPTION: The root-mean-square residuals of the SOLUTION variables.
   addResidualFields("RMS", "rms", "Root-mean square", "energy");
   AddHistoryOutputFields_ScalarRMS_RES(config);
+  /// END_GROUP
+
+  /// BEGIN_GROUP: RMS_RES_PER_VOLUME, DESCRIPTION: Relative residuals per dual volume.
+  // AUTO_RESIDUAL bypasses the running maximum used by REL_*.
+  volumeResidualKeys.clear();
+  const auto perVolume = [this](const string& variable, const string& label) {
+    volumeResidualKeys.push_back("RMS_" + variable + "_PER_VOLUME");
+    AddHistoryOutput(volumeResidualKeys.back(), "relVol[" + label + "]", ScreenOutputFormat::FIXED,
+                     "RMS_RES_PER_VOLUME", "Log10 RMS of " + label + " residual per volume relative to the first iterate.",
+                     HistoryFieldType::AUTO_RESIDUAL);
+  };
+  for (unsigned short i = 0; i < nSpecies; ++i)
+    perVolume("DENSITY_" + std::to_string(i), "Rho_" + std::to_string(i));
+  perVolume("MOMENTUM-X", "RhoU");
+  perVolume("MOMENTUM-Y", "RhoV");
+  if (nDim == 3) perVolume("MOMENTUM-Z", "RhoW");
+  perVolume("ENERGY", "RhoE");
+  perVolume("ENERGY_VE", "RhoEve");
   /// END_GROUP
 
   /// BEGIN_GROUP: MAX_RES, DESCRIPTION: The maximum residuals of the SOLUTION variables.
@@ -271,13 +305,46 @@ void CNEMOCompOutput::SetVolumeOutputFields(CConfig *config){
   SetVolumeOutputFieldsScalarResidual(config);
 
   if (config->GetKind_SlopeLimit_Flow() != LIMITER::NONE && config->GetKind_SlopeLimit_Flow() != LIMITER::VAN_ALBADA_EDGE) {
-    // Limiter values
+    // Retain the legacy raw slots for consumers of existing field names.
+    // These labels predate the species-first primitive layout.
     AddVolumeOutput("LIMITER_DENSITY", "Limiter_Density", "LIMITER", "Limiter value of the density");
     AddVolumeOutput("LIMITER_MOMENTUM-X", "Limiter_Momentum_x", "LIMITER", "Limiter value of the x-momentum");
     AddVolumeOutput("LIMITER_MOMENTUM-Y", "Limiter_Momentum_y", "LIMITER", "Limiter value of the y-momentum");
     if (nDim == 3)
       AddVolumeOutput("LIMITER_MOMENTUM-Z", "Limiter_Momentum_z", "LIMITER", "Limiter value of the z-momentum");
     AddVolumeOutput("LIMITER_ENERGY", "Limiter_Energy", "LIMITER", "Limiter value of the energy");
+  }
+
+  primitiveLimiterKeys.clear();
+  if (config->GetMUSCL_Flow() && config->GetKind_ConvNumScheme_Flow() != SPACE_CENTERED &&
+      config->GetKind_SlopeLimit_Flow() != LIMITER::NONE && config->GetKind_SlopeLimit_Flow() != LIMITER::VAN_ALBADA_EDGE) {
+    // Keep the same order as CNEMOEulerVariable. Only stencil limiters have
+    // a nodal factor. Van Albada and the positivity projection are edge data.
+    auto add = [&](const string& key, const string& name) {
+      primitiveLimiterKeys.emplace_back("NEMO_LIMITER_" + key);
+      AddVolumeOutput(primitiveLimiterKeys.back(), "NEMO_Limiter_" + name, "NEMO_LIMITER",
+                      "NEMO primitive limiter for " + name);
+    };
+    for (unsigned s = 0; s < nSpecies; ++s) add("DENSITY_" + std::to_string(s), "Density_" + std::to_string(s));
+    add("TEMPERATURE_TR", "Temperature_tr");
+    add("TEMPERATURE_VE", "Temperature_ve");
+    add("VELOCITY-X", "Velocity_x");
+    add("VELOCITY-Y", "Velocity_y");
+    if (nDim == 3) add("VELOCITY-Z", "Velocity_z");
+    add("PRESSURE", "Pressure");
+    add("MIXTURE_DENSITY", "Mixture_Density");
+    add("ENTHALPY", "Enthalpy");
+    add("SOUND_SPEED", "Sound_Speed");
+    add("RHOCVTR", "RhoCvtr");
+    add("RHOCVVE", "RhoCvve");
+    AddVolumeOutput("NEMO_LIMITER_MIN", "NEMO_Limiter_Min", "NEMO_LIMITER",
+                    "Minimum stencil limiter over all NEMO primitive variables at this point");
+    bool requested = false;
+    for (unsigned k = 0; k < config->GetnVolumeOutput(); ++k) {
+      const auto& field = config->GetVolumeOutput_Field(k);
+      requested |= field == "NEMO_LIMITER" || field.compare(0, 13, "NEMO_LIMITER_") == 0;
+    }
+    if (!requested) primitiveLimiterKeys.clear();
   }
 
   SetVolumeOutputFieldsScalarLimiter(config);
@@ -374,6 +441,16 @@ void CNEMOCompOutput::LoadVolumeData(CConfig *config, CGeometry *geometry, CSolv
     }
   }
 
+  if (!primitiveLimiterKeys.empty()) {
+    su2double minimum = 2.;
+    for (unsigned short k = 0; k < primitiveLimiterKeys.size(); ++k) {
+      const auto value = Node_Flow->GetLimiter_Primitive(iPoint, k);
+      minimum = min(minimum, value);
+      SetVolumeOutputValue(primitiveLimiterKeys[k], iPoint, value);
+    }
+    SetVolumeOutputValue("NEMO_LIMITER_MIN", iPoint, minimum);
+  }
+
   LoadVolumeDataScalar(config, solver, geometry, iPoint);
 
   LoadCommonFVMOutputs(config, geometry, iPoint);
@@ -404,6 +481,22 @@ void CNEMOCompOutput::LoadHistoryData(CConfig *config, CGeometry *geometry, CSol
 
   loadResiduals("RMS", &CSolver::GetRes_RMS);
   loadResiduals("MAX", &CSolver::GetRes_Max);
+  if (NEMO_solver->HasResidualPerVolume()) {
+    // A single first-step reference for steady and physical time stepping.
+    // Dual time restarts the inner convergence trace on every new time level.
+    const auto mode = config->GetTime_Marching();
+    const bool dual = mode == TIME_MARCHING::DT_STEPPING_1ST || mode == TIME_MARCHING::DT_STEPPING_2ND;
+    const bool reset = (dual && volumeReferenceTime != curTimeIter) || volumeReferenceMesh != geometry->GetMGLevel();
+    volumeReferenceTime = curTimeIter;
+    volumeReferenceMesh = geometry->GetMGLevel();
+    for (unsigned short var = 0; var < volumeResidualKeys.size(); ++var) {
+      const auto& key = volumeResidualKeys[var];
+      const su2double value = log10(max(EPS * EPS, NEMO_solver->GetResRMSPerVolume(var)));
+      auto ref = initialResiduals.emplace(key, value).first;
+      if (reset) ref->second = value;
+      SetHistoryOutputValue(key, value - ref->second);
+    }
+  }
   if (multiZone) loadResiduals("BGS", &CSolver::GetRes_BGS);
 
   SetHistoryOutputValue("MIN_CFL", NEMO_solver->GetMin_CFL_Local());

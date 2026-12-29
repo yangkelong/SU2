@@ -1,6 +1,6 @@
 # 用单位体积残差比较收敛过程
 
-在可压缩有限体积 Euler、Navier–Stokes 或 RANS 算例中，将 `RMS_RES_PER_VOLUME` 加入已有的 `HISTORY_OUTPUT`。可同时记录原来的残差、气动力和迭代耗时。以下示例适用于单区算例。
+在可压缩有限体积 Euler、Navier–Stokes、RANS 或 NEMO 算例中，将 `RMS_RES_PER_VOLUME` 加入已有的 `HISTORY_OUTPUT`。可同时记录原来的残差、气动力和迭代耗时。以下示例适用于单区算例。
 
 ```ini
 HISTORY_OUTPUT= (ITER, FLOW_ITER_TIME, RMS_RES, RMS_RES_PER_VOLUME, AERO_COEFF)
@@ -12,11 +12,15 @@ HISTORY_WRT_FREQ_INNER= 1
 
 | 配置字段 | 历史列 | 范围 |
 |---|---|---|
-| `RMS_DENSITY_PER_VOLUME` | `relVol[Rho]` | 密度 |
+| `RMS_DENSITY_PER_VOLUME` | `relVol[Rho]` | 单组分密度 |
+| `RMS_DENSITY_0_PER_VOLUME` 等 | `relVol[Rho_0]` 等 | NEMO 各组分分密度，按所用气体库顺序 |
+| `RMS_ENERGY_VE_PER_VOLUME` | `relVol[RhoEve]` | NEMO 振动电子能量 |
 | `RMS_MOMENTUM-X_PER_VOLUME` 等 | `relVol[RhoU]`、`relVol[RhoV]`、`relVol[RhoW]` | 动量，Z 仅三维 |
 | `RMS_ENERGY_PER_VOLUME` | `relVol[RhoE]` | 总能量 |
 | `RMS_NU_TILDE_PER_VOLUME` | `relVol[nu]` | SA |
 | `RMS_TKE_PER_VOLUME`、`RMS_DISSIPATION_PER_VOLUME` | `relVol[k]`、`relVol[w]` | SST |
+
+NEMO 的动量和总能量字段沿用上表。组分 0 表示所选气体模型的第一组分，不能将它当作总密度。使用另一套热化学库比较时需先核对组分顺序。CPU 与 GPU 都对同一组方程逐项归一化。
 
 ## 计算方式
 

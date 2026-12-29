@@ -151,6 +151,37 @@ void testLeastSquares(bool weighted) {
 
 TEST_CASE("GG", "[Gradients]") { testGreenGauss<LinearFunction>(); }
 
+TEST_CASE("Green-Gauss for wide NEMO fields and variable subranges", "[Gradients][NEMO]") {
+  struct MultiField : LinearFunction {
+    su2double operator()(unsigned long iPoint, unsigned long iVar) const {
+      return (iVar + 1) * LinearFunction::operator()(iPoint, iVar);
+    }
+    su2double grad(unsigned long, unsigned long iVar, unsigned long iDim) const {
+      return (iVar + 1) * slope[iDim];
+    }
+  } field;
+  // air_11 has 22 gradient components in 3D. Also exercise the upper slots
+  // in the maximum NEMO primitive layout without touching lower variables.
+  const size_t n = field.geometry->GetnPoint(), nd = field.geometry->GetnDim();
+  for (size_t first : {0u, 20u}) {
+    const size_t end = first == 0 ? 22 : 25;
+    C3DDoubleMatrix gradient(n, end, nd);
+    for (size_t i = 0; i < n; ++i)
+      for (size_t k = 0; k < end; ++k)
+        for (size_t j = 0; j < nd; ++j) gradient(i, k, j) = -1.;
+    computeGradientsGreenGauss(nullptr, MPI_QUANTITIES::SOLUTION, PERIODIC_NONE, *field.geometry,
+                               *field.config, field, first, end, -1, gradient);
+    su2double err = 0.;
+    for (size_t i = 0; i < n; ++i)
+      for (size_t k = 0; k < end; ++k)
+        for (size_t j = 0; j < nd; ++j) {
+          const su2double expected = k < first ? -1. : field.grad(i, k, j);
+          err = max(err, abs(gradient(i, k, j) - expected));
+        }
+    CHECK(err < 1.e-9);
+  }
+}
+
 TEST_CASE("LS", "[Gradients]") { testLeastSquares<LinearFunction>(false); }
 
 TEST_CASE("WLS", "[Gradients]") { testLeastSquares<LinearFunction>(true); }

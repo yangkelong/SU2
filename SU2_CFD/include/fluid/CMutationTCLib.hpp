@@ -38,6 +38,7 @@
  * \author:  C. Garbacz
  */
 class CMutationTCLib : public CNEMOGas {
+  friend struct CNEMOGasTableBuilder;
 
 private:
 

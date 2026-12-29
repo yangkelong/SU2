@@ -130,10 +130,12 @@ CNumerics::ResidualType<> CAvgGrad_NEMO::ComputeResidual(const CConfig *config) 
     PrimVar_j[iSpecies] = V_j[iSpecies]/V_j[RHO_INDEX];
     Mean_PrimVar[iSpecies] = 0.5*(PrimVar_i[iSpecies] + PrimVar_j[iSpecies]);
     for (auto iDim = 0ul; iDim < nDim; iDim++) {
-      Mean_GradPrimVar[iSpecies][iDim] = 0.5*(1.0/V_i[RHO_INDEX] * (PrimVar_Grad_i[iSpecies][iDim] -
-                                              PrimVar_i[iSpecies] * PrimVar_Grad_i[RHO_INDEX][iDim]) +
-                                              1.0/V_j[RHO_INDEX] * (PrimVar_Grad_j[iSpecies][iDim] -
-                                              PrimVar_j[iSpecies] * PrimVar_Grad_j[RHO_INDEX][iDim]));
+      su2double left = PrimVar_Grad_i[iSpecies][iDim], right = PrimVar_Grad_j[iSpecies][iDim];
+      if (!config->GetNEMOUseMassFractionGradient()) {
+        left = 1.0/V_i[RHO_INDEX] * (left - PrimVar_i[iSpecies] * PrimVar_Grad_i[RHO_INDEX][iDim]);
+        right = 1.0/V_j[RHO_INDEX] * (right - PrimVar_j[iSpecies] * PrimVar_Grad_j[RHO_INDEX][iDim]);
+      }
+      Mean_GradPrimVar[iSpecies][iDim] = 0.5*(left + right);
     }
   }
 
@@ -280,14 +282,12 @@ CNumerics::ResidualType<> CAvgGradCorrected_NEMO::ComputeResidual(const CConfig 
     PrimVar_j[iSpecies] = V_j[iSpecies]/V_j[RHO_INDEX];
     Mean_PrimVar[iSpecies] = 0.5*(PrimVar_i[iSpecies] + PrimVar_j[iSpecies]);
     for (auto iDim = 0ul; iDim < nDim; iDim++) {
-      Mean_GradPrimVar[iSpecies][iDim] = 0.5*(1.0/V_i[RHO_INDEX] *
-                                              (PrimVar_Grad_i[iSpecies][iDim] -
-                                               PrimVar_i[iSpecies] *
-                                               PrimVar_Grad_i[RHO_INDEX][iDim]) +
-                                              1.0/V_j[RHO_INDEX] *
-                                              (PrimVar_Grad_j[iSpecies][iDim] -
-                                               PrimVar_j[iSpecies] *
-                                               PrimVar_Grad_j[RHO_INDEX][iDim]));
+      su2double left = PrimVar_Grad_i[iSpecies][iDim], right = PrimVar_Grad_j[iSpecies][iDim];
+      if (!config->GetNEMOUseMassFractionGradient()) {
+        left = 1.0/V_i[RHO_INDEX] * (left - PrimVar_i[iSpecies] * PrimVar_Grad_i[RHO_INDEX][iDim]);
+        right = 1.0/V_j[RHO_INDEX] * (right - PrimVar_j[iSpecies] * PrimVar_Grad_j[RHO_INDEX][iDim]);
+      }
+      Mean_GradPrimVar[iSpecies][iDim] = 0.5*(left + right);
     }
   }
   for (auto iVar = nSpecies; iVar < nPrimVar; iVar++) {

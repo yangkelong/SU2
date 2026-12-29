@@ -295,11 +295,12 @@ protected:
     return Q;
   }
 
+ public:
   /*!
    * \brief Returns the axisymmetric factor for a point on a marker.
    */
   template <class GeoNodes>
-  inline su2double GetAxiFactor(bool axisymmetric, const GeoNodes& nodes, unsigned long iPoint,
+  static su2double GetAxiFactor(bool axisymmetric, const GeoNodes& nodes, unsigned long iPoint,
                                 unsigned short iMarker) {
     if (!axisymmetric) return 1.0;
 
@@ -314,6 +315,7 @@ protected:
     return 0.0;
   }
 
+protected:
   /*!
    * \brief Write information to meta data file
    * \param[in] config - Definition of the particular problem per zone.
