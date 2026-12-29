@@ -4,6 +4,7 @@
 #pragma once
 
 #include "NEMOMutation.hpp"
+#include "NEMOMutationDerivative.hpp"
 #include <cmath>
 
 namespace su2gpu::nemo {
@@ -313,6 +314,85 @@ NEMO_MPP_FN double Sources(const Gas& g, const double* v, bool frozen, double* w
   return vt + cv + ce + impact + (g.electrons ? ElasticExchange(g,t,tv,v,total) : 0.);
 }
 
+// Differentiate the same FP64 source function used by the residual, including
+// third bodies, energy carried by the reactions and electron exchange. Keep
+// one implementation for all implicit solver block sizes. The caller owns
+// the residual sign and the multiplication by control volume.
+#ifdef __CUDACC__
+static __device__ __noinline__
+#else
+inline
+#endif
+void SourceJacobian(const Gas& g, int dim, const double* v, const double* eve, bool frozen, double* jac,
+                    double vtLimit = -1.) {
+  const int ns = g.ns, en = ns + dim, nv = en + 2;
+  const auto& m = *g.mutation;
+  double state[maxSpecies+2], base[maxSpecies+1]{}, sample[2][maxSpecies+1], dTemp[maxSpecies+1];
+  double mol = 0., cv = 0., kinetic = 0.;
+  for (int i = 0; i < ns; ++i) {
+    mol += v[i]/g.species[i].mass;
+    // T follows the full heavy-particle sum. The legacy SU2 pressure
+    // derivative uses a different Cv prefix for an ionized mixture.
+    if (i >= g.electrons) cv += v[i]*g.species[i].cvTR;
+  }
+  for (int i = 0; i < dim; ++i) kinetic += 0.5*v[ns+2+i]*v[ns+2+i];
+  for (int i = 0; i < ns+2; ++i) state[i] = v[i];
+  bool haveBase = vtLimit >= 0.;
+  if (haveBase) base[ns] = Sources(g, v, frozen, base);
+  const int rows = haveBase && fabs(base[ns]) > vtLimit ? ns : ns+1;
+  const int first = frozen ? ns : 0;
+  if (first == rows) return;
+
+  // First compute partial derivatives at fixed (rho_s, T, Tve).
+  // Only second-order one-sided stencils need an unperturbed sample.
+  for (int col = 0; col < ns+2; ++col) {
+    const Difference step(v[col], col < ns ? mol*g.species[col].mass : v[col], col >= ns);
+    if (step.usesBase() && !haveBase) {
+      base[ns] = Sources(g, v, frozen, base);
+      haveBase = true;
+    }
+    for (int k = 0; k < 2; ++k) {
+      state[col] = step.point(k+1);
+      sample[k][ns] = Sources(g, state, frozen, sample[k]);
+    }
+    state[col] = v[col];
+
+    // RRHO tabulates the electronic moments separately. The interpolated
+    // heat capacity is not the derivative of the interpolated energy used
+    // by Invert(). Differentiate that energy with the same Tve stencil.
+    double cvve = 0.;
+    if (col == ns+1) {
+      const double t1 = step.point(1), t2 = step.point(2);
+      const Electronic e1(g, t1), e2(g, t2);
+      for (int s = 0; s < ns; ++s) {
+        const auto a = Modes(g, s, t1, e1), b = Modes(g, s, t2, e2);
+        const double r = m.ru/g.species[s].mass;
+        cvve += v[s]*step.slope(eve[s], r*(a.ev + a.ee), r*(b.ev + b.ee));
+      }
+    }
+    for (int i = first; i < rows; ++i) {
+      double* row = jac + (i == ns ? en+1 : i)*nv;
+      const double slope = step.slope(base[i], sample[0][i], sample[1][i]);
+      if (col < ns) {
+        row[col] += slope;
+      } else if (col == ns) {
+        dTemp[i] = slope;
+      } else {
+        // ChemNonEqTTv subtracts rhoEve from total internal energy to
+        // recover T. The electron translation belongs to the Tve pool.
+        const double tr = dTemp[i]/cv, ve = cvve > 0. ? slope/cvve : 0.;
+        for (int s = 0; s < ns; ++s) {
+          const auto& sp = g.species[s];
+          const double etr = m.shift[s]*m.ru/sp.mass + sp.cvTR*v[ns];
+          row[s] += tr*(kinetic - etr) - ve*eve[s];
+        }
+        for (int k = 0; k < dim; ++k) row[ns+k] -= tr*v[ns+2+k];
+        row[en] += tr;
+        row[en+1] += ve - tr;
+      }
+    }
+  }
+}
 
 // In-place LDL^T elimination for the symmetric positive definite, small
 // Chapman-Enskog collision systems. Only x^T A^{-1} x is required, so the

@@ -48,6 +48,12 @@ private:
   es,                                     /*!< \brief Species energies. */
   omega_vec;                              /*!< \brief Dummy vector for vibrational energy source term. */
 
+  const bool implicitSource;              /*!< \brief Implicit source updates need fresh electron collision integrals. */
+  vector<su2double> sourceWork;            /*!< \brief Per-mixture storage for two-temperature source derivatives. */
+
+  /*! \brief Add the chemical or vibration/electronic source derivatives with respect to conserved variables. */
+  void SourceJacobian(bool chemistry, const su2double* V, su2double** jacobian);
+
   su2double Tref;                         /*!< \brief Reference temperature. */
 
 public:
@@ -101,6 +107,10 @@ public:
    * \brief Compute vibrational energy source term.
    */
   su2double ComputeEveSourceTerm() final;
+
+  /*! \brief Linearize the full Mutation++ vibration/electronic energy transfer. */
+  void GetEveSourceTermJacobian(const su2double* V, const su2double* eve, const su2double* cvve,
+                               const su2double* dTdU, const su2double* dTvedU, su2double** val_jacobian) final;
 
   /*!
    * \brief Compute species enthalpies.

@@ -859,7 +859,7 @@ void CNEMOEulerSolver::Source_Residual(CGeometry *geometry, CSolver **solver_con
     }
 
     /*--- Compute vibrational energy relaxation ---*/
-    /// NOTE: Jacobians don't account for relaxation time derivatives
+    // SU2_NONEQ freezes relaxation times. Mutation++ differentiates the full transfer source.
 
     if (!monoatomic){
       auto residual = numerics->ComputeVibRelaxation(config);
@@ -1487,6 +1487,20 @@ void CNEMOEulerSolver::BC_Sym_Plane(CGeometry *geometry, CSolver **solver_contai
 
       /*--- If using implicit time-stepping, calculate b.c. contribution to Jacobian ---*/
       if (implicit) {
+
+        // The stationary slip/symmetry flux above contains pressure only.
+        // Its linearization must not leak species or energy through a
+        // normal momentum correction. Preserve the legacy SU2_NONEQ block.
+        if (config->GetKind_FluidModel() == MUTATIONPP) {
+          const auto dPdU = nodes->GetdPdU(iPoint);
+          for (unsigned short i = 0; i < nVar; ++i)
+            std::fill_n(Jacobian_i[i], nVar, 0.0);
+          for (unsigned short k = 0; k < nDim; ++k)
+            for (unsigned short j = 0; j < nVar; ++j)
+              Jacobian_i[nSpecies+k][j] = -Normal[k] * dPdU[j];
+          Jacobian.AddBlock2Diag(iPoint, Jacobian_i);
+          continue;
+        }
 
         /*--- Allocate arrays needed for implicit solver ---*/
         su2double Velocity[MAXNDIM] = {0.0};

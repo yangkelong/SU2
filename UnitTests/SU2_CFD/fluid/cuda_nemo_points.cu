@@ -36,7 +36,8 @@ void LaunchLimiter(Options opts, LimiterStencil* s) {
   AtEdges<dim><<<(s->m + 31)/32, 32>>>(opts, s);
 }
 
-__global__ void EvaluatePoints(const Gas* table, bool frozen, int count, Point* points) {
+__global__ void EvaluatePoints(const Gas* table, bool frozen, int count, Point* points,
+                               double* jacobian, double vtLimit) {
   int i = blockDim.x * blockIdx.x + threadIdx.x;
   if (i >= count) return;
   auto& p = points[i];
@@ -44,6 +45,12 @@ __global__ void EvaluatePoints(const Gas* table, bool frozen, int count, Point* 
   if (p.valid && table->transport.method != TransportTable::Method::None)
     p.transport = TransportProperties(*table, p.v, 3);
   if (p.valid) p.omega = Sources<3>(*table, p.v, frozen, p.ws);
+#ifdef SU2_CUDA_MPP
+  if (p.valid && jacobian) {
+    const int nv = table->ns + 5;
+    rrho::SourceJacobian(*table, 3, p.v, p.eve, frozen, jacobian + i*nv*nv, vtLimit);
+  }
+#endif
 }
 
 void Check(cudaError_t status) {
@@ -51,15 +58,19 @@ void Check(cudaError_t status) {
 }
 }  // namespace
 
-void Evaluate(const Gas& table, bool frozen, int count, Point* points) {
+void Evaluate(const Gas& table, bool frozen, int count, Point* points,
+              double* jacobian, double vtLimit) {
   Gas* g = nullptr;
 #ifdef SU2_CUDA_MPP
   MutationTable* m = nullptr;
   double *electronic = nullptr, *collision = nullptr;
 #endif
   Point* p = nullptr;
+  double* j = nullptr;
+  const size_t jacBytes = count * (table.ns + 5) * (table.ns + 5) * sizeof(double);
   const auto bytes = count * sizeof(Point);
   auto release = [&] {
+    if (j) cudaFree(j);
     cudaFree(p);
     cudaFree(g);
 #ifdef SU2_CUDA_MPP
@@ -94,9 +105,15 @@ void Evaluate(const Gas& table, bool frozen, int count, Point* points) {
 #endif
     Check(cudaMemcpy(g, &snapshot, sizeof(Gas), cudaMemcpyHostToDevice));
     Check(cudaMemcpy(p, points, bytes, cudaMemcpyHostToDevice));
-    EvaluatePoints<<<(count + 63) / 64, 64>>>(g, frozen, count, p);
+    if (jacobian) {
+      if (!table.mutation) throw std::runtime_error("Expected a Mutation++ test mixture.");
+      Check(cudaMalloc(&j, jacBytes));
+      Check(cudaMemset(j, 0, jacBytes));
+    }
+    EvaluatePoints<<<(count + 63) / 64, 64>>>(g, frozen, count, p, j, vtLimit);
     Check(cudaGetLastError());
     Check(cudaMemcpy(points, p, bytes, cudaMemcpyDeviceToHost));
+    if (j) Check(cudaMemcpy(jacobian, j, jacBytes, cudaMemcpyDeviceToHost));
   } catch (...) {
     release();
     throw;

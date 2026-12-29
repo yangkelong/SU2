@@ -28,8 +28,25 @@
 #if defined(HAVE_MPP) && !defined(CODI_REVERSE_TYPE) && !defined(CODI_FORWARD_TYPE)
 
 #include "../../include/fluid/CMutationTCLib.hpp"
+#include "../../include/fluid/cuda/NEMOMutationDerivative.hpp"
+#include <algorithm>
 
-CMutationTCLib::CMutationTCLib(const CConfig* config, unsigned short val_nDim): CNEMOGas(config, val_nDim){
+namespace {
+// The library caches Debye-Huckel collision integrals using an absolute
+// tolerance of 1e-10 for changes in temperature and Debye length combined.
+// An electron density perturbation at fixed Tv can fall below that threshold.
+// Query at a different electron temperature first, then restore the requested
+// state. Only the collision integral is queried at the auxiliary temperature.
+void SetElectronTransferState(Mutation::Mixture& gas, const double* rho, const double* temp) {
+  const double probe[] = {temp[0], temp[1] < 40000. ? temp[1] + 1. : temp[1] - 1.};
+  gas.setState(rho, probe, 1);
+  gas.collisionDB().Q11ei();
+  gas.setState(rho, temp, 1);
+}
+}  // namespace
+
+CMutationTCLib::CMutationTCLib(const CConfig* config, unsigned short val_nDim)
+    : CNEMOGas(config, val_nDim), implicitSource(config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT) {
 
   Mutation::MixtureOptions opt(gas_model);
   string transport_model;
@@ -38,6 +55,7 @@ CMutationTCLib::CMutationTCLib(const CConfig* config, unsigned short val_nDim): 
   Cv_ks.resize(nEnergyEq*nSpecies,0.0);
   es.resize(nEnergyEq*nSpecies,0.0);
   omega_vec.resize(1,0.0);
+  sourceWork.resize(9 * nSpecies + 2);
   CatRecombTable.resize(nSpecies,2) = 0;
 
   /*--- Set up inputs to define type of mixture in the Mutation++ library ---*/
@@ -167,17 +185,124 @@ vector<su2double>& CMutationTCLib::ComputeNetProductionRates(bool implicit, cons
                                                su2double **val_jacobian){
 
   mix->netProductionRates(ws.data());
+  if (implicit) SourceJacobian(true, V, val_jacobian);
 
   return ws;
 }
 
 su2double CMutationTCLib::ComputeEveSourceTerm(){
 
+  if (nEl && implicitSource) SetElectronTransferState(*mix, rhos.data(), temperatures.data());
   mix->energyTransferSource(omega_vec.data());
 
   omega = omega_vec[0];
 
   return omega;
+}
+
+void CMutationTCLib::GetEveSourceTermJacobian(const su2double* V, const su2double* eve, const su2double* cvve,
+                                             const su2double* dTdU, const su2double* dTvedU,
+                                             su2double** val_jacobian) {
+  SourceJacobian(false, V, val_jacobian);
+}
+
+void CMutationTCLib::SourceJacobian(bool chemistry, const su2double* V, su2double** jacobian) {
+  using su2gpu::nemo::rrho::Difference;
+
+  // The two source calls each receive a cleared matrix. Mutation++ already
+  // includes chemical energy transfer in energyTransferSource(), so the
+  // species call must not add anything to the vibration/electronic row.
+  const unsigned energy = nSpecies + nDim, vib = energy + 1;
+  const unsigned first = chemistry ? 0 : vib, rows = chemistry ? nSpecies : 1;
+  auto* state = sourceWork.data();
+  auto* temps = state + nSpecies;
+  auto* f1 = temps + 2;
+  auto* f2 = f1 + nSpecies;
+  auto* dSdT = f2 + nSpecies;
+  auto* dSdTv = dSdT + nSpecies;
+  auto* energy1 = dSdTv + nSpecies;
+  auto* energy2 = energy1 + 2 * nSpecies;
+  std::copy_n(rhos.data(), nSpecies, state);
+  temps[0] = T;
+  temps[1] = Tve;
+  mix->getEnergiesMass(es.data());
+  mix->getCvsMass(Cv_ks.data());
+  su2double cvTr = 0., cvVe = 0., molarDensity = 0.;
+  for (unsigned s = 0; s < nSpecies; ++s) {
+    molarDensity += rhos[s] / MolarMass[s];
+    cvTr += rhos[s] * Cv_ks[s];
+  }
+
+  // Differentiate the complete library sources at fixed (rho_s, T, Tv).
+  // The molar scale also gives the electron an appropriate mass increment.
+  // Perturb only the scratch state and leave the caller's rates intact.
+  su2double transfer = 0.;
+  bool needTransfer = !chemistry;
+  const bool electrons = nEl && !chemistry;
+  for (unsigned k = 0; k < nSpecies + 2u; ++k) {
+    const auto x = state[k];
+    const bool temperature = k >= nSpecies;
+    const Difference diff(x, temperature ? x : molarDensity * MolarMass[k], temperature);
+    if (diff.usesBase() && needTransfer) {
+      if (electrons)
+        SetElectronTransferState(*mix, rhos.data(), temperatures.data());
+      else
+        mix->setState(rhos.data(), temperatures.data(), 1);
+      mix->energyTransferSource(&transfer);
+      needTransfer = false;
+    }
+    const auto sample = [&](int point, su2double* values) {
+      state[k] = diff.point(point);
+      // Refresh both perturbed electron states and the first return to the
+      // original electron density. The remaining rho columns leave ne fixed.
+      if (electrons && (k == 0 || (k == 1 && point == 1)))
+        SetElectronTransferState(*mix, state, temps);
+      else
+        mix->setState(state, temps, 1);
+      if (k == nSpecies + 1u) mix->getEnergiesMass(point == 1 ? energy1 : energy2);
+      if (chemistry)
+        mix->netProductionRates(values);
+      else
+        mix->energyTransferSource(values);
+    };
+    sample(1, f1);
+    sample(2, f2);
+    state[k] = x;
+    if (k == nSpecies + 1u) {
+      // The library interpolates electronic energy moments separately.
+      // Differentiate the actual tabulated energy used by solveEnergies.
+      for (unsigned s = 0; s < nSpecies; ++s) {
+        const auto j = nSpecies + s;
+        cvVe += rhos[s] * diff.slope(es[j], energy1[j], energy2[j]);
+      }
+    }
+    for (unsigned i = 0; i < rows; ++i) {
+      const auto slope = diff.slope(chemistry ? ws[i] : transfer, f1[i], f2[i]);
+      if (!temperature)
+        jacobian[first + i][k] += slope;
+      else
+        (k == nSpecies ? dSdT : dSdTv)[i] = slope;
+    }
+  }
+
+  mix->setState(rhos.data(), temperatures.data(), 1);
+  su2double speed2 = 0.;
+  const auto* velocity = V + nSpecies + 2;
+  for (unsigned d = 0; d < nDim; ++d) speed2 += velocity[d] * velocity[d];
+
+  // Chain the two temperature derivatives through the actual energy
+  // inversion, independently of the approximate inviscid flux derivatives.
+  // ChemNonEqTTv includes electron translation in both energy pools.
+  for (unsigned i = 0; i < rows; ++i) {
+    auto* row = jacobian[first + i];
+    const auto a = dSdT[i] / cvTr;
+    const auto b = cvVe > 0. ? dSdTv[i] / cvVe : 0.;
+    for (unsigned s = 0; s < nSpecies; ++s)
+      row[s] += a * (0.5 * speed2 - (es[s] - es[nSpecies + s])) - b * es[nSpecies + s];
+    for (unsigned d = 0; d < nDim; ++d) row[nSpecies + d] -= a * velocity[d];
+    row[energy] += a;
+    row[vib] += b - a;
+  }
 }
 
 vector<su2double>& CMutationTCLib::ComputeSpeciesEnthalpy(su2double val_T, su2double val_Tve, su2double *val_eves){

@@ -42,7 +42,7 @@ class CUpwAUSM_SLAU_Base_NEMO : public CNEMONumerics {
 
   su2double* Fc_L = nullptr;
   su2double* Fc_R = nullptr;
-  su2double* Fc_LR = nullptr;
+  bool symmetricStagnation = false;  /*!< Use a symmetric split derivative at zero mass flux. */
   su2double* dM_LP = nullptr;
   su2double* dM_RM = nullptr;
   su2double* dP_LP = nullptr;

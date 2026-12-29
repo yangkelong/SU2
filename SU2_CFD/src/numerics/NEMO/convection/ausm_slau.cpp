@@ -36,6 +36,7 @@ CUpwAUSM_SLAU_Base_NEMO::CUpwAUSM_SLAU_Base_NEMO(unsigned short val_nDim, unsign
   if (config->GetDynamic_Grid() && (SU2_MPI::GetRank() == MASTER_NODE))
     cout << "WARNING: Grid velocities are NOT yet considered in AUSM-type schemes." << endl;
 
+  symmetricStagnation = config->GetKind_FluidModel() == MUTATIONPP;
   implicit = (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT);
 
   rhos_i = new su2double[nSpecies];
@@ -105,17 +106,15 @@ void CUpwAUSM_SLAU_Base_NEMO::ComputeJacobian(su2double** val_Jacobian_i, su2dou
     }
   }
 
-  /*--- Determine proper flux and soundspeed ---*/
-  if (M_F >= 0.0)
-    Fc_LR = Fc_L;
-  else
-    Fc_LR = Fc_R;
-
-  su2double A_LR = 0;
-  if (M_F >= 0.0)
-    A_LR = A_F[0];
-  else
-    A_LR = A_F[1];
+  // The upwind derivative at M_F == 0 has two one-sided limits. For
+  // Mutation++ average them so reversing an MPI face preserves the block.
+  const auto* Fc_LR = M_F >= 0.0 ? Fc_L : Fc_R;
+  const su2double A_LR = M_F >= 0.0 ? A_F[0] : A_F[1];
+  const bool centered = symmetricStagnation && M_F == 0.0;
+  const auto splitDerivative = [&](unsigned short i, const su2double& dm) -> su2double {
+    if (centered) return dm * (0.5 * (A_F[0] * Fc_L[i] + A_F[1] * Fc_R[i]));
+    return dm * Fc_LR[i] * A_LR;
+  };
 
   /*--- Sound speed derivatives: Species density ---*/
 
@@ -248,7 +247,7 @@ void CUpwAUSM_SLAU_Base_NEMO::ComputeJacobian(su2double** val_Jacobian_i, su2dou
     /*--- dM contribution ---*/
     for (auto iVar = 0ul; iVar < nVar; iVar++) {
       for (auto jVar = 0ul; jVar < nVar; jVar++) {
-        Jacobian_i[iVar][jVar] += dM_LP[jVar] * Fc_LR[iVar] * A_LR;
+        Jacobian_i[iVar][jVar] += splitDerivative(iVar, dM_LP[jVar]);
       }
     }
 
@@ -350,7 +349,7 @@ void CUpwAUSM_SLAU_Base_NEMO::ComputeJacobian(su2double** val_Jacobian_i, su2dou
     /*--- Jacobian contribution: dM terms ---*/
     for (auto iVar = 0ul; iVar < nVar; iVar++) {
       for (auto jVar = 0ul; jVar < nVar; jVar++) {
-        Jacobian_j[iVar][jVar] += dM_RM[jVar] * Fc_LR[iVar] * A_LR;
+        Jacobian_j[iVar][jVar] += splitDerivative(iVar, dM_RM[jVar]);
       }
     }
 

@@ -275,6 +275,28 @@ def tests(include_mpp, restart=False, blocks=False, time_combinations=False, out
             MARKER_ISOTHERMAL="(NONE)", MARKER_HEATFLUX="(wall,0.)")
         add("mpp_co2", hot, FLUID_MODEL="MUTATIONPP", GAS_MODEL="CO2_8", IONIZATION="YES",
             GAS_COMPOSITION="(1.e-8,1.e-4,1.e-4,.09,.11,.02,.55,.22979999)", FROZEN_MIXTURE="YES")
+        # Mutation++ uses N, O, NO, N2, O2, unlike native AIR-5.
+        add("mpp_implicit_air5", neutral, implicit, CFL_NUMBER=.5)
+        add("mpp_implicit_zero", neutral, implicit, GAS_COMPOSITION="(0,0,0,.77,.23)", CFL_NUMBER=.25)
+        add("mpp_implicit_frozen", neutral, implicit, FROZEN_MIXTURE="YES", CFL_NUMBER=.5)
+        add("mpp_implicit_lusgs", neutral, implicit, LINEAR_SOLVER_PREC="LU_SGS", CFL_NUMBER=.5)
+        add("mpp_implicit_muscl", neutral, implicit, second, CONV_NUM_METHOD_FLOW="ROE")
+        add("mpp_implicit_ns", neutral, implicit, visc, TRANSPORT_COEFF_MODEL="WILKE")
+        add("mpp_implicit_ce", neutral, implicit, visc, TRANSPORT_COEFF_MODEL="CHAPMANN-ENSKOG")
+        add("mpp_implicit_wall", neutral, implicit, visc, TRANSPORT_COEFF_MODEL="WILKE",
+            CATALYTIC_WALL="(wall)", SUPERCATALYTIC_WALL="YES", SUPERCATALYTIC_WALL_COMPOSITION="(0,0,0,.77,.23)")
+        add("mpp_implicit_3d", neutral, implicit, dim=3, CFL_NUMBER=.4, LINEAR_SOLVER_PREC="LU_SGS")
+        add("mpp_implicit_air11", next(x.options for x in out if x.name == "mpp_ion"), implicit)
+        co2 = next(x.options for x in out if x.name == "mpp_co2")
+        add("mpp_implicit_co2", co2, implicit)
+        add("mpp_implicit_co2_ns", co2, implicit, visc, MARKER_ISOTHERMAL="(NONE)", MARKER_HEATFLUX="(wall,0.)")
+        add("mpp_implicit_air11_euler", next(x.options for x in out if x.name == "mpp_ion"), implicit,
+            SOLVER="NEMO_EULER", MARKER_HEATFLUX="(NONE)", MARKER_EULER="(wall)")
+        add("mpp_implicit_hot", neutral, implicit, hot, VT_RESIDUAL_LIMITING="YES")
+        for dim in (2, 3):
+            base_closed = next(x.options for x in out if x.name == f"closed_ns_gg_{dim}d")
+            add(f"closed_ns_mpp_{dim}d", base_closed, neutral, implicit, dim=dim, TRANSPORT_COEFF_MODEL="WILKE",
+                LINEAR_SOLVER_ITER=12, LINEAR_SOLVER_ERROR=1.e-12)
     if outlets:
         gas_cases = ("argon", "nitrogen", "air7")
         if include_mpp:
@@ -371,7 +393,7 @@ class MPI:
     transport: str
 
 
-def limiter_initial_state(path, mesh, closed=False):
+def limiter_initial_state(path, mesh, closed=False, mpp=False):
     """A resolved nonuniform AIR-5 state for direct comparisons of raw limiter values."""
     dim = mesh.dim
     xyz = mesh.xy
@@ -384,6 +406,8 @@ def limiter_initial_state(path, mesh, closed=False):
         vel.fill(0.)
     ev = rho*(5.e5 + 1.e5*np.cos(phase-.4))
     et = rho*(3.35e6 + 1.6e5*np.sin(phase+.1) + .5*np.square(vel).sum(1)) + ev
+    if mpp:
+        rhos = rhos[:, [3, 4, 2, 0, 1]]
     data = np.column_stack([np.arange(len(xyz)), xyz, rhos, rho[:, None]*vel, et, ev])
     labels = ["PointID", *"xyz"[:dim], *(f"Density_{i}" for i in range(5)),
               *(f"Momentum_{k}" for k in "xyz"[:dim]), "Energy", "Energy_ve"]
@@ -471,7 +495,7 @@ def launch(case, path, binary, target, checkpoints=None, block_solve=None, mpi=N
     if case.name.startswith("pulse_limiter_"):
         limiter_initial_state(path, mesh)
     if case.name.startswith("closed_ns_"):
-        limiter_initial_state(path, mesh, closed=True)
+        limiter_initial_state(path, mesh, closed=True, mpp=case.options["FLUID_MODEL"] == "MUTATIONPP")
     opts = case.options.copy()
     if checkpoints is not None:
         # Use a nested input path longer than the former 100-byte restart buffer.
@@ -538,6 +562,10 @@ def launch(case, path, binary, target, checkpoints=None, block_solve=None, mpi=N
         if opts.get("NEWTON_KRYLOV") == "YES":
             check("matrix_free=YES" in log and "startup=NO" in log, "Did not exercise Newton products")
         elif opts["TIME_DISCRE_FLOW"] == "EULER_IMPLICIT":
+            if opts["FLUID_MODEL"] == "MUTATIONPP":
+                chemistry = "FROZEN" if opts.get("FROZEN_MIXTURE") == "YES" else "ON"
+                check(f"Mutation++ implicit Jacobian: chemistry={chemistry} energy_transfer=ON" in log,
+                      "Missing device Mutation++ linearization")
             prec = opts["LINEAR_SOLVER_PREC"]
             if prec.startswith("Q_"):
                 check("quantization=OFF precision=FP64" in log, "Did not verify NEMO Q_* compatibility")
@@ -662,6 +690,9 @@ def closed_balance(case, folder, files):
 
     def integral(rhos, energy):
         # Use conserved()'s species order and atomic masses, including N and O in NO.
+        if case.options["FLUID_MODEL"] == "MUTATIONPP":
+            check(case.options["GAS_MODEL"] == "air_5", "Unknown Mutation++ species order")
+            rhos = rhos[:, [3, 4, 2, 0, 1]]
         state = np.column_stack((rhos, np.zeros((len(vol), 3)), energy))
         quantities = conserved(state)[:, [0, 1, 2, 6]]
         return np.sum(vol[:, None] * quantities, axis=0, dtype=np.longdouble)
@@ -680,9 +711,27 @@ def closed_balance(case, folder, files):
     return dict(zip(names, map(float, worst)))
 
 
+def mpp_convergence(case, h):
+    """Require a sustained six-decade decrease in every species and both energy equations."""
+    check(np.all(h["Nonphysical_Points"] == 0), f"{case.name}: nonphysical points")
+    keys = [f"rms[Rho_{s}]" for s in range(5)] + ["rms[RhoE]", "rms[RhoEve]"]
+    drops = np.array([h[k][0] - h[k] for k in keys])
+    # Do not count a transient crossing. Require the entire tail, at least 20 samples.
+    stable = np.minimum.accumulate(drops.min(axis=0)[::-1])[::-1]
+    passed = np.flatnonzero(stable >= 6.)
+    check(len(passed) >= 20, f"{case.name}: last 20 steps dropped by only {stable[-20]:.3f} decades")
+    step = int(passed[0]) + 1
+    return dict(first_sustained_step=step, seconds_to_target=math.fsum(h["FlowIterTime(s)"][:step]),
+                min_drop_last20=float(stable[-20]),
+                drops_last20=dict(zip(keys, map(float, drops[:, -20:].min(axis=1)))))
+
+
 def compare(case, folder):
     cpu, gpu = folder / "cpu", folder / "gpu"
     check((cpu / "mesh.su2").read_bytes() == (gpu / "mesh.su2").read_bytes(), "Different grids")
+    if case.name.startswith("closed_ns_"):
+        check((cpu / "pulse_00000.csv").read_bytes() == (gpu / "pulse_00000.csv").read_bytes(),
+              "Different closed-domain initial states")
     if case.name.startswith("pulse_limiter_"):
         check((cpu / "pulse.csv").read_bytes() == (gpu / "pulse.csv").read_bytes(), "Different initial data")
     raw = (gpu / "run.cfg").read_text()
@@ -752,7 +801,10 @@ def compare(case, folder):
            for key, v in ch.items() if key.startswith("rms[")}
     check(rms, "No residual history")
     seconds = {name: math.fsum(data["FlowIterTime(s)"]) for name, data in (("cpu", ch), ("gpu", gh))}
-    return dict(case=case.name, tolerance=case.tol, fields=values, history=hist, rms=rms, seconds=seconds,
+    convergence = {}
+    if case.name.startswith("mpp_convergence_"):
+        convergence = dict(cpu=mpp_convergence(case, ch), gpu=mpp_convergence(case, gh))
+    return dict(case=case.name, convergence=convergence, tolerance=case.tol, fields=values, history=hist, rms=rms, seconds=seconds,
                 volume_oracle=volume_errors, surface=surfaces, balance=balance,
                 linear_mismatches=int(np.count_nonzero(ch["Linear_Solver_Iterations"] != gh["Linear_Solver_Iterations"])),
                 steps=len(gh["FlowIterTime(s)"]), final_hash=sha256((gpu / file_list[-1]).read_bytes()).hexdigest())
@@ -836,6 +888,8 @@ def main():
     ap.add_argument("--parity", action="store_true",
                     help="Include zero tolerance, Full-MG startup, internal planes and surface integrals")
     ap.add_argument("--mpp", action="store_true", help="Include external Mutation++ cases")
+    ap.add_argument("--mpp-convergence", action="store_true",
+                    help="Only run 300-step Mutation++ 2D/3D implicit wedges (requires --mpp)")
     ap.add_argument("--gas-matrix", action="store_true",
                     help="Run only the gas/flux matrix (192 native or 96 explicit Mutation++ cases with --mpp)")
     ap.add_argument("--restart", action="store_true", help="Include binary restart interchange in both directions")
@@ -879,6 +933,18 @@ def main():
         if args.parity or args.restart or args.blocks or args.time_combinations or args.outlets or args.spatial:
             ap.error("--gas-matrix is a separate suite, use --mpp to select the Mutation++ matrix")
         candidates = gas_matrix({case.name: case for case in candidates}, args.mpp)
+    if args.mpp_convergence:
+        if not args.mpp or any((args.gas_matrix, args.parity, args.restart, args.blocks, args.time_combinations,
+                               args.outlets, args.spatial)):
+            ap.error("--mpp-convergence is a separate suite and requires --mpp")
+        source = {c.name: c for c in candidates}
+        candidates = []
+        for name in ("mpp_implicit_air5", "mpp_implicit_3d"):
+            orig = source[name]
+            opts = dict(orig.options, ITER=300, CONV_STARTITER=301, CFL_NUMBER=4., LINEAR_SOLVER_PREC="LU_SGS",
+                        LINEAR_SOLVER_ITER=12, LINEAR_SOLVER_ERROR=0.,
+                        HISTORY_OUTPUT=orig.options["HISTORY_OUTPUT"][:-1] + ",NONPHYSICAL_POINTS)")
+            candidates.append(Run(f"mpp_convergence_{orig.dim}d", orig.dim, opts))
     selection = [c for c in candidates if (not args.names or c.name in args.names)
                  and not (args.omit_fgcrodr and c.name in ("fgcrodr", "zero_fgcrodr"))]
     if not selection or set(args.names or []) - {c.name for c in selection}:

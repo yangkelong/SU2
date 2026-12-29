@@ -96,7 +96,10 @@ struct RateSlope {
 
 template <unsigned ns, unsigned dim>
 __device__ void SourceJacobian(const Gas& g, const double* v, const double* eve, const Derivatives<ns, dim>& d,
-                               bool frozen, double* jac) {
+                               bool frozen, double* jac, [[maybe_unused]] double vtLimit = -1.) {
+#ifdef SU2_CUDA_MPP
+  if (g.mutation) return rrho::SourceJacobian(g, dim, v, eve, frozen, jac, vtLimit);
+#endif
   constexpr int nv = ns + 2 + dim, vib = nv - 1;
   const double temp = v[ns], tv = v[ns + 1];
   double number = 0, mol = 0, cvve[ns];
@@ -146,7 +149,7 @@ __device__ void SourceJacobian(const Gas& g, const double* v, const double* eve,
 // Left or right partial derivative of the face flux. At boundaries only
 // the interior (left) block enters the matrix, including at the outlet.
 template <unsigned ns, unsigned dim, bool left>
-__device__ void FaceJacobian(const AusmInterface<ns, dim>& face, const double* l, const double* r,
+__device__ void FaceJacobian(const Gas& gas, const AusmInterface<ns, dim>& face, const double* l, const double* r,
                              const double* el, const double* er, const Derivatives<ns, dim>& d, double* block,
                              double commonSound = 0.) {
   constexpr int en = ns + dim, nv = en + 2;
@@ -165,6 +168,22 @@ __device__ void FaceJacobian(const AusmInterface<ns, dim>& face, const double* l
   fc[en + 1] *= up[nv + 1];
   for (int k = 0; k < dim; ++k) fc[ns + k] = up[nv + 1] * up[ns + 2 + k];
   fc[en] = up[nv + 1] * up[nv + 2];
+  double sound = commonSound > 0. ? commonSound : up[nv + 3];
+  // At stagnation both ranks must take the same derivative of the split
+  // flux. fc is the left state here and every term multiplied by mf vanishes.
+  if (gas.mutation && mf == 0.) {
+    const double ar = commonSound > 0. ? commonSound : r[nv + 3];
+    double eveR = 0.;
+    for (int s = 0; s < ns; ++s) {
+      eveR += r[s] * er[s] / r[nv + 1];
+      fc[s] = 0.5 * (sound * fc[s] + ar * r[s]);
+    }
+    for (int k = ns; k < en; ++k)
+      fc[k] = 0.5 * (sound * fc[k] + ar * (r[nv + 1] * r[k + 2]));
+    fc[en] = 0.5 * (sound * fc[en] + ar * (r[nv + 1] * r[nv + 2]));
+    fc[en + 1] = 0.5 * (sound * fc[en + 1] + ar * (r[nv + 1] * eveR));
+    sound = 1.;
+  }
   for (int j = 0; j < nv; ++j) {
     double dm = 0, dp = 0;
     if (upstream || fabs(mf) <= 1) {
@@ -187,7 +206,7 @@ __device__ void FaceJacobian(const AusmInterface<ns, dim>& face, const double* l
         const double df = (i == j ? 1. : 0.) + (i == en ? d.dp[j] : 0.);
         val = mf * (fc[i] * d.da[j] + a * df);
       }
-      val += dm * fc[i] * (commonSound > 0. ? commonSound : up[nv + 3]);
+      val += dm * fc[i] * sound;
       if (i >= ns && i < en) val += dp * face.unit[i - ns];
       block[i * nv + j] = val * face.area;
     }
@@ -195,11 +214,14 @@ __device__ void FaceJacobian(const AusmInterface<ns, dim>& face, const double* l
 }
 
 template <unsigned ns, unsigned dim>
-__device__ void AddWall(const double* n, const double* v, const double* u, const Derivatives<ns, dim>& d, double* diag) {
+__device__ void AddWall(const double* n, const double* v, const double* u, const Derivatives<ns, dim>& d,
+                        bool pressureOnly, double* diag) {
   constexpr int en = ns + dim, nv = en + 2;
   for (int k = 0; k < dim; ++k) {
     const int col = ns + k;
     for (int j = 0; j < nv; ++j) diag[col * nv + j] += d.dp[j] * n[k];
+    // Mutation++ uses the exact pressure-only wall flux linearization.
+    if (pressureOnly) continue;
     for (int s = 0; s < ns; ++s) diag[s * nv + col] += v[s] / v[nv + 1] * n[k];
     for (int j = 0; j < dim; ++j) diag[(ns + j) * nv + col] += v[ns + 2 + j] * n[k];
     diag[en * nv + col] += v[nv + 2] * n[k];

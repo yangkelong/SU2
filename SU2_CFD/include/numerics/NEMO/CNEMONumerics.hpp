@@ -185,7 +185,7 @@ public:
     /*--- Need to avoid size of 1 otherwise the type becomes a vector (without [i][j]). ---*/
     constexpr unsigned short nSpeciesDummy = (NSPECIES == 1) ? 2 : NSPECIES;
     Matrix<nSpeciesDummy, nSpeciesDummy> dJdr_i, dJdr_j;
-    Matrix<1,NSPECIES> Ys, Ys_i, Ys_j;
+    Matrix<1, NSPECIES> Ys_i, Ys_j;
 
     /*--- Play tricks on the compiler, in static mode use NVAR from the template, in dynamic mode
           use nVar from the class or from the arguments. ---*/
@@ -203,9 +203,9 @@ public:
     if (NSPECIES == DynamicSize) {
       dJdr_i.resize(nSpecies,nSpecies) = su2double(0.0);
       dJdr_j.resize(nSpecies,nSpecies) = su2double(0.0);
-      Ys.resize(1,nSpecies) = su2double(0.0);
-      Ys_i.resize(1,nSpecies) = su2double(0.0);
-      Ys_j.resize(1,nSpecies) = su2double(0.0);
+      // For a C2DContainer row vector the first argument is its length.
+      Ys_i.resize(nSpecies);
+      Ys_j.resize(nSpecies);
     }
 
     /*--- Calculate preliminary geometric quantities ---*/
@@ -233,7 +233,6 @@ public:
     su2double sumY_i = 0.0;
     su2double sumY_j = 0.0;
     for (auto iSpecies = 0; iSpecies < nSpecies; iSpecies++) {
-      Ys[iSpecies]   = val_Mean_PrimVar[RHOS_INDEX+iSpecies];
       Ys_i[iSpecies] = V_i[RHOS_INDEX+iSpecies]/V_i[RHO_INDEX];
       Ys_j[iSpecies] = V_j[RHOS_INDEX+iSpecies]/V_j[RHO_INDEX];
 

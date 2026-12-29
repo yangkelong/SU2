@@ -306,8 +306,8 @@ __device__ __noinline__ void PlusFlux(const Gas& gas, Options opt, const double*
   }
   flux[en] = 0.5 * (fl * (l[nv + 1] * l[nv + 2]) + fr * (r[nv + 1] * r[nv + 2])) * face.area;
   flux[en + 1] = 0.5 * (fl * (l[nv + 1] * evl) + fr * (r[nv + 1] * evr)) * face.area;
-  if (jl) FaceJacobian<ns, dim, true>(face, l, r, el, er, dl, jl, a);
-  if (jr) FaceJacobian<ns, dim, false>(face, l, r, el, er, dr, jr, a);
+  if (jl) FaceJacobian<ns, dim, true>(gas, face, l, r, el, er, dl, jl, a);
+  if (jr) FaceJacobian<ns, dim, false>(gas, face, l, r, el, er, dr, jr, a);
 }
 
 template <unsigned ns, unsigned dim>

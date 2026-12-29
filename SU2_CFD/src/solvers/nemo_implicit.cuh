@@ -29,10 +29,10 @@ __global__ void MusclFaces(size_t count, const Edge* edges, const Gas* g, Recons
   Derivatives<ns, dim> d;
   if (firstL || faceJac) d.Set(*g, vl, el);
   else d.SetExtrapolated(*g, vl);
-  FaceJacobian<ns, dim, true>(face, vl, vr, el, er, d, block);
+  FaceJacobian<ns, dim, true>(*g, face, vl, vr, el, er, d, block);
   if (firstR || faceJac) d.Set(*g, vr, er);
   else d.SetExtrapolated(*g, vr);
-  FaceJacobian<ns, dim, false>(face, vl, vr, el, er, d, block + nv * nv);
+  FaceJacobian<ns, dim, false>(*g, face, vl, vr, el, er, d, block + nv * nv);
 }
 
 // The two edge blocks are dF/dU_left and dF/dU_right. The right row
@@ -81,9 +81,9 @@ __global__ void EdgeBlocks(size_t count, const Edge* edges, double* jac, const G
   double* block = jac + 2 * i * nv * nv;
   Derivatives<ns, dim> d;
   d.Set(*g, vl, el);
-  FaceJacobian<ns, dim, true>(face, vl, vr, el, er, d, block);
+  FaceJacobian<ns, dim, true>(*g, face, vl, vr, el, er, d, block);
   d.Set(*g, vr, er);
-  FaceJacobian<ns, dim, false>(face, vl, vr, el, er, d, block + nv * nv);
+  FaceJacobian<ns, dim, false>(*g, face, vl, vr, el, er, d, block + nv * nv);
 }
 
 template <unsigned nv>
@@ -133,7 +133,7 @@ __global__ void FinishPeriodicRows(size_t count, const unsigned* points, const u
     const auto* v = prim + i*(nv+6);
     Derivatives<ns,dim> d;
     d.Set(*gas, v, eve+i*ns);
-    AddWall<ns,dim>(b.normal, v, u+i*nv, d, row);
+    AddWall<ns,dim>(b.normal, v, u+i*nv, d, gas->mutation != nullptr, row);
   }
   const double delta = volume[i] / (dt ? dt[i] : opt.dt);
   for (unsigned k = 0; k < nv; ++k) row[k*(nv+1)] += delta;
@@ -159,13 +159,11 @@ __global__ void Diagonal(size_t n, Matrix<ns + 2 + dim> mat, const Gas* g, Optio
     const auto* a = mat.edgeJac + (size_t(abs(id) - 1) * 2 + (id < 0)) * block;
     for (unsigned j = 0; j < block; ++j) diag[j] += id > 0 ? a[j] : -a[j];
   }
-  // CMutationTCLib supplies no chemistry or VT Jacobian to the CPU solver.
-  // Native single-species ARGON has fixed Tve. CNEMOEulerSolver skips
-  // both chemistry and VT for this gas, including their Jacobians. Keep
-  // monatomic constituents of reacting mixtures in the mixture Jacobian.
-  if constexpr (ns > 1) {
-    if (!g->mutation) SourceJacobian<ns, dim>(*g, v, ev, d, opts.frozen, scratch);
-  }
+  // Native single-species ARGON has fixed Tve. A single Mutation++
+  // molecule can still relax. The VT cap applies to the integrated source.
+  if (ns > 1 || g->mutation)
+    SourceJacobian<ns, dim>(*g, v, ev, d, opts.frozen, scratch,
+                            opts.limitVT && g->mutation ? 1.e6 / volume[i] : -1.);
   for (unsigned j = 0; j < block; ++j) diag[j] -= volume[i] * scratch[j];
   if (opts.axisymmetric) AxisJacobian(ns, mesh.xyz[i * dim + 1], volume[i], u + i * nv, v, d.dp, diag);
   // Physical time belongs to the residual. A strong wall replaces its
@@ -179,7 +177,7 @@ __global__ void Diagonal(size_t n, Matrix<ns + 2 + dim> mat, const Gas* g, Optio
     const auto& b = mesh.boundaries[p];
     if (b.thermal() || ((opts.viscous || (periodic && periodic[i] >= 0)) && b.exterior == Boundary::wall)) continue;
     if (b.exterior == Boundary::wall) {
-      AddWall<ns, dim>(b.normal, v, u + i * nv, d, diag);
+      AddWall<ns, dim>(b.normal, v, u + i * nv, d, g->mutation != nullptr, diag);
     } else if (mesh.boundaryJac) {
       for (unsigned j = 0; j < block; ++j) diag[j] += mesh.boundaryJac[p * block + j];
     } else {
@@ -187,7 +185,7 @@ __global__ void Diagonal(size_t n, Matrix<ns + 2 + dim> mat, const Gas* g, Optio
       const auto* ghost = ExteriorAt<ns, dim>(b, mesh, *g, v, outside);
       const auto* right = ghost ? ghost->prim : v;
       const AusmInterface<ns, dim> face(b.normal, v, right);
-      FaceJacobian<ns, dim, true>(face, v, right, ev, ghost ? ghost->eve : ev, d, scratch);
+      FaceJacobian<ns, dim, true>(*g, face, v, right, ev, ghost ? ghost->eve : ev, d, scratch);
       for (unsigned j = 0; j < block; ++j) diag[j] += scratch[j];
     }
   }
@@ -206,7 +204,7 @@ __global__ void Diagonal(size_t n, Matrix<ns + 2 + dim> mat, const Gas* g, Optio
     }
     for (size_t p = mesh.boundaryOffsets[i]; p < mesh.boundaryOffsets[i + 1]; ++p) {
       const auto& b = mesh.boundaries[p];
-      if (b.exterior == Boundary::wall && (!periodic || periodic[i] < 0)) AddWall<ns, dim>(b.normal, v, u + i * nv, d, diag);
+      if (b.exterior == Boundary::wall && (!periodic || periodic[i] < 0)) AddWall<ns, dim>(b.normal, v, u + i * nv, d, g->mutation != nullptr, diag);
     }
   }
   if (!periodic || periodic[i] < 0)

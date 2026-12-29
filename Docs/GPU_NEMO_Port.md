@@ -56,7 +56,7 @@ CUDA_FLOW= YES
 | SU2_NONEQ | ✅ | 原生 `ARGON`、`N2`、`AIR-5`、`AIR-7`。复用 SU2 物性、能级、速率参数和碰撞数据，按气体模型恢复温度、压力、声速和比热 |
 | 化学与能量 | ✅ | 冻结或有限速率、反应生成率、振动平动松弛、振动电子能量源、源项限幅。冻结组成时仍可发生模态能量交换 |
 | 原生输运 | ✅ | Wilke、Sutherland、Gupta–Yos，含黏性应力、组分扩散与焓输运、双温导热。原生 AIR-7 黏性流沿用 CPU 的 Gupta–Yos 限定 |
-| Mutation++ | ⚠️ | 可选构建，详见下节。支持所列双温模型与显式推进，与原版相同，未实现 Mutation++ 的隐式雅可比 |
+| Mutation++ | ⚠️ | 可选构建，所列双温模型支持显式与[隐式 Euler](GPU_NEMO_Mutation_Implicit.md)。机理、输运和催化壁仍有限制 |
 | 对流通量 | ✅ | `AUSM`、`AUSMPLUSUP2`、`AUSMPLUSM`、`ROE`、`MSW` 和 `LAX-FRIEDRICH`。后者为中心格式 |
 | 迎风重构 | ✅ | 一阶与 MUSCL 二阶、MUSCL 渐进、Green–Gauss、加权最小二乘和独立最小二乘重构梯度。支持原版及组分保正算法 |
 | 限制器 | ✅ | 不限制、Barth–Jespersen、Venkatakrishnan、Wang、Nishikawa R3/R4/R5、Van Albada 边限制，以及壁距和尖边修正。后两者用初始化阶段准备的距离 |
@@ -64,7 +64,7 @@ CUDA_FLOW= YES
 | 黏性边界 | ✅ | 非催化定热流、等温壁、Smoluchowski–Maxwell 滑移。等温催化可用完全催化或显式部分催化，取决于气体模型 |
 | 催化与电离 | ❌ | 原生 AIR-7 催化、催化定热流、隐式部分催化，以及 `IONIZATION= YES` 时的温度壁不具备完整的原生 NEMO 对照。请勿以非催化或定温替代所要求的物理条件 |
 | 周期 | ⚠️ | 平移配对、守恒量、周期体积、梯度、限制器、残差和线性接口。需要一一对应。原版 NEMO 拒绝旋转周期，分支 CPU 修正了将纯平移误判成旋转的路径 |
-| 时间推进 | ✅ | 稳态局部步长、固定及自适应 CFL、直接物理步、双时间步 BDF1/BDF2、显式 Euler、多级 RK、经典 RK4、原生隐式 Euler |
+| 时间推进 | ✅ | 稳态局部步长、固定及自适应 CFL、直接物理步、双时间步 BDF1/BDF2、显式 Euler、多级 RK、经典 RK4、原生和 Mutation++ 隐式 Euler |
 | 线性求解 | ✅ | FGMRES、重启 FGMRES、BCGSTAB、CG、SMOOTHER。可用零容差关闭常规早停。支持柔性外迭代中的 BCGSTAB 或 SMOOTHER 内迭代。一般非对称流动矩阵不宜盲选 CG |
 | FGCRODR | ⚠️ | CUDA 12.8 及以上且构建检测到 cuSOLVER。设备计算小型特征问题，MPI 共享同一个回收子空间。上限 200 列，普通 FGMRES 窗口上限 1,000 列 |
 | 预条件 | ✅ | `NONE`、块 Jacobi、按原局部编号分层的块 LU-SGS、ILU(k) 与 LINELET。LU-SGS 使用 `SU2_CUDA_LU_SGS=LEVEL`。多分区 LU-SGS 在前扫后交换分区结果，回扫包括跨区上三角块。ILU 和 LINELET 使用分区内因子，外层矩阵乘保留跨区耦合 |
@@ -114,6 +114,10 @@ Mutation++ 的组分焓接口使用内部状态。[CPU 壁面残差](../SU2_CFD/
 - 带 Mutation++ 的构建支持 Euler 二维 1–15 种、三维 1–14 种，黏性二维 1–13 种、三维 1–12 种。这是原始变量静态容量 25 的上限。组分数在范围内仍需核对热力学数据库、机理与输运兼容性，不能把维数覆盖当作任意机理验证。
 - 外部库支持 Wilke 和 Chapman–Enskog 输运。所测库版本可用 Gupta–Yos 黏度，缺少对应的导热算法。单组分取零扩散系数，纯 N₂ 的原始外部库有 0/0 的情况。无电子极限下，外部库个别高温纯 CO₂ 样本会返回非有限电子导热贡献。单点验证对这些样本单独核查重粒子项，不能报告为与 NaN 相等。
 - `SU2_NEMO_MPP_FACE_ENTHALPY=REFERENCE` 为默认值，复现原 CPU 数值通量读取的初始化混合物焓。`LOCAL` 用局部热力状态，改变了离散取值，必须单列。`SU2_NEMO_STRICT=1` 可在非物理解恢复失败时终止。通常按 CPU 的状态处理逻辑恢复，日志的 `restored`、`equilibrated`、`clipped` 和 `fallback` 需要与残差一起检查。
+
+### Mutation++ 隐式推进
+
+设置 `TIME_DISCRE_FLOW=EULER_IMPLICIT`。CPU 和 CUDA 使用一致的二阶差分规则计算组分及振动电子能源项偏导，再通过双温反演的链式法则组装守恒变量雅可比。冻结组分时仍计算振动弛豫。测试入口、数值限制和结果见[隐式推进说明](GPU_NEMO_Mutation_Implicit.md)。下文历史气体矩阵中的 96 项仍是显式测试。
 
 ### 电离气体的面状态
 

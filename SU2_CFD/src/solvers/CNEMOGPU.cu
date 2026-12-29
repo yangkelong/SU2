@@ -507,6 +507,9 @@ class Flow final : public Device {
       Recover();
     }
     if (opts.steps) solver = std::make_unique<Implicit<ns, dim>>(mesh, opts);
+    if (opts.steps && g.mutation)
+      std::printf("[CUDA_NEMO] Mutation++ implicit Jacobian: chemistry=%s energy_transfer=ON VT_limit=%s\n",
+                  opts.frozen ? "FROZEN" : "ON", opts.limitVT ? "ON" : "OFF");
     int ordinal;
     char bus[32];
     Check(cudaGetDevice(&ordinal), "current device");

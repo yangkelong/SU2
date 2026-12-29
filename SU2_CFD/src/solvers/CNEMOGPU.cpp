@@ -68,8 +68,6 @@ void CheckFlow(const CConfig& c, const CGeometry& mesh, const CSolver& flow) {
       flow.GetnVar() != ns + dim + 2 || flow.GetnPrimVar() != ns + dim + (c.GetViscous() ? 10 : 8))
     SU2_MPI::Error("CUDA NEMO requires SU2_NONEQ or a supported Mutation++ mixture in 2D/3D and dimensional SI units.", CURRENT_FUNCTION);
   const bool implicit = c.GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT;
-  if (implicit && c.GetKind_FluidModel() == MUTATIONPP)
-    SU2_MPI::Error("Implicit Mutation++ is unavailable in NEMO. Use explicit integration.", CURRENT_FUNCTION);
   if (implicit || c.GetNewtonKrylov()) {
     const auto* schedule = std::getenv("SU2_CUDA_LU_SGS");
     const auto method = c.GetNewtonKrylov() ? (c.GetNewtonKrylovIntParam()[3] ? FGCRODR : FGMRES)

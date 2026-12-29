@@ -10,7 +10,8 @@ struct Point {
   Transport transport;
   bool valid;
 };
-void Evaluate(const Gas& table, bool frozen, int count, Point* points);
+void Evaluate(const Gas& table, bool frozen, int count, Point* points,
+              double* jacobian = nullptr, double vtLimit = -1.);
 
 // Exact, shared stencils to disentangle limiter roundoff from differences
 // in previous time steps or in the thermochemical inversion.

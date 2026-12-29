@@ -8,6 +8,7 @@
 #ifdef HAVE_MPP
 #include "../../../SU2_CFD/include/fluid/CMutationTCLib.hpp"
 #include "../../../SU2_CFD/include/fluid/cuda/NEMOMutation.cuh"
+#include "../../../SU2_CFD/include/numerics/NEMO/NEMO_sources.hpp"
 #endif
 #include <cstdio>
 #include <iomanip>
@@ -341,7 +342,217 @@ void CheckMutation(bool device, bool frozen, const std::string& method, const st
   CHECK(transport < 1.e-8);
   CHECK(balance < 1.e-12);
 }
+
+// Independently perturb conserved unknowns, keeping all the other components
+// (including momenta and both energies) fixed. Mutation++ inverts both energy
+// equations for each stencil sample. No primitive-variable chain rule from
+// the solvers is used here.
+std::vector<double> ConservativeDifferences(Mutation::Mixture& mix, const Point& base) {
+  const int ns = mix.nSpecies(), nv = ns + dim + 2, en = nv - 2;
+  std::vector<double> jac(nv * nv, 0.);
+  double moles = 0.;
+  for (int s = 0; s < ns; ++s) moles += base.u[s] / mix.speciesMw(s);
+  const double density = std::accumulate(base.u, base.u + ns, 0.);
+  for (int j = 0; j < nv; ++j) {
+    // Keep comparable perturbations in molar density, even for electrons.
+    const double scale = j < ns ? moles * mix.speciesMw(j) : (j < en ? density * 1000. : base.u[j]);
+    const double h = (j < ns || j == en + 1 ? 1.e-5 : 1.e-4) * scale;
+    const bool forward = j < ns && base.u[j] < 2 * h;
+    // Fourth-order centred stencil, or one-sided for absent species.
+    const int centre[] = {1, -8, 0, 8, -1}, right[] = {-25, 48, -36, 16, -3};
+    for (int k = 0; k < 5; ++k) {
+      const int weight = forward ? right[k] : centre[k];
+      if (!weight) continue;
+      std::vector<double> u(base.u, base.u + nv), src(nv, 0.);
+      u[j] += (forward ? k : k - 2) * h;
+      const double rho = std::accumulate(u.begin(), u.begin() + ns, 0.);
+      const double mom2 = std::inner_product(u.begin() + ns, u.begin() + en, u.begin() + ns, 0.);
+      const double energies[] = {u[en] - 0.5 * mom2 / rho, u[en + 1]};
+      mix.setState(base.u, base.v + ns, 1);  // same Newton seed for each sample
+      mix.setState(u.data(), energies, 0);
+      mix.netProductionRates(src.data());
+      mix.energyTransferSource(&src[nv - 1]);
+      for (int i = 0; i < nv; ++i) jac[i * nv + j] += weight * src[i];
+    }
+    for (int i = 0; i < nv; ++i) jac[i * nv + j] /= 12 * h;
+  }
+  return jac;
+}
+
+// Every species column must lie in the null space of the mass and element
+// balances. For air_11 the library's element matrix also includes charge.
+double ColumnImbalance(const Mutation::Mixture& mix, const std::vector<double>& jac) {
+  const int ns = mix.nSpecies(), nv = ns + dim + 2;
+  double worst = 0.;
+  for (int j = 0; j < nv; ++j) {
+    for (int k = -1; k < mix.nElements(); ++k) {
+      double sum = 0., norm = 0.;
+      for (int i = 0; i < ns; ++i) {
+        const double weight = k < 0 ? 1. : mix.elementMatrix()(i, k) / mix.speciesMw(i);
+        const double term = weight * jac[i*nv+j];
+        sum += term;
+        norm += std::abs(term);
+      }
+      if (norm > 0.) worst = std::max(worst, std::abs(sum) / norm);
+    }
+  }
+  return worst;
+}
+
+struct SourceError {
+  double chemistry = 0., transfer = 0.;
+};
+
+// Compare each column separately so the large derivative with respect to
+// electron density cannot mask momentum or energy errors. The two source
+// blocks are in different units and must not share a scale.
+SourceError JacobianError(const std::vector<double>& a, const std::vector<double>& b, int ns, bool frozen) {
+  const int nv = ns + dim + 2;
+  SourceError result;
+  for (int j = 0; j < nv; ++j) {
+    double norm = 0., err = 0.;
+    for (int i = 0; i < nv; ++i) {
+      const int k = i*nv+j;
+      REQUIRE(std::isfinite(a[k]));
+      REQUIRE(std::isfinite(b[k]));
+      if (i < ns) {
+        if (frozen) REQUIRE(a[k] == 0.);
+        norm = std::max(norm, std::abs(b[k]));
+        err = std::max(err, std::abs(a[k] - b[k]));
+      } else if (i == nv - 1) {
+        result.transfer = std::max(result.transfer, std::abs(a[k]-b[k]) / std::max(1., std::abs(b[k])));
+      } else {
+        REQUIRE(a[k] == 0.);  // no chemical momentum or total-energy source
+      }
+    }
+    result.chemistry = std::max(result.chemistry, err / std::max(1.e-14, norm));
+  }
+  return result;
+}
+
+void CheckMutationJacobian(bool device, bool frozen, bool charged, bool zero) {
+  CAPTURE(device, frozen, charged, zero);
+  const std::string name = charged ? "air_11" : "air_5";
+  Mutation::MixtureOptions opts(name);
+  opts.setStateModel("ChemNonEqTTv");
+  if (frozen) opts.setMechanism("none");
+  Mutation::Mixture probe(opts);
+  const int ns = probe.nSpecies(), nv = ns + dim + 2;
+  std::vector<double> rho{.03,.02,.05,.70,.20};
+  if (zero) rho = {0.,0.,0.,.77,.23};
+  if (charged) {
+    // e-, N+, O+, NO+, N2+, O2+, N, O, NO, N2, O2. Start charge neutral.
+    rho = {.03,.01,.006,.004,.006,.004,.18,.09,.07,.47,.13};
+    for (int i = 0; i < ns; ++i) rho[i] *= probe.speciesMw(i);
+    const double total = std::accumulate(rho.begin(), rho.end(), 0.);
+    for (auto& r : rho) r /= total;
+  }
+  std::stringstream text;
+  text << "SOLVER= NEMO_EULER\nFLUID_MODEL= MUTATIONPP\nTIME_DISCRE_FLOW= EULER_IMPLICIT\n"
+       << "VT_RESIDUAL_LIMITING= YES\nGAS_MODEL= " << name << "\nTRANSPORT_COEFF_MODEL= CHAPMANN-ENSKOG\nIONIZATION= "
+       << (charged ? "YES" : "NO") << "\nGAS_COMPOSITION= (" << std::setprecision(16);
+  for (int i = 0; i < ns; ++i) text << (i ? ", " : "") << rho[i];
+  text << ")\nFROZEN_MIXTURE= " << (frozen ? "YES" : "NO") << '\n';
+  CConfig cfg(text, SU2_COMPONENT::SU2_CFD, false);
+  CMutationTCLib cpu(&cfg, dim);
+  MutationStorage data;
+  const auto gas = CNEMOGasTableBuilder::Build(cpu, data, false);
+  REQUIRE(gas.ns == ns);
+  for (auto& r : rho) r *= .032;
+  const double t = charged ? 11351. : 7201., tv = charged ? 7721. : 4237.;
+  const auto p = Reference(cpu, rho, t, tv, tv, frozen);
+  const auto fd = ConservativeDifferences(probe, p);
+  std::vector<double> jac(nv*nv, 0.), other(nv*nv, 0.), clipped(nv*nv, 0.);
+  std::vector<double*> rows(nv);
+  for (int i = 0; i < nv; ++i) rows[i] = jac.data() + i*nv;
+  cpu.SetTDStateRhosTTv(rho, p.v[ns], p.v[ns+1]);
+  if (!frozen) {
+    const auto& rates = cpu.ComputeNetProductionRates(true, p.v, p.eve, nullptr, nullptr, nullptr, rows.data());
+    for (int i = 0; i < ns; ++i) REQUIRE(Error(rates[i], p.ws[i]) < 1.e-12);
+    for (int j = 0; j < nv; ++j) REQUIRE(rows.back()[j] == 0.);
+  }
+  REQUIRE(Error(cpu.ComputeEveSourceTerm(), p.omega) < 1.e-12);
+  cpu.GetEveSourceTermJacobian(p.v, p.eve, nullptr, nullptr, nullptr, rows.data());
+  // Both calls must leave the host mixture in the original state.
+  REQUIRE(Error(cpu.ComputeEveSourceTerm(), p.omega) < 1.e-12);
+  if (device) {
+    Point q{};
+    std::copy_n(p.u, nv, q.u);
+    q.v[ns+1] = tv;
+    Evaluate(gas, frozen, 1, &q, other.data());
+    REQUIRE(q.valid);
+    REQUIRE(Error(q.omega, p.omega) < 1.e-8);
+    Evaluate(gas, frozen, 1, &q, clipped.data(), 1.);
+    REQUIRE(q.valid);
+  } else {
+    rrho::SourceJacobian(gas, dim, p.v, p.eve, frozen, other.data());
+    rrho::SourceJacobian(gas, dim, p.v, p.eve, frozen, clipped.data(), 1.);
+  }
+  REQUIRE(std::abs(p.omega) > 1.);
+  if (!device) {
+    // The two FV residual calls share one matrix. Check row clearing, the
+    // single volume factor and the zero derivative beyond the VT cap.
+    CSource_NEMO source(dim, nv, nv + 6, nv + 6, &cfg);
+    source.SetPrimitive(p.v, nullptr);
+    source.SetdTdU(nullptr, nullptr);
+    source.SetdTvedU(nullptr, nullptr);
+    source.SetEve(nullptr, nullptr);
+    source.SetCvve(nullptr, nullptr);
+    const double volume = 1.e4 / std::abs(p.omega);
+    source.SetVolume(volume);
+    if (!frozen) {
+      const auto reaction = source.ComputeChemistry(&cfg);
+      for (int i = 0; i < nv; ++i) {
+        REQUIRE(Error(reaction[i], i < ns ? volume * p.ws[i] : 0.) < 1.e-12);
+        for (int j = 0; j < nv; ++j)
+          REQUIRE(Error(reaction.jacobian_i[i][j], i < ns ? volume * rows[i][j] : 0.) < 1.e-12);
+      }
+    }
+    for (bool cap : {false, true}) {
+      source.SetVolume(cap ? 1000. * volume : volume);
+      const auto transfer = source.ComputeVibRelaxation(&cfg);
+      REQUIRE(Error(transfer[nv-1], cap ? std::copysign(1.e6, p.omega) : volume * p.omega) < 1.e-12);
+      for (int i = 0; i < nv; ++i)
+        for (int j = 0; j < nv; ++j)
+          REQUIRE(Error(transfer.jacobian_i[i][j], !cap && i == nv-1 ? volume * rows[i][j] : 0.) < 1.e-12);
+    }
+  }
+  // Inlining the capped and uncapped paths can change floating-point
+  // contraction in the species rows. All other rows must be exactly zero.
+  for (int i = 0; i < ns*nv; ++i)
+    REQUIRE(std::abs(clipped[i] - other[i]) <= 1.e-12 * std::max(1., std::abs(other[i])));
+  for (int i = ns*nv; i < nv*nv; ++i) REQUIRE(clipped[i] == 0.);
+  const auto host = JacobianError(jac, fd, ns, frozen);
+  const auto table = JacobianError(other, fd, ns, frozen);
+  const auto pair = JacobianError(other, jac, ns, frozen);
+  const double balance = std::max(ColumnImbalance(probe, jac), ColumnImbalance(probe, other));
+  std::printf("Mutation++ implicit device=%d %s frozen=%d zero=%d CPU/FD=(%.3e,%.3e) "
+              "table/FD=(%.3e,%.3e) table/CPU=(%.3e,%.3e) balance=%.3e\n",
+              device, name.c_str(), frozen, zero, host.chemistry, host.transfer, table.chemistry, table.transfer,
+              pair.chemistry, pair.transfer, balance);
+  CHECK(host.chemistry < 1.e-5);
+  CHECK(host.transfer < 1.e-5);
+  CHECK(table.chemistry < 1.e-5);
+  CHECK(table.transfer < 1.e-5);
+  CHECK(pair.chemistry < 1.e-6);
+  CHECK(pair.transfer < 1.e-6);
+  CHECK(balance < 1.e-7);
+}
+
+void MutationJacobianCases(bool device) {
+  for (bool frozen : {false, true}) {
+    CheckMutationJacobian(device, frozen, false, false);
+    CheckMutationJacobian(device, frozen, false, true);
+    CheckMutationJacobian(device, frozen, true, false);
+  }
+}
 }  // namespace
+TEST_CASE("NEMO implicit source matrices vs independent Mutation++ differences", "[.nemo-mutation-implicit-host]") {
+  MutationJacobianCases(false);
+}
+TEST_CASE("CUDA NEMO implicit source matrices vs Mutation++", "[.cuda-nemo][.cuda-nemo-mutation-implicit]") {
+  MutationJacobianCases(true);
+}
 TEST_CASE("NEMO tabulation vs Mutation++", "[.nemo-mutation-host]") {
   for (const auto* method : {"WILKE", "CHAPMANN-ENSKOG"})
     for (auto model : {"air_5", "air_11", "CO2_8"})

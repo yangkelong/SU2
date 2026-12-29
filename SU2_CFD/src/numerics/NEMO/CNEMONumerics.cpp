@@ -317,38 +317,17 @@ void CNEMONumerics::GetViscousProjJacs(const su2double *val_Mean_PrimVar,
                                        su2double **val_Jac_i, su2double **val_Jac_j,
                                        const CConfig *config){
 
-  switch (nVar) {
-    case 5:
-      return COMPUTE_VISCOUS_JACS(5, 1);
-
-    case 6:
-      switch (nSpecies) {
-        case 1: return COMPUTE_VISCOUS_JACS(6, 1);
-
-        case 2: return COMPUTE_VISCOUS_JACS(6, 2);
-
-        default: SU2_MPI::Error("nVar and nSpecies mismatch.", CURRENT_FUNCTION);
-      }
-    break;
-    case 7:
-      return COMPUTE_VISCOUS_JACS(7, 2);
-
-     case 9:
-      return COMPUTE_VISCOUS_JACS(9, 5);
-
-    case 10:
-      return COMPUTE_VISCOUS_JACS(10, 5);
-
-    case 11:
-      return COMPUTE_VISCOUS_JACS(11, 7);
-
-    case 12:
-      return COMPUTE_VISCOUS_JACS(12, 7);
-
-    default:
-      return COMPUTE_VISCOUS_JACS(DynamicSize,DynamicSize);
-
-  }
+  // Different mixtures can have the same nVar in 2D and 3D. Only select
+  // a fixed-size kernel when the species and equation counts both match.
+  if (nVar == 5 && nSpecies == 1) return COMPUTE_VISCOUS_JACS(5, 1);
+  if (nVar == 6 && nSpecies == 1) return COMPUTE_VISCOUS_JACS(6, 1);
+  if (nVar == 6 && nSpecies == 2) return COMPUTE_VISCOUS_JACS(6, 2);
+  if (nVar == 7 && nSpecies == 2) return COMPUTE_VISCOUS_JACS(7, 2);
+  if (nVar == 9 && nSpecies == 5) return COMPUTE_VISCOUS_JACS(9, 5);
+  if (nVar == 10 && nSpecies == 5) return COMPUTE_VISCOUS_JACS(10, 5);
+  if (nVar == 11 && nSpecies == 7) return COMPUTE_VISCOUS_JACS(11, 7);
+  if (nVar == 12 && nSpecies == 7) return COMPUTE_VISCOUS_JACS(12, 7);
+  return COMPUTE_VISCOUS_JACS(DynamicSize, DynamicSize);
 }
 #undef COMPUTE_VISCOUS_JACS
 
