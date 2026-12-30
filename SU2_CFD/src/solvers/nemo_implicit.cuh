@@ -133,7 +133,7 @@ __global__ void FinishPeriodicRows(size_t count, const unsigned* points, const u
     const auto* v = prim + i*(nv+6);
     Derivatives<ns,dim> d;
     d.Set(*gas, v, eve+i*ns);
-    AddWall<ns,dim>(b.normal, v, u+i*nv, d, gas->mutation != nullptr, row);
+    AddWall<ns,dim>(b.normal, v, u+i*nv, d, gas->mutation || gas->thermal.enabled, row);
   }
   const double delta = volume[i] / (dt ? dt[i] : opt.dt);
   for (unsigned k = 0; k < nv; ++k) row[k*(nv+1)] += delta;
@@ -163,7 +163,7 @@ __global__ void Diagonal(size_t n, Matrix<ns + 2 + dim> mat, const Gas* g, Optio
   // molecule can still relax. The VT cap applies to the integrated source.
   if (ns > 1 || g->mutation)
     SourceJacobian<ns, dim>(*g, v, ev, d, opts.frozen, scratch,
-                            opts.limitVT && g->mutation ? 1.e6 / volume[i] : -1.);
+                            opts.limitVT && (g->mutation || g->thermal.enabled) ? 1.e6 / volume[i] : -1.);
   for (unsigned j = 0; j < block; ++j) diag[j] -= volume[i] * scratch[j];
   if (opts.axisymmetric) AxisJacobian(ns, mesh.xyz[i * dim + 1], volume[i], u + i * nv, v, d.dp, diag);
   // Physical time belongs to the residual. A strong wall replaces its
@@ -177,7 +177,7 @@ __global__ void Diagonal(size_t n, Matrix<ns + 2 + dim> mat, const Gas* g, Optio
     const auto& b = mesh.boundaries[p];
     if (b.thermal() || ((opts.viscous || (periodic && periodic[i] >= 0)) && b.exterior == Boundary::wall)) continue;
     if (b.exterior == Boundary::wall) {
-      AddWall<ns, dim>(b.normal, v, u + i * nv, d, g->mutation != nullptr, diag);
+      AddWall<ns, dim>(b.normal, v, u + i * nv, d, g->mutation || g->thermal.enabled, diag);
     } else if (mesh.boundaryJac) {
       for (unsigned j = 0; j < block; ++j) diag[j] += mesh.boundaryJac[p * block + j];
     } else {
@@ -204,7 +204,7 @@ __global__ void Diagonal(size_t n, Matrix<ns + 2 + dim> mat, const Gas* g, Optio
     }
     for (size_t p = mesh.boundaryOffsets[i]; p < mesh.boundaryOffsets[i + 1]; ++p) {
       const auto& b = mesh.boundaries[p];
-      if (b.exterior == Boundary::wall && (!periodic || periodic[i] < 0)) AddWall<ns, dim>(b.normal, v, u + i * nv, d, g->mutation != nullptr, diag);
+      if (b.exterior == Boundary::wall && (!periodic || periodic[i] < 0)) AddWall<ns, dim>(b.normal, v, u + i * nv, d, g->mutation || g->thermal.enabled, diag);
     }
   }
   if (!periodic || periodic[i] < 0)

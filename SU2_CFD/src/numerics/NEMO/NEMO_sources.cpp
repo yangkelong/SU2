@@ -145,9 +145,10 @@ CNumerics::ResidualType<> CSource_NEMO::ComputeVibRelaxation(const CConfig *conf
   const su2double VTterm = fluidmodel -> ComputeEveSourceTerm();
   residual[nSpecies+nDim+1] = VTterm * Volume;
 
-  // For the Mutation++ source differentiate the actual limited residual.
+  // For fully differentiated sources use the actual limited residual.
   // Outside the two bounds its slope is zero. The matrix is already clear.
-  const bool clipped = config->GetKind_FluidModel() == MUTATIONPP && config->GetVTTransferResidualLimiting() &&
+  const bool clipped = (config->GetKind_FluidModel() == MUTATIONPP || config->GetNEMOThermo()) &&
+                       config->GetVTTransferResidualLimiting() &&
                        (residual[nSpecies+nDim+1] > res_max || residual[nSpecies+nDim+1] < res_min);
   if (implicit && !clipped) {
     fluidmodel->GetEveSourceTermJacobian(V_i, eve_i, Cvve_i, dTdU_i, dTvedU_i, jacobian);

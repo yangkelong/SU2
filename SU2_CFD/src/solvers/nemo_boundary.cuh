@@ -8,7 +8,9 @@
 // the native AIR-7 table truncates the Cv loop before NO+, whereas its
 // mixture energy evaluates the rotational degrees of freedom for every
 // heavy species. Mutation++ includes electron energy in both equations.
-__device__ inline double MixtureInternal(const Gas& g, int i, double t, double eve) {
+__device__ inline double MixtureInternal(const Gas& g, int i, double t, double tv, double eve) {
+  if (g.thermal.enabled)
+    return su2::thermal::Properties(g.thermal, i, t, tv).h - g.ru * t / g.species[i].mass;
 #ifdef SU2_CUDA_MPP
   if (g.mutation) return StaticEnergy(g, i, t, eve);
 #endif
@@ -69,9 +71,11 @@ __device__ const Exterior* ExteriorAt(const Boundary& b, Connectivity mesh, cons
     const auto& sp = gas.species[s];
     w[s] = (v[s] / v[p + 1]) * density;
     const auto ve = VibElectronic(gas, sp, v[ns + 1]);
-    if (s < ns - gas.electrons) w[p + 4] += w[s] * sp.cvTR;
+    if (s < ns - gas.electrons)
+      w[p + 4] += w[s] * (gas.thermal.enabled ? su2::thermal::Properties(gas.thermal, s, v[ns], v[ns + 1]).cvtr
+                                             : sp.cvTR);
     w[p + 5] += w[s] * ve.cv;
-    energy += w[s] * MixtureInternal(gas, s, v[ns], ve.energy);
+    energy += w[s] * MixtureInternal(gas, s, v[ns], v[ns + 1], ve.energy);
   }
   w[p + 2] = ((energy / density + 0.5 * speed2) * density + b.pressure) / density;
   return &outside;

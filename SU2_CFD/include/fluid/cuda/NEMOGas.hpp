@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../../../../Common/include/physics/NEMOKinetics.hpp"
+#include "../../../../Common/include/physics/NEMOThermoData.hpp"
 
 class CSU2TCLib;
 class CMutationTCLib;
@@ -60,6 +61,7 @@ struct Gas {
   Species species[maxSpecies];
   Reaction reactions[maxReactions];
   TransportTable transport;
+  su2::thermal::Table thermal{};
   su2::kinetics::Mechanism kinetics{};  // Included in the single immutable gas upload.
   // Null on the native path. The owner is MutationStorage on the CPU,
   // or Flow on the device. The host pointer is never used in a kernel.

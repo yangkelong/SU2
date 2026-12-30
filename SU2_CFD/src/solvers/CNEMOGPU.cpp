@@ -558,8 +558,8 @@ CNEMOGPU::CNEMOGPU(CSolver& solver, CGeometry& geometry, CConfig& c, unsigned sh
   if (opts.cfl > 0) localDt.resize(mesh.GetnPoint());
   try {
     auto& farfield = *static_cast<CNEMOEulerSolver&>(flow).node_infty;
-    // LoadRestart already preprocessed the solution. Preserve its Tve seed.
-    const auto* restartPrim = c.GetRestart() ? flow.GetNodes()->GetPrimitive(0) : nullptr;
+    // Preserve a restart seed, or the specified Tv branch of a new thermal-table case.
+    const auto* restartPrim = (c.GetRestart() || table.thermal.enabled) ? flow.GetNodes()->GetPrimitive(0) : nullptr;
     std::vector<double> restart;
     if (restartPrim && opts.viscous) {
       const auto np = flow.GetnPrimVar() - 2;

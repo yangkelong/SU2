@@ -28,6 +28,9 @@
 #include "../../include/fluid/CSU2TCLib.hpp"
 #include "../../../Common/include/option_structure.hpp"
 #include "../../../Common/include/physics/NEMOKinetics.hpp"
+#include "../../../Common/include/physics/NEMOThermo2T.hpp"
+#include "../../../Common/include/physics/NEMOTransfer2T.hpp"
+#include "../../../Common/include/physics/NEMOTransferJac.hpp"
 
 #include <iomanip>
 #include <sstream>
@@ -1178,6 +1181,13 @@ CSU2TCLib::CSU2TCLib(const CConfig* config, unsigned short val_nDim, bool viscou
     }
   }
 
+  if (thermo) {
+    for (unsigned s = 0; s < nSpecies; ++s) {
+      MolarMass[s] = thermo->sp[s].mass;
+      Ref_Temperature[s] = su2::thermal::detail::referenceT;
+      Enthalpy_Formation[s] = thermo->sp[s].hRef;
+    }
+  }
   if (ionization) { nHeavy = nSpecies-1; nEl = 1; }
   else            { nHeavy = nSpecies;   nEl = 0; }
 }
@@ -1199,6 +1209,14 @@ void CSU2TCLib::SetTDStateRhosTTv(vector<su2double>& val_rhos, su2double val_tem
 }
 
 vector<su2double>& CSU2TCLib::GetSpeciesCvTraRot(){
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) {
+    for (unsigned s = 0; s < nSpecies; ++s)
+      Cvtrs[s] = su2::thermal::Properties(*thermo, s, T, Tve).cvtr;
+    return Cvtrs;
+  }
+#endif
+
 
   if(ionization) Cvtrs[0] = 0.0;
 
@@ -1209,6 +1227,14 @@ vector<su2double>& CSU2TCLib::GetSpeciesCvTraRot(){
 }
 
 vector<su2double>& CSU2TCLib::ComputeSpeciesCvVibEle(su2double val_T){
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) {
+    for (unsigned s = 0; s < nSpecies; ++s)
+      Cvves[s] = su2::thermal::Properties(*thermo, s, val_T, val_T).cvve;
+    return Cvves;
+  }
+#endif
+
 
   su2double thoTve, exptv, num, num2, num3, denom, Cvvs, Cves;
   unsigned short iElectron = 0;
@@ -1262,6 +1288,20 @@ vector<su2double>& CSU2TCLib::ComputeSpeciesCvVibEle(su2double val_T){
 }
 
 vector<su2double>& CSU2TCLib::ComputeMixtureEnergies(){
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) {
+    double internal = 0., mode = 0.;
+    for (unsigned s = 0; s < nSpecies; ++s) {
+      const auto z = su2::thermal::Properties(*thermo, s, T, Tve);
+      internal += rhos[s] * (z.h - Ru * T / MolarMass[s]);
+      mode += rhos[s] * z.eve;
+    }
+    energies[0] = internal / Density;
+    energies[1] = mode / Density;
+    return energies;
+  }
+#endif
+
 
   su2double Ev, Ee, Ef, num;
 
@@ -1315,6 +1355,14 @@ vector<su2double>& CSU2TCLib::ComputeMixtureEnergies(){
 }
 
 vector<su2double>& CSU2TCLib::ComputeSpeciesEve(su2double val_T, bool vibe_only){
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) {
+    for (unsigned s = 0; s < nSpecies; ++s)
+      eves[s] = su2::thermal::Properties(*thermo, s, val_T, val_T).eve;
+    return eves;
+  }
+#endif
+
 
   su2double Ev, Eel, Ef, num, denom;
   unsigned short iElectron = 0;
@@ -1372,7 +1420,15 @@ vector<su2double>& CSU2TCLib::ComputeNetProductionRates(bool implicit, const su2
 
 #if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
   if (kinetics) {
-    if (implicit) SU2_MPI::Error("TABLE_2T does not provide an implicit Jacobian.", CURRENT_FUNCTION);
+    if (implicit) {
+      if (!thermo) SU2_MPI::Error("Implicit TABLE_2T requires a thermal table.", CURRENT_FUNCTION);
+      const unsigned nv = nSpecies + nDim + 2;
+      double jac[10 * 10];
+      su2::thermal::SourceJacobian(*thermo, *kinetics, nDim, V, frozen, jac);
+      // ComputeVibRelaxation adds the complete last row separately, including coupling.
+      for (unsigned i = 0; i < nSpecies; ++i)
+        std::copy_n(jac + i * nv, nv, val_jacobian[i]);
+    }
     if (!frozen) su2::kinetics::Evaluate(*kinetics, MolarMass.data(), rhos.data(), T, Tve, ws.data());
     return ws;
   }
@@ -1635,6 +1691,23 @@ void CSU2TCLib::ComputeKeqConstants(unsigned short val_Reaction) {
 }
 
 su2double CSU2TCLib::ComputeEveSourceTerm(){
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) {
+    // Do not depend on a previous ComputeChemistry call or a cached state.
+    double rates[5] = {}, mode = 0., capacity = 0.;
+    if (!frozen) su2::kinetics::Evaluate(*kinetics, MolarMass.data(), rhos.data(), T, Tve, rates);
+    for (unsigned s = 0; s < nSpecies; ++s) {
+      const auto z = su2::thermal::Properties(*thermo, s, T, Tve);
+      mode += rhos[s] * z.eve;
+      capacity += rhos[s] * z.cvve;
+    }
+    // Chemical formation energy is already part of rhoE. Only rhoEve has a source.
+    const auto q = su2::thermal::Sources(*thermo, rhos.data(), T, Tve, Pressure, capacity, mode, frozen ? nullptr : rates);
+    omega = q.vt + q.chem;
+    return omega;
+  }
+#endif
+
 
   /*---                                                                    ---*/
   /*--- Trans.-rot. & vibrational energy exchange via inelastic collisions ---*/
@@ -1718,6 +1791,15 @@ void CSU2TCLib::GetEveSourceTermJacobian(const su2double *V, const su2double *ev
   unsigned short nEv  = nSpecies+nDim+1;
   unsigned short nVar = nSpecies+nDim+2;
 
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) {
+    double jac[10 * 10];
+    su2::thermal::SourceJacobian(*thermo, *kinetics, nDim, V, frozen, jac);
+    std::copy_n(jac + nEv * nVar, nVar, val_jacobian[nEv]);
+    return;
+  }
+#endif
+
   /*--- Compute Cvvs ---*/
   const auto& cvve_eq = ComputeSpeciesCvVibEle(T);
 
@@ -1734,6 +1816,14 @@ void CSU2TCLib::GetEveSourceTermJacobian(const su2double *V, const su2double *ev
 }
 
 vector<su2double>& CSU2TCLib::ComputeSpeciesEnthalpy(su2double val_T, su2double val_Tve, su2double *val_eves){
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) {
+    for (unsigned s = 0; s < nSpecies; ++s)
+      hs[s] = su2::thermal::Properties(*thermo, s, val_T, val_Tve).h;
+    return hs;
+  }
+#endif
+
 
   vector<su2double> cvtrs;
   //TODO: ADD Electrons?
@@ -2137,6 +2227,21 @@ void CSU2TCLib::ThermalConductivitiesSuth(){
 }
 
 vector<su2double>& CSU2TCLib::ComputeTemperatures(vector<su2double>& val_rhos, su2double rhoE, su2double rhoEve, su2double rhoEvel, su2double Tve_old) {
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) {
+    rhos = val_rhos;
+    Tve = Tve_old;
+    if (!su2::thermal::Invert(*thermo, rhos.data(), rhoE - rhoEvel, rhoEve, T, Tve)) {
+      // Ask Cons2PrimVar to reject this update, never substitute Tve = T.
+      // Keep the previous Tv seed for the retry using Solution_Old.
+      T = 0.;
+    }
+    temperatures[0] = T;
+    temperatures[1] = Tve;
+    return temperatures;
+  }
+#endif
+
 
   rhos = val_rhos;
 

@@ -102,6 +102,10 @@ CNEMOEulerVariable::CNEMOEulerVariable(su2double val_pressure,
   /*--- Loop over all points --*/
   for(unsigned long iPoint = 0; iPoint < nPoint; ++iPoint){
 
+    // With the thermal table several Tv roots can share one energy.
+    // Seed both free-stream nodes and prescribed boundary states with their own Tv.
+    if (config->GetNEMOThermo()) Primitive(iPoint, TVE_INDEX) = val_temperature_ve;
+
     /*--- Initialize Solution & Solution_Old vectors ---*/
     for (iSpecies = 0; iSpecies < nSpecies; iSpecies++)
       Solution(iPoint,iSpecies)     = rho*val_massfrac[iSpecies];

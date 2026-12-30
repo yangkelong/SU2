@@ -1,5 +1,7 @@
 # AIR-5 双温气相反应动力学 · P0、P1
 
+本页说明仅启用动力学表的对照模式。需要同时替换物性、能量交换并启用隐式求解时，见 [AIR-5 双温模型及线性化](GPU_NEMO_AIR5_Thermal.md)。
+
 ## 选用与切回
 
 `gpu-nemo` 增加可选的 `TABLE_2T` 模型。它可读取依据本地 FUN3D 12.7 数据生成的机理表。CPU、CUDA 共用双精度计算函数。原生 `NATIVE` 仍为默认设置，沿用原来的 17 条反应、温度平滑和密度相关平衡常数。Mutation++ 保持独立。
@@ -18,6 +20,7 @@ REF_DIMENSIONALIZATION= DIMENSIONAL
 TIME_DISCRE_FLOW= EULER_EXPLICIT
 NEMO_KINETICS= TABLE_2T
 NEMO_MECHANISM_FILE= air5.mech
+NEMO_THERMO_FILE= NONE
 ENABLE_CUDA= YES
 CUDA_FLOW= YES
 ```

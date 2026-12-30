@@ -34,6 +34,7 @@
 #include <memory>
 
 namespace su2::kinetics { struct Mechanism; }
+namespace su2::thermal { struct Table; }
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -1334,7 +1335,8 @@ private:
   vt_transfer_res_limit,                    /*!< \brief Flag for determining if residual limiting for source term VT-transfer is used. */
   monoatomic,                               /*!< \brief Flag for monoatomic mixture. */
   Supercatalytic_Wall;                      /*!< \brief Flag for supercatalytic wall. */
-  string NEMOKinetics, NEMOMechanismFile;
+  string NEMOKinetics, NEMOMechanismFile, NEMOThermoFile;
+  std::shared_ptr<const su2::thermal::Table> NEMOThermo;
   std::shared_ptr<const su2::kinetics::Mechanism> NEMOMechanism;
   string GasModel,                          /*!< \brief Gas Model. */
   *Wall_Catalytic;                          /*!< \brief Pointer to catalytic walls. */
@@ -4071,6 +4073,7 @@ public:
   string GetGasModel(void) const {return GasModel;}
 
   /// Immutable per-configuration kinetic data shared by the gas objects. Null selects native rates.
+  const std::shared_ptr<const su2::thermal::Table>& GetNEMOThermo() const { return NEMOThermo; }
   const std::shared_ptr<const su2::kinetics::Mechanism>& GetNEMOMechanism() const { return NEMOMechanism; }
 
   /*!

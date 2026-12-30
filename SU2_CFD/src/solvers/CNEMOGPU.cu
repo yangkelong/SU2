@@ -27,6 +27,7 @@
 #include "../../include/fluid/cuda/NEMOTransport.cuh"
 #include "../../include/numerics/NEMO/NEMO_species_limiter.hpp"
 #include "nemo_device.hpp"
+#include "../../../Common/include/physics/NEMOTransferJac.hpp"
 
 namespace su2gpu::nemo {
 namespace {
@@ -531,7 +532,8 @@ class Flow final : public Device {
     }
     if (opts.steps) solver = std::make_unique<Implicit<ns, dim>>(mesh, opts);
     if (g.kinetics.enabled)
-      std::printf("[CUDA_NEMO] kinetics=TABLE_2T thermo=SU2_NATIVE reactions=5 frozen=%s\n", opts.frozen ? "YES" : "NO");
+      std::printf("[CUDA_NEMO] kinetics=TABLE_2T thermo=%s reactions=5 frozen=%s\n",
+                  g.thermal.enabled ? "TABLE_2T" : "SU2_NATIVE", opts.frozen ? "YES" : "NO");
     if (opts.steps && g.mutation)
       std::printf("[CUDA_NEMO] Mutation++ implicit Jacobian: chemistry=%s energy_transfer=ON VT_limit=%s\n",
                   opts.frozen ? "FROZEN" : "ON", opts.limitVT ? "ON" : "OFF");

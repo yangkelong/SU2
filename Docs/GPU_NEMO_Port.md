@@ -56,7 +56,7 @@ CUDA_FLOW= YES
 |---|:---:|---|
 | 直接有限体积 | ✅ | 单区、静止二维或三维网格、SI 量纲。支持 Euler 和层流 Navier–Stokes，二维可用轴对称源项 |
 | SU2_NONEQ | ✅ | 原生 `ARGON`、`N2`、`AIR-5`、`AIR-7`。复用 SU2 物性、能级、速率参数和碰撞数据，按气体模型恢复温度、压力、声速和比热 |
-| AIR-5 外部动力学表 | ⚠️ | [TABLE_2T 五反应模型](GPU_NEMO_AIR5_Kinetics.md)支持 CPU 与 CUDA 显式推进，沿用 SU2 热力学和弛豫。默认 NATIVE 不变。 |
+| AIR-5 外部动力学表 | ⚠️ | [仅替换动力学](GPU_NEMO_AIR5_Kinetics.md)支持显式推进。配套[双温热力学与能量源项](GPU_NEMO_AIR5_Thermal.md)可用显式或隐式 Euler，限中性无黏 AIR-5、一阶 AUSM。默认 NATIVE 不变。 |
 | 化学与能量 | ✅ | 冻结或有限速率、反应生成率、振动平动松弛、振动电子能量源、源项限幅。冻结组成时仍可发生模态能量交换 |
 | 原生输运 | ✅ | Wilke、Sutherland、Gupta–Yos，含黏性应力、组分扩散与焓输运、双温导热。原生 AIR-7 黏性流沿用 CPU 的 Gupta–Yos 限定 |
 | Mutation++ | ⚠️ | 可选构建，所列双温模型支持显式与[隐式 Euler](GPU_NEMO_Mutation_Implicit.md)。机理、输运和催化壁仍有限制 |

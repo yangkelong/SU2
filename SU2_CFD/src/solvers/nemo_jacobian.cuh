@@ -24,6 +24,9 @@ struct Derivatives {
   }
 
   __device__ void Set(const Gas& g, const double* v, const double* eve) {
+    if constexpr (ns == 5) {
+      if (g.thermal.enabled) return su2::thermal::StateJacobian(g.thermal, dim, v, dt, dv, dp, da);
+    }
     const double cv = v[nv + 4], cvve = v[nv + 5], rho = v[nv + 1], a = v[nv + 3];
     double mol = 0, v2 = 0;
     for (int s = 0; s < ns; ++s) mol += v[s] / g.species[s].mass;
@@ -100,6 +103,10 @@ __device__ void SourceJacobian(const Gas& g, const double* v, const double* eve,
 #ifdef SU2_CUDA_MPP
   if (g.mutation) return rrho::SourceJacobian(g, dim, v, eve, frozen, jac, vtLimit);
 #endif
+  if constexpr (ns == 5) {
+    if (g.thermal.enabled)
+      return su2::thermal::SourceJacobian(g.thermal, g.kinetics, dim, v, frozen, jac, vtLimit);
+  }
   constexpr int nv = ns + 2 + dim, vib = nv - 1;
   const double temp = v[ns], tv = v[ns + 1];
   double number = 0, mol = 0, cvve[ns];
@@ -172,7 +179,7 @@ __device__ void FaceJacobian(const Gas& gas, const AusmInterface<ns, dim>& face,
   double sound = commonSound > 0. ? commonSound : up[nv + 3];
   // At stagnation both ranks must take the same derivative of the split
   // flux. fc is the left state here and every term multiplied by mf vanishes.
-  if (gas.mutation && mf == 0.) {
+  if ((gas.mutation || gas.thermal.enabled) && mf == 0.) {
     const double ar = commonSound > 0. ? commonSound : r[nv + 3];
     double eveR = 0.;
     for (int s = 0; s < ns; ++s) {

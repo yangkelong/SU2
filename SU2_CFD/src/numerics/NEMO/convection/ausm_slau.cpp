@@ -28,6 +28,7 @@
 #include "../../../../include/numerics/NEMO/convection/ausm_slau.hpp"
 
 #include "../../../../../Common/include/toolboxes/geometry_toolbox.hpp"
+#include "../../../../../Common/include/physics/NEMOThermoJac.hpp"
 
 CUpwAUSM_SLAU_Base_NEMO::CUpwAUSM_SLAU_Base_NEMO(unsigned short val_nDim, unsigned short val_nVar,
                                                  unsigned short val_nPrimVar, unsigned short val_nPrimVarGrad,
@@ -36,7 +37,7 @@ CUpwAUSM_SLAU_Base_NEMO::CUpwAUSM_SLAU_Base_NEMO(unsigned short val_nDim, unsign
   if (config->GetDynamic_Grid() && (SU2_MPI::GetRank() == MASTER_NODE))
     cout << "WARNING: Grid velocities are NOT yet considered in AUSM-type schemes." << endl;
 
-  symmetricStagnation = config->GetKind_FluidModel() == MUTATIONPP;
+  symmetricStagnation = config->GetKind_FluidModel() == MUTATIONPP || config->GetNEMOThermo();
   implicit = (config->GetKind_TimeIntScheme_Flow() == EULER_IMPLICIT);
 
   rhos_i = new su2double[nSpecies];
@@ -91,13 +92,8 @@ void CUpwAUSM_SLAU_Base_NEMO::ComputeInterfaceQuantities(const CConfig* config, 
   ---*/
 }
 
-void CUpwAUSM_SLAU_Base_NEMO::ComputeJacobian(su2double** val_Jacobian_i, su2double** val_Jacobian_j) {
-  const auto& Ms = fluidmodel->GetSpeciesMolarMass();
-  const auto& Cvtr = fluidmodel->GetSpeciesCvTraRot();
-  const su2double Ru = 1000.0 * UNIVERSAL_GAS_CONSTANT;
-  rhoCvtr_i = V_i[RHOCVTR_INDEX];
-  rhoCvtr_j = V_j[RHOCVTR_INDEX];
-
+void CUpwAUSM_SLAU_Base_NEMO::ComputeJacobian(const CConfig* config, su2double** val_Jacobian_i,
+                                              su2double** val_Jacobian_j) {
   /*--- Initialize the Jacobians ---*/
   for (auto iVar = 0ul; iVar < nVar; iVar++) {
     for (auto jVar = 0ul; jVar < nVar; jVar++) {
@@ -107,7 +103,7 @@ void CUpwAUSM_SLAU_Base_NEMO::ComputeJacobian(su2double** val_Jacobian_i, su2dou
   }
 
   // The upwind derivative at M_F == 0 has two one-sided limits. For
-  // Mutation++ average them so reversing an MPI face preserves the block.
+  // Mutation++ and the thermal table average them to preserve the block across MPI faces.
   const auto* Fc_LR = M_F >= 0.0 ? Fc_L : Fc_R;
   const su2double A_LR = M_F >= 0.0 ? A_F[0] : A_F[1];
   const bool centered = symmetricStagnation && M_F == 0.0;
@@ -116,47 +112,61 @@ void CUpwAUSM_SLAU_Base_NEMO::ComputeJacobian(su2double** val_Jacobian_i, su2dou
     return dm * Fc_LR[i] * A_LR;
   };
 
-  /*--- Sound speed derivatives: Species density ---*/
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (const auto& db = config->GetNEMOThermo()) {
+    su2::thermal::StateJacobian(*db, nDim, V_i, nullptr, nullptr, nullptr, da_L);
+    su2::thermal::StateJacobian(*db, nDim, V_j, nullptr, nullptr, nullptr, da_R);
+  } else
+#endif
+  {
+    const auto& Ms = fluidmodel->GetSpeciesMolarMass();
+    const auto& Cvtr = fluidmodel->GetSpeciesCvTraRot();
+    const su2double Ru = 1000.0 * UNIVERSAL_GAS_CONSTANT;
+    rhoCvtr_i = V_i[RHOCVTR_INDEX];
+    rhoCvtr_j = V_j[RHOCVTR_INDEX];
 
-  // Electrons only
-  for (auto iSpecies = 0ul; iSpecies < nEl; iSpecies++) {
-    da_L[iSpecies] = 1.0 / (2.0 * SoundSpeed_i * Density_i) * (1 + dPdU_i[nSpecies + nDim]) *
-                     (dPdU_i[iSpecies] - Pressure_i / Density_i);
-    da_R[iSpecies] = 1.0 / (2.0 * SoundSpeed_j * Density_j) * (1 + dPdU_j[nSpecies + nDim]) *
-                     (dPdU_j[iSpecies] - Pressure_j / Density_j);
+    /*--- Sound speed derivatives: Species density ---*/
+
+    // Electrons only
+    for (auto iSpecies = 0ul; iSpecies < nEl; iSpecies++) {
+      da_L[iSpecies] = 1.0 / (2.0 * SoundSpeed_i * Density_i) * (1 + dPdU_i[nSpecies + nDim]) *
+                       (dPdU_i[iSpecies] - Pressure_i / Density_i);
+      da_R[iSpecies] = 1.0 / (2.0 * SoundSpeed_j * Density_j) * (1 + dPdU_j[nSpecies + nDim]) *
+                       (dPdU_j[iSpecies] - Pressure_j / Density_j);
+    }
+
+    // Heavy species
+    for (auto iSpecies = nEl; iSpecies < nSpecies; iSpecies++) {
+      da_L[iSpecies] =
+          1.0 / (2.0 * SoundSpeed_i) *
+          (1 / rhoCvtr_i * (Ru / Ms[iSpecies] - Cvtr[iSpecies] * dPdU_i[nSpecies + nDim]) * Pressure_i / Density_i +
+           1.0 / Density_i * (1.0 + dPdU_i[nSpecies + nDim]) * (dPdU_i[iSpecies] - Pressure_i / Density_i));
+      da_R[iSpecies] =
+          1.0 / (2.0 * SoundSpeed_j) *
+          (1 / rhoCvtr_j * (Ru / Ms[iSpecies] - Cvtr[iSpecies] * dPdU_j[nSpecies + nDim]) * Pressure_j / Density_j +
+           1.0 / Density_j * (1.0 + dPdU_j[nSpecies + nDim]) * (dPdU_j[iSpecies] - Pressure_j / Density_j));
+    }
+
+    /*--- Sound speed derivatives: Momentum ---*/
+    for (auto iDim = 0ul; iDim < nDim; iDim++) {
+      da_L[nSpecies + iDim] = -1.0 / (2.0 * Density_i * SoundSpeed_i) *
+                              ((1.0 + dPdU_i[nSpecies + nDim]) * dPdU_i[nSpecies + nDim]) * Velocity_i[iDim];
+      da_R[nSpecies + iDim] = -1.0 / (2.0 * Density_j * SoundSpeed_j) *
+                              ((1.0 + dPdU_j[nSpecies + nDim]) * dPdU_j[nSpecies + nDim]) * Velocity_j[iDim];
+    }
+
+    /*--- Sound speed derivatives: Energy ---*/
+    da_L[nSpecies + nDim] =
+        1.0 / (2.0 * Density_i * SoundSpeed_i) * ((1.0 + dPdU_i[nSpecies + nDim]) * dPdU_i[nSpecies + nDim]);
+    da_R[nSpecies + nDim] =
+        1.0 / (2.0 * Density_j * SoundSpeed_j) * ((1.0 + dPdU_j[nSpecies + nDim]) * dPdU_j[nSpecies + nDim]);
+
+    /*--- Sound speed derivatives: Vib-el energy ---*/
+    da_L[nSpecies + nDim + 1] =
+        1.0 / (2.0 * Density_i * SoundSpeed_i) * ((1.0 + dPdU_i[nSpecies + nDim]) * dPdU_i[nSpecies + nDim + 1]);
+    da_R[nSpecies + nDim + 1] =
+        1.0 / (2.0 * Density_j * SoundSpeed_j) * ((1.0 + dPdU_j[nSpecies + nDim]) * dPdU_j[nSpecies + nDim + 1]);
   }
-
-  // Heavy species
-  for (auto iSpecies = nEl; iSpecies < nSpecies; iSpecies++) {
-    da_L[iSpecies] =
-        1.0 / (2.0 * SoundSpeed_i) *
-        (1 / rhoCvtr_i * (Ru / Ms[iSpecies] - Cvtr[iSpecies] * dPdU_i[nSpecies + nDim]) * Pressure_i / Density_i +
-         1.0 / Density_i * (1.0 + dPdU_i[nSpecies + nDim]) * (dPdU_i[iSpecies] - Pressure_i / Density_i));
-    da_R[iSpecies] =
-        1.0 / (2.0 * SoundSpeed_j) *
-        (1 / rhoCvtr_j * (Ru / Ms[iSpecies] - Cvtr[iSpecies] * dPdU_j[nSpecies + nDim]) * Pressure_j / Density_j +
-         1.0 / Density_j * (1.0 + dPdU_j[nSpecies + nDim]) * (dPdU_j[iSpecies] - Pressure_j / Density_j));
-  }
-
-  /*--- Sound speed derivatives: Momentum ---*/
-  for (auto iDim = 0ul; iDim < nDim; iDim++) {
-    da_L[nSpecies + iDim] = -1.0 / (2.0 * Density_i * SoundSpeed_i) *
-                            ((1.0 + dPdU_i[nSpecies + nDim]) * dPdU_i[nSpecies + nDim]) * Velocity_i[iDim];
-    da_R[nSpecies + iDim] = -1.0 / (2.0 * Density_j * SoundSpeed_j) *
-                            ((1.0 + dPdU_j[nSpecies + nDim]) * dPdU_j[nSpecies + nDim]) * Velocity_j[iDim];
-  }
-
-  /*--- Sound speed derivatives: Energy ---*/
-  da_L[nSpecies + nDim] =
-      1.0 / (2.0 * Density_i * SoundSpeed_i) * ((1.0 + dPdU_i[nSpecies + nDim]) * dPdU_i[nSpecies + nDim]);
-  da_R[nSpecies + nDim] =
-      1.0 / (2.0 * Density_j * SoundSpeed_j) * ((1.0 + dPdU_j[nSpecies + nDim]) * dPdU_j[nSpecies + nDim]);
-
-  /*--- Sound speed derivatives: Vib-el energy ---*/
-  da_L[nSpecies + nDim + 1] =
-      1.0 / (2.0 * Density_i * SoundSpeed_i) * ((1.0 + dPdU_i[nSpecies + nDim]) * dPdU_i[nSpecies + nDim + 1]);
-  da_R[nSpecies + nDim + 1] =
-      1.0 / (2.0 * Density_j * SoundSpeed_j) * ((1.0 + dPdU_j[nSpecies + nDim]) * dPdU_j[nSpecies + nDim + 1]);
 
   /*--- Left state Jacobian ---*/
   if (M_F >= 0) {
@@ -437,7 +447,7 @@ CNumerics::ResidualType<> CUpwAUSM_SLAU_Base_NEMO::ComputeResidual(const CConfig
   for (auto iDim = 0ul; iDim < nDim; iDim++) Flux[nSpecies + iDim] += PressureFlux[iDim] * Area;
 
   /*--- If required, compute Jacobians (approximated using AUSM) ---*/
-  if (implicit) ComputeJacobian(Jacobian_i, Jacobian_j);
+  if (implicit) ComputeJacobian(config, Jacobian_i, Jacobian_j);
 
   return ResidualType<>(Flux, Jacobian_i, Jacobian_j);
 }

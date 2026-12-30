@@ -28,6 +28,7 @@
 #pragma once
 
 #include "CFluidModel.hpp"
+#include "../../../Common/include/physics/NEMOThermoData.hpp"
 #include "../../../Common/include/option_structure.hpp"
 
 /*!
@@ -39,6 +40,7 @@ class CNEMOGas : public CFluidModel {
 
 protected:
 
+  std::shared_ptr<const su2::thermal::Table> thermo;
   bool frozen,                           /*!< \brief Indicates if mixture is frozen. */
   ionization;                            /*!< \brief Presence of charged species in gas mixture. */
 
@@ -238,6 +240,7 @@ public:
    * \brief Compute rhoCvtr.
    */
   inline su2double ComputerhoCvtr() {
+    if (thermo) GetSpeciesCvTraRot();
     rhoCvtr = 0.0;
     for (iSpecies = 0; iSpecies < nHeavy; iSpecies++)
       rhoCvtr += rhos[iSpecies]*Cvtrs[iSpecies];

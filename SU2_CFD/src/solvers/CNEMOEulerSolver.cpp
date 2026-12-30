@@ -1491,7 +1491,7 @@ void CNEMOEulerSolver::BC_Sym_Plane(CGeometry *geometry, CSolver **solver_contai
         // The stationary slip/symmetry flux above contains pressure only.
         // Its linearization must not leak species or energy through a
         // normal momentum correction. Preserve the legacy SU2_NONEQ block.
-        if (config->GetKind_FluidModel() == MUTATIONPP) {
+        if (config->GetKind_FluidModel() == MUTATIONPP || config->GetNEMOThermo()) {
           const auto dPdU = nodes->GetdPdU(iPoint);
           for (unsigned short i = 0; i < nVar; ++i)
             std::fill_n(Jacobian_i[i], nVar, 0.0);

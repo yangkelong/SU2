@@ -8,6 +8,7 @@ su2gpu::nemo::Gas CNEMOGasTableBuilder::Build(CSU2TCLib& model, bool viscous) {
   using namespace su2gpu::nemo;
   Gas gas{};
   if (model.kinetics) gas.kinetics = *model.kinetics;
+  if (model.thermo) gas.thermal = *model.thermo;
   gas.ns = model.nSpecies;
   gas.nr = model.nReactions;
   gas.electrons = model.ionization ? 1 : 0;
@@ -23,6 +24,7 @@ su2gpu::nemo::Gas CNEMOGasTableBuilder::Build(CSU2TCLib& model, bool viscous) {
   const auto& cv = model.GetSpeciesCvTraRot();
   for (int s = 0; s < gas.ns; ++s) {
     auto& p = gas.species[s];
+    p.index = s;
     p.electron = s < gas.electrons;
     p.mass = model.MolarMass[s];
     p.cvTR = cv[s];

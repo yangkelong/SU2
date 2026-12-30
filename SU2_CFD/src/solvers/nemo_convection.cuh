@@ -15,7 +15,7 @@ __device__ void FaceState(const Gas& g, const double* v, double* u, double* eve)
     u[s] = v[s];
     rhoSum += v[s];
     eve[s] = VibElectronic(g, sp, v[ns + 1]).energy;
-    energy += v[s] * MixtureInternal(g, s, v[ns], eve[s]);
+    energy += v[s] * MixtureInternal(g, s, v[ns], v[ns + 1], eve[s]);
     vib += v[s] * MixtureMode(g, s, v[ns + 1], eve[s]);
   }
   for (unsigned k = ns; k < en; ++k) {
@@ -32,7 +32,9 @@ __device__ double Gamma(const Gas& g, const double* v) {
   for (unsigned s = 0; s < ns; ++s) {
     r += v[s] * g.ru / g.species[s].mass;
     // ComputeGamma calls ComputerhoCvtr, which sums only the nHeavy prefix.
-    if (s < ns - g.electrons) cv += v[s] * g.species[s].cvTR;
+    if (s < ns - g.electrons)
+      cv += v[s] * (g.thermal.enabled ? su2::thermal::Properties(g.thermal, s, v[ns], v[ns + 1]).cvtr
+                                      : g.species[s].cvTR);
   }
   return 1. + r / cv;
 }

@@ -7,6 +7,8 @@
 #pragma once
 
 #include "NEMOGas.hpp"
+#include "../../../../Common/include/physics/NEMOThermo2T.hpp"
+#include "../../../../Common/include/physics/NEMOTransfer2T.hpp"
 #ifdef SU2_CUDA_MPP
 #include "NEMOMutation.cuh"
 #endif
@@ -43,6 +45,10 @@ __device__ inline double VibrationalEnergy(const Gas& g, const Species& s, doubl
 
 // Share partition sums between the energy and its derivative in the Tve solve.
 __device__ inline Modes VibElectronic(const Gas& g, const Species& s, double t) {
+  if (g.thermal.enabled) {
+    const auto a = su2::thermal::Properties(g.thermal, s.index, t, t);
+    return {a.eve, a.cvve};
+  }
 #ifdef SU2_CUDA_MPP
   if (g.mutation) {
     const auto z = rrho::Modes(g, s.index, t, rrho::Electronic(g, t));
@@ -112,10 +118,48 @@ __device__ inline bool InvertEve(const Gas& g, const double* rho, double target,
   return false;
 }
 
+// Do not use the native constant-Cv formula or a nonnegative mode-energy
+// test here. The thermal table uses a finite-temperature energy reference.
+__device__ __noinline__ inline bool ThermalPrimitive(const su2::thermal::Table& db, int dim, const double* u,
+                                                    double* v, double* eve) {
+  const int en = 5 + dim, p = en + 2;
+  double rho = 0., rhoR = 0., speed2 = 0.;
+  for (int i = 0; i < 5; ++i) {
+    if (!(u[i] >= 0.)) return false;
+    v[i] = u[i];
+    rho += u[i];
+    rhoR += u[i] * db.ru / db.sp[i].mass;
+  }
+  if (!(rho > 0.)) return false;
+  for (int d = 0; d < dim; ++d) {
+    v[7 + d] = u[5 + d] / rho;
+    speed2 += v[7 + d] * v[7 + d];
+  }
+  double t = 0., tv = v[6];
+  if (!su2::thermal::Invert(db, u, u[en] - 0.5 * rho * speed2, u[en + 1], t, tv)) return false;
+  double cv = 0., cvve = 0.;
+  for (int i = 0; i < 5; ++i) {
+    const auto a = su2::thermal::Properties(db, i, t, tv);
+    eve[i] = a.eve;
+    cv += u[i] * a.cvtr;
+    cvve += u[i] * a.cvve;
+  }
+  v[5] = t;
+  v[6] = tv;
+  v[p] = rhoR * t;
+  v[p + 1] = rho;
+  v[p + 2] = (u[en] + v[p]) / rho;
+  v[p + 3] = sqrt((1. + rhoR / cv) * v[p] / rho);
+  v[p + 4] = cv;
+  v[p + 5] = cvve;
+  return true;
+}
+
 // Layout matches CNEMOEulerVariable, with the previous Tve as Newton seed.
 // U = [rho_s, momentum, rhoE, rhoEve]. V = [rho_s, T, Tve, u, p, rho, h, a, rhoCvtr, rhoCvve].
 template <int ND>
 __device__ inline bool ConsToPrim(const Gas& g, const double* u, double* v, double* eve, bool* equilibrium = nullptr) {
+  if (g.thermal.enabled) return ThermalPrimitive(g.thermal, ND, u, v, eve);
   const int ns = g.ns, en = ns + ND, p = en + 2;
   double rho = 0, cv = 0, ref = 0, formation = 0, mol = 0;
   for (int s = 0; s < ns; ++s) {
@@ -316,6 +360,12 @@ __device__ inline double Sources(const Gas& g, const double* v, bool frozen, dou
     number += v[s] / g.species[s].mass * g.avogadro;
   }
   if (!frozen) ProductionRates(g, v, number, ws);
+  if (g.thermal.enabled) {
+    double rhoEve = 0.;
+    for (int i = 0; i < 5; ++i) rhoEve += v[i] * su2::thermal::Properties(g.thermal, i, t, tv).eve;
+    const auto q = su2::thermal::Sources(g.thermal, v, t, tv, pressure, v[ns + ND + 7], rhoEve, frozen ? nullptr : ws);
+    return q.vt + q.chem;
+  }
   double vt = 0, chemistry = 0;
   const double tFactor = pow(t, -1.0 / 3.0);
   for (int s = 0; s < ns; ++s) {

@@ -26,10 +26,16 @@
  */
 
 #include "../../include/fluid/CNEMOGas.hpp"
+#include "../../../Common/include/physics/NEMOThermoJac.hpp"
 #include "../../../Common/include/toolboxes/geometry_toolbox.hpp"
 
 CNEMOGas::CNEMOGas(const CConfig* config, unsigned short val_nDim): CFluidModel(){
 
+  thermo = config->GetNEMOThermo();
+  if (thermo) {
+    Ru = thermo->ru;
+    RuSI = Ru / 1000.;
+  }
   nSpecies = config->GetnSpecies();
   nDim     = val_nDim;
 
@@ -116,6 +122,11 @@ su2double CNEMOGas::ComputePressure(){
 }
 
 su2double CNEMOGas::ComputeGasConstant(){
+  if (thermo) {
+    GasConstant = 0.;
+    for (unsigned s = 0; s < nSpecies; ++s) GasConstant += MassFrac[s] * Ru / MolarMass[s];
+    return GasConstant;
+  }
 
   su2double Mass = 0.0;
 
@@ -171,6 +182,9 @@ void CNEMOGas::ComputedPdU(const su2double *V, const vector<su2double>& val_eves
     SU2_MPI::Error("Array dPdU not allocated!", CURRENT_FUNCTION);
   }
 
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) return su2::thermal::StateJacobian(*thermo, nDim, V, nullptr, nullptr, val_dPdU, nullptr);
+#endif
   /*--- Determine the electron density (if ionized) ---*/
   const su2double rho_el = ionization ? V[0] : 0.0;
   // The historical heavy-species loop below uses [nEl, nHeavy).
@@ -253,6 +267,9 @@ void CNEMOGas::ComputedPdU(const su2double *V, const vector<su2double>& val_eves
 }
 
 void CNEMOGas::ComputedTdU(const su2double *V, su2double *val_dTdU){
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) return su2::thermal::StateJacobian(*thermo, nDim, V, val_dTdU, nullptr, nullptr, nullptr);
+#endif
 
   /*--- Necessary indexes to assess primitive variables ---*/
   const unsigned long T_INDEX       = nSpecies;
@@ -287,6 +304,9 @@ void CNEMOGas::ComputedTdU(const su2double *V, su2double *val_dTdU){
 }
 
 void CNEMOGas::ComputedTvedU(const su2double *V, const vector<su2double>& val_eves, su2double *val_dTvedU){
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (thermo) return su2::thermal::StateJacobian(*thermo, nDim, V, nullptr, val_dTvedU, nullptr, nullptr);
+#endif
 
   /*--- Necessary indexes to assess primitive variables ---*/
   unsigned long RHOCVVE_INDEX = nSpecies+nDim+7;

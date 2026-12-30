@@ -67,10 +67,11 @@ class CUpwAUSM_SLAU_Base_NEMO : public CNEMONumerics {
  private:
   /*!
    * \brief Compute the flux Jacobians of the AUSM scheme to use as an approximation.
+   * \param[in] config - Selects the thermodynamic closure.
    * \param[out] val_Jacobian_i - Jacobian of the numerical method at node i (implicit computation).
    * \param[out] val_Jacobian_j - Jacobian of the numerical method at node j (implicit computation).
    */
-  void ComputeJacobian(su2double** val_Jacobian_i, su2double** val_Jacobian_j);
+  void ComputeJacobian(const CConfig* config, su2double** val_Jacobian_i, su2double** val_Jacobian_j);
 
  public:
   /*!
