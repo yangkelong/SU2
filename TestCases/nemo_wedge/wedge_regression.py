@@ -63,6 +63,9 @@ def run_checks(case, folder, pci=None):
                  "VT_RESIDUAL_LIMITING= NO", "NEMO_MUSCL_POSITIVITY= YES", "MUSCL_FLOW= YES",
                  "CFL_ADAPT= NO", "LINEAR_SOLVER_ERROR= 1E-10", f"ITER= {case.steps}"):
         require(cfg.count(line) == 1, f"Missing or duplicated setting {line} in {folder}")
+    settings = [line for line in cfg if line.startswith("NEMO_LIMITER_REGULARIZATION")]
+    require(settings == (["NEMO_LIMITER_REGULARIZATION= YES"] if case.regularize_limiter else []),
+            f"Wrong NEMO limiter variant in {folder}")
     log = (folder/"solver.log").read_text()
     require("Exit Success" in log, f"Incomplete solve in {folder}")
     h = read_history(folder)
@@ -121,6 +124,7 @@ def report(root, cases, folders, truth, pci):
         records[lane] = dict(folder=os.path.relpath(folders[lane], root), dim=case.dim,
                              nx=case.nx, ny=case.ny, nz=case.nz,
                              steps=case.steps, cells=len(case.cells), points=len(case.xy),
+                             regularized_limiter=case.regularize_limiter,
                              solver=stats, measured=m, checks=checks)
         with (root/f"{lane}_stations.csv").open("w", newline="") as f:
             writer = csv.writer(f)
@@ -162,6 +166,8 @@ def main():
     ap.add_argument("--pci", default=os.getenv("SU2_NEMO_TEST_PCI"))
     ap.add_argument("--dim", type=int, choices=(2, 3), required=True)
     ap.add_argument("--nx", type=int, choices=(120, 240), default=120)
+    ap.add_argument("--regularize-limiter", action="store_true",
+                    help="Enable scale regularization of weak primitive slopes on every selected backend")
     ap.add_argument("--timeout", type=int, default=7200, help="Seconds per solver process")
     dest = ap.add_mutually_exclusive_group(required=True)
     dest.add_argument("--out", type=Path, help="New output directory")
@@ -184,7 +190,7 @@ def main():
     print(f"Wedge run: {root}", flush=True)
     truth = generate(args.reference, root/"reference")
     inputs = {k: p.resolve() for k, p in (("cpu", args.cpu), ("gpu", args.gpu)) if p is not None}
-    cases = {k: RefinedWedge(args.dim, args.nx, k) for k in inputs}
+    cases = {k: RefinedWedge(args.dim, args.nx, k, regularize_limiter=args.regularize_limiter) for k in inputs}
     for case in cases.values():
         case.output_every = case.steps
     if args.recheck:

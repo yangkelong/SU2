@@ -605,6 +605,7 @@ private:
   MUSCL_AdjTurb,           /*!< \brief MUSCL scheme for the adj turbulence equations.*/
   MUSCL_Species;           /*!< \brief MUSCL scheme for the species equations.*/
   bool NEMO_MUSCL_Pressure_Jacobian;  /*!< \brief Evaluate dP/dU on reconstructed NEMO states. */
+  bool NEMO_Limiter_Regularization;    /*!< \brief Smooth nearly constant NEMO limiter inputs in SI units. */
   bool NEMO_Legacy_Species_Gradient;  /*!< \brief Reapply the density conversion to Green-Gauss species gradients. */
   bool NEMO_Legacy_MPP_Wall_Enthalpy; /*!< \brief Reproduce the historical Mutation++ catalytic wall state. */
   su2double MUSCL_Kappa,   /*!< \brief Blending coefficient for U-MUSCL scheme (for the runtime eq. system). */
@@ -4869,6 +4870,9 @@ public:
 
   /*! \brief Restore pressure derivatives in the implicit NEMO face blocks. */
   bool GetNEMO_MUSCL_Pressure_Jacobian() const { return NEMO_MUSCL_Pressure_Jacobian; }
+
+  /*! \brief Use scale-aware regularization of NEMO primitive-variable slopes. */
+  bool GetNEMO_Limiter_Regularization() const { return NEMO_Limiter_Regularization; }
 
   /*! \brief NEMO viscous GG differentiates mass fractions, LS differentiates partial densities. */
   bool GetNEMOUseMassFractionGradient() const {

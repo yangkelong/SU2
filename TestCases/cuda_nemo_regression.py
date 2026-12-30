@@ -117,7 +117,8 @@ def gas_matrix(by_name, mpp=False):
     return rows
 
 
-def tests(include_mpp, restart=False, blocks=False, time_combinations=False, outlets=False, spatial=False):
+def tests(include_mpp, restart=False, blocks=False, time_combinations=False, outlets=False, spatial=False,
+          regularize_limiters=False):
     """Use positive initial concentrations except in the deliberate zero-species cases."""
     base = dict(SOLVER="NEMO_EULER", MATH_PROBLEM="DIRECT", FLUID_MODEL="SU2_NONEQ",
                 GAS_MODEL="AIR-5", GAS_COMPOSITION="(.73,.225,.022,.017,.006)",
@@ -241,6 +242,11 @@ def tests(include_mpp, restart=False, blocks=False, time_combinations=False, out
         add("limiter_three_dimensional", second, dim=3, SLOPE_LIMITER_FLOW="VENKATAKRISHNAN",
             VOLUME_OUTPUT=base["VOLUME_OUTPUT"][:-1] + ",NEMO_LIMITER)")
         add("limiter_min_only", second, VOLUME_OUTPUT=base["VOLUME_OUTPUT"][:-1] + ",NEMO_LIMITER_MIN)")
+        if regularize_limiters:
+            eligible = {"VENKATAKRISHNAN", "BARTH_JESPERSEN", "NISHIKAWA_R3", "NISHIKAWA_R4", "NISHIKAWA_R5"}
+            for test in out:
+                if test.name.startswith("limiter_") and test.options["SLOPE_LIMITER_FLOW"] in eligible:
+                    test.options["NEMO_LIMITER_REGULARIZATION"] = "YES"
         # Also evaluate the same limiter settings on a nonconstant flow.
         # Both lanes load byte-identical conservative variables.
         for test in list(out):
@@ -450,6 +456,11 @@ def parity_cases():
                     opts.update(MARKER_SYM="(front,back)")
                 suffix = f"{'ns' if visc else 'euler'}_{'adapt' if adapt else 'fixed'}"
                 yield Run(f"fmg_{levels}l_{dim}d_{suffix}", dim, opts)
+                if dim == 3 and not visc:
+                    # Deliberately corrupt the wall energies with the old
+                    # projection to exercise coarse-state recovery twice.
+                    recovery = dict(opts, HISTORY_OUTPUT=hist[:-1] + ",NONPHYSICAL_POINTS)")
+                    yield Run("fmg_recovery_" + suffix, dim, recovery)
                 if levels == 2 and dim == 2 and adapt:
                     yield Run("fmg_early_" + suffix, dim, dict(opts, MG_SMOOTH_EARLY_EXIT="YES",
                                                               MG_PRE_SMOOTH="(2,3,3)", MG_POST_SMOOTH="(0,2,2)"))
@@ -509,6 +520,8 @@ def launch(case, path, binary, target, checkpoints=None, block_solve=None, mpi=N
             shutil.copyfile(checkpoints / f"restart_{index:05d}.dat", path / nested / f"initial_{index:05d}.dat")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SU2_NEMO_", "SU2_CUDA_"))}
     env.update(CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    if case.name.startswith("fmg_recovery_"):
+        env["SU2_NEMO_MG_LEGACY_WALL"] = "1"
     if target:
         uuid, pci = target
         env.update(CUDA_VISIBLE_DEVICES=uuid, SU2_CUDA_GPUS="1", SU2_CUDA_LU_SGS="LEVEL",
@@ -754,6 +767,17 @@ def compare(case, folder):
             values[key] = max(values.get(key, 0.), float(delta / max(1., scale)))
     ch, gh = history(cpu, case), history(gpu, case)
     check(ch.keys() == gh.keys(), "Different history fields")
+    if case.name.startswith("fmg_recovery_"):
+        # Compare mesh-zero recovery at the end of every outer iteration.
+        log = (gpu / "solver.log").read_text(errors="replace")
+        check("FAS levels=3 wall_projection=LEGACY" in log, "Expected legacy-wall recovery test")
+        counts = [h["Nonphysical_Points"] for h in (ch, gh)]
+        start = case.options["MG_STARTUP_ITER"] * case.options["MGLEVEL"]
+        for count in counts:
+            check(not np.any(count[:start]) and np.any(count[start:] > 0), "Unexpected Full-MG recovery sequence")
+        # MPI CPU preprocessing includes halo points, the GPU counts owners only.
+        if "[CUDA_NEMO_MPI]" not in log:
+            check(np.array_equal(*counts), "Different fine-grid recovery counts")
     if case.name.startswith("zero_"):
         for hist in (ch, gh):
             check(np.all(hist["Linear_Solver_Iterations"] == case.options["LINEAR_SOLVER_ITER"]),
@@ -896,6 +920,8 @@ def main():
     ap.add_argument("--time-combinations", action="store_true",
                     help="Include restarts and 38 additional unsteady time integration and boundary combinations")
     ap.add_argument("--spatial", action="store_true", help="Test gradient combinations and all slope limiters")
+    ap.add_argument("--regularize-limiters", action="store_true",
+                    help="Enable NEMO_LIMITER_REGULARIZATION on the applicable --spatial limiter tests")
     ap.add_argument("--outlets", action="store_true", help="Include pressure outlets and the elevation correction")
     ap.add_argument("--blocks", action="store_true", help="Compare cooperative and serial block preconditioners")
     ap.add_argument("--mpiexec", help="MPI launcher on one host. Supply comma-separated UUIDs and PCI addresses")
@@ -926,7 +952,10 @@ def main():
             ap.error("MPI launcher not found")
         mpi = MPI(str(Path(launcher).absolute()), len(devices), args.transport)
     target = args.device, ",".join(buses)
-    candidates = tests(args.mpp, args.restart, args.blocks, args.time_combinations, args.outlets, args.spatial)
+    if args.regularize_limiters and not args.spatial:
+        ap.error("--regularize-limiters requires --spatial")
+    candidates = tests(args.mpp, args.restart, args.blocks, args.time_combinations, args.outlets, args.spatial,
+                       args.regularize_limiters)
     if args.parity:
         candidates.extend(parity_cases())
     if args.gas_matrix:

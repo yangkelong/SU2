@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include "../../include/output/CNEMOSurface.hpp"
+#include "../../include/numerics/NEMO/NEMO_limiter_regularization.hpp"
 #include <memory>
 #include <vector>
 #include "../../include/fluid/cuda/NEMOGas.hpp"
@@ -139,7 +140,7 @@ struct Options {
   unsigned long limitIter;
   bool positivity;
   bool faceJac = false;
-  bool adaptive = false, coarse = false, outputLimiter = false;
+  bool adaptive = false, coarse = false, outputLimiter = false, regularizeLimiter = false;
   unsigned history = 0;
   unsigned long global = 0;
   double adapt[6]{}, unsteadyCfl = 0.;

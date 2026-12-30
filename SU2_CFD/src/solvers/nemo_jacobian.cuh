@@ -85,7 +85,7 @@ __device__ inline double Concentrations(const Gas& g, const int* ids, const doub
 struct RateSlope {
   double t, tr, ve;
   __device__ RateSlope(double temp, double tv, double a, double b) {
-    const double x = pow(temp, a) * pow(tv, b);
+    const double x = ReactionTemperatureProduct(temp, tv, a, b);
     const double delta = x - 800, h = sqrt(delta * delta + 80 * 80);
     t = 0.5 * (x + 800 + h);
     const double scale = 0.5 * (1 + delta / h) * x;
@@ -110,12 +110,13 @@ __device__ void SourceJacobian(const Gas& g, const double* v, const double* eve,
   }
   // CSU2TCLib::ChemistryJacobian holds the equilibrium table row fixed.
   const int nr = frozen ? 0 : g.nr;
+  const EquilibriumInterval interval(number * 1.e-6);
   for (int k = 0; k < nr; ++k) {
     const auto& r = g.reactions[k];
     const RateSlope f(temp, tv, r.af, r.bf), b(temp, tv, r.ab, r.bb);
     double dlog;
     const double kf = Arrhenius(r, f.t);
-    const double kb = Arrhenius(r, b.t) / Equilibrium(r, number * 1.e-6, b.t, &dlog);
+    const double kb = Arrhenius(r, b.t) / Equilibrium(r, interval, b.t, &dlog);
     double df[nv]{}, db[nv]{};
     const double forward = kf * Concentrations(g, r.reactant, v, df);
     const double backward = kb * Concentrations(g, r.product, v, db);

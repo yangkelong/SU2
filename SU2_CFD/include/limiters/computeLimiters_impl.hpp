@@ -28,6 +28,8 @@
  */
 
 
+#include "../numerics/NEMO/NEMO_limiter_regularization.hpp"
+
 /*!
  * \brief Generic limiter computation for methods based on one limiter
  *        value per point (as opposed to one per edge) and per variable.
@@ -84,6 +86,7 @@ void computeLimiters_impl(CSolver* solver,
   if (varEnd > MAXNVAR)
     SU2_MPI::Error("Number of variables is too large, increase MAXNVAR.", CURRENT_FUNCTION);
 
+  const bool regularize = kindMpiComm == MPI_QUANTITIES::PRIMITIVE_LIMITER && config.GetNEMO_Limiter_Regularization();
   const size_t nPointDomain = geometry.GetnPointDomain();
   const size_t nPoint = geometry.GetnPoint();
 
@@ -245,6 +248,15 @@ void computeLimiters_impl(CSolver* solver,
       su2double limMin = limiterDetails.limiterFunction(iVar, projMin[iVar],
                          fieldMin(iPoint,iVar) - field(iPoint,iVar));
 
+      if (regularize) {
+        // NEMO primitives end in [velocity, p, rho, h, a, rhoCvtr, rhoCvve].
+        const bool velocity = iVar >= varEnd - 6 - nDim && iVar < varEnd - 6;
+        const su2double value = field(iPoint, iVar), sound = field(iPoint, varEnd - 3);
+        limMax = su2nemo::RegularizeSlope<su2double>(limMax, fieldMax(iPoint, iVar) - value, projMax[iVar],
+                                                    value, sound, velocity);
+        limMin = su2nemo::RegularizeSlope<su2double>(limMin, fieldMin(iPoint, iVar) - value, projMin[iVar],
+                                                    value, sound, velocity);
+      }
       limiter(iPoint,iVar) = geoFactor * min(limMax, limMin);
 
       AD::SetPreaccOut(limiter(iPoint,iVar));

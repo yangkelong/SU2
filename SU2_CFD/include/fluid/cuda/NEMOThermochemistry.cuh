@@ -148,7 +148,20 @@ __device__ inline bool ConsToPrim(const Gas& g, const double* u, double* v, doub
     speed2 += vel * vel;
   }
   const double t = (u[en] - u[en + 1] - formation + ref - 0.5 * rho * speed2) / cv;
-  if (!(t > 50 && t < 80000)) return false;
+  if (!(t > 50 && t < 80000)) {
+    // Native CPU Cons2PrimVar updates Tve even when the translational
+    // temperature fails the bounds check. It is the Newton seed when
+    // SetPrimVar retries the saved solution at this point.
+    if (equilibrium && g.fixedTve <= 0. && isfinite(t)
+#ifdef SU2_CUDA_MPP
+        && !g.mutation
+#endif
+    ) {
+      double seed = v[ns + 1] < 1 ? t : v[ns + 1];
+      v[ns + 1] = InvertEve(g, u, u[en + 1], seed) ? seed : fmin(80000., fmax(50., t));
+    }
+    return false;
+  }
   double tv = v[ns + 1] < 1 ? t : v[ns + 1];
   if (g.fixedTve > 0)
     tv = g.fixedTve;
@@ -194,8 +207,16 @@ __device__ inline bool ConsToPrim(const Gas& g, const double* u, double* v, doub
   return isfinite(pressure) && isfinite(cvve);
 }
 
+// Many native reactions depend on T alone. Avoid two general FP64
+// powers for unit/zero exponents in both the rate and its Jacobian.
+__device__ inline double ReactionTemperatureProduct(double t, double tv, double a, double b) {
+  if (a == 1. && b == 0.) return t;
+  if (a == 0. && b == 1.) return tv;
+  return pow(t, a) * pow(tv, b);
+}
+
 __device__ inline double RateTemperature(double t, double tv, double a, double b) {
-  const double x = pow(t, a) * pow(tv, b);
+  const double x = ReactionTemperatureProduct(t, tv, a, b);
   return 0.5 * (x + 800.0 + sqrt((x - 800.0) * (x - 800.0) + 80.0 * 80.0));
 }
 
@@ -205,15 +226,26 @@ __device__ inline double Arrhenius(const Reaction& r, double t) {
 
 // N is in molecules/cm^3. Match CSU2TCLib::ComputeKeqConstants, including its
 // unsigned table index below 1e14. No extrapolation outside rows [0,5].
-__device__ inline double Equilibrium(const Reaction& r, double n, double t, double* dlog = nullptr) {
-  const int exponent = static_cast<int>(floor(log10(n)));
-  const unsigned row = static_cast<unsigned>(exponent - 14);
+// Number density is shared by every reaction at this point. Compute
+// its table interval once, keeping the interpolation order unchanged.
+struct EquilibriumInterval {
+  unsigned row;
+  double n, low = 1.;
+  __device__ explicit EquilibriumInterval(double density) : n(density) {
+    const int exponent = static_cast<int>(floor(log10(n)));
+    row = static_cast<unsigned>(exponent - 14);
+    if (row > 0 && row < 5)
+      for (int j = 0; j < exponent; ++j) low *= 10.;
+  }
+};
+
+__device__ inline double Equilibrium(const Reaction& r, EquilibriumInterval interval, double t, double* dlog = nullptr) {
+  const unsigned row = interval.row;
   double a[5];
   if (row == 0 || row >= 5) {
     for (int i = 0; i < 5; ++i) a[i] = r.equilibrium[row == 0 ? 0 : 5][i];
   } else {
-    double low = 1.0;
-    for (int j = 0; j < exponent; ++j) low *= 10.0;
+    const double low = interval.low, n = interval.n;
     for (int i = 0; i < 5; ++i) {
       const double left = r.equilibrium[row][i];
       a[i] = (r.equilibrium[row + 1][i] - left) / (10 * low - low) * (n - low) + left;
@@ -228,12 +260,13 @@ __device__ inline double Equilibrium(const Reaction& r, double n, double t, doub
 // already includes formation energy and receives no volumetric heat release.
 __device__ inline void ProductionRates(const Gas& g, const double* v, double number, double* ws) {
   const int ns = g.ns;
+  const EquilibriumInterval interval(number * 1.e-6);
   for (int k = 0; k < g.nr; ++k) {
     const auto& r = g.reactions[k];
     const double tf = RateTemperature(v[ns], v[ns + 1], r.af, r.bf);
     const double tb = RateTemperature(v[ns], v[ns + 1], r.ab, r.bb);
     const double kf = Arrhenius(r, tf);
-    const double kb = Arrhenius(r, tb) / Equilibrium(r, number * 1.e-6, tb);
+    const double kb = Arrhenius(r, tb) / Equilibrium(r, interval, tb);
     double f = 1, b = 1;
     for (int i = 0; i < 3; ++i) {
       const int l = r.reactant[i], h = r.product[i];

@@ -688,6 +688,45 @@ TEST_CASE("NEMO GPU and CPU limiters agree on identical primitive stencils", "[.
   }
 }
 
+TEST_CASE("CUDA NEMO regularizes weak slopes without disabling resolved extrema", "[.cuda-nemo][.cuda-nemo-limiter]") {
+  for (unsigned dim : {2u, 3u}) {
+    const unsigned p = 5 + dim + 8, enthalpy = p - 4, sound = p - 3, velocity = 7;
+    LimiterStencil s{};
+    // An edge of length 2 gives the gradient itself as the half-edge projection.
+    // Use zero neighbor jumps to isolate the response at a local extremum.
+    for (unsigned i = 0; i < s.n; ++i) {
+      s.periodic[i] = -1;
+      s.offsets[i + 1] = i + 1;
+      s.edges[i] = {i, (i + 1) % s.n, {}};
+      s.neighbors[i] = int(i + 1);
+      s.x[dim*i] = 2.*i;
+      s.v[p*i + enthalpy] = 1.32679878248e7;
+      s.v[p*i + sound] = 1200.;
+    }
+    s.grad[dim*enthalpy] = 7.1386e-7;
+    s.grad[dim*velocity] = -1.e-7;
+    s.grad[dim*(p+enthalpy)] = -1.e4;
+
+    Options opts{};
+    opts.dim = dim;
+    opts.limiter = Slope::Venkat;
+    opts.eps2 = LimiterHelpers<>::epsilon();  // Barth-Jespersen
+    EvaluateLimiter(opts, s);
+    const auto strong = s.component[p+enthalpy];
+    REQUIRE(strong < 1.e-20);
+    REQUIRE(s.component[enthalpy] < 1.e-3);
+    REQUIRE(s.component[velocity] < .02);
+
+    opts.regularizeLimiter = true;
+    EvaluateLimiter(opts, s);
+    CHECK(s.component[p+enthalpy] == strong);
+    CHECK(s.component[enthalpy] == Approx(1.).margin(1.e-14));
+    CHECK(s.component[velocity] > 1. - 1.e-9);
+    CHECK(s.minimum[0] == s.component[velocity]);
+    CHECK(s.edge[0] == strong);
+  }
+}
+
 TEST_CASE("CUDA NEMO diffusion conserves species mass on a skew stencil", "[.cuda-nemo][.cuda-nemo-diffusion]") {
   // Manufactured rho and Y have simultaneous nonzero gradients. The
   // correction velocity gives J0 = rho (Y1 D0 + Y0 D1) grad(Y0) dot n.

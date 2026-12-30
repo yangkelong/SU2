@@ -118,6 +118,17 @@ class TestFront(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "run.cfg"):
                 check_archive(case, folder)
 
+    def test_regularized_and_legacy_inputs_are_distinct(self):
+        for lane in ("cpu", "gpu"):
+            current = RefinedWedge(2, 120, lane, regularize_limiter=True)
+            legacy = RefinedWedge(2, 120, lane)
+            with tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp) / lane
+                current.write(folder, current.steps, lane == "gpu")
+                check_archive(current, folder)
+                with self.assertRaisesRegex(ValueError, "run.cfg"):
+                    check_archive(legacy, folder)
+
     def test_gpu_must_be_explicit(self):
         uid = "GPU-1234abcd-1234-4321-aaaa-0123456789ab"
         self.assertEqual(gpu_target(uid, "00000000:AB:00.0"), (uid, "0000:ab:00.0"))

@@ -2183,6 +2183,7 @@ void CConfig::SetConfig_Options() {
   addBoolOption("MUSCL_FLOW", MUSCL_Flow, true);
   addBoolOption("NEMO_MUSCL_POSITIVITY", NEMO_MUSCL_Positivity, false);
   addBoolOption("NEMO_MUSCL_PRESSURE_JACOBIAN", NEMO_MUSCL_Pressure_Jacobian, false);
+  addBoolOption("NEMO_LIMITER_REGULARIZATION", NEMO_Limiter_Regularization, false);
   addBoolOption("NEMO_LEGACY_SPECIES_GRADIENT", NEMO_Legacy_Species_Gradient, false);
   addBoolOption("NEMO_LEGACY_MPP_WALL_ENTHALPY", NEMO_Legacy_MPP_Wall_Enthalpy, false);
   /*!\brief MUSCL_KAPPA_FLOW \n DESCRIPTION: Blending coefficient for the U-MUSCL scheme \ingroup Config*/
@@ -4062,6 +4063,14 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
        Kind_TimeIntScheme_Flow != EULER_IMPLICIT))
     SU2_MPI::Error("NEMO_MUSCL_PRESSURE_JACOBIAN requires implicit SU2_NONEQ and an upwind MUSCL flux.",
                    CURRENT_FUNCTION);
+
+  if (NEMO_Limiter_Regularization &&
+      (!nemo || !MUSCL_Flow || Kind_ConvNumScheme_Flow != SPACE_UPWIND ||
+       (Kind_SlopeLimit_Flow != LIMITER::BARTH_JESPERSEN && Kind_SlopeLimit_Flow != LIMITER::VENKATAKRISHNAN &&
+        Kind_SlopeLimit_Flow != LIMITER::NISHIKAWA_R3 && Kind_SlopeLimit_Flow != LIMITER::NISHIKAWA_R4 &&
+        Kind_SlopeLimit_Flow != LIMITER::NISHIKAWA_R5)))
+    SU2_MPI::Error("NEMO_LIMITER_REGULARIZATION requires NEMO upwind MUSCL with BARTH_JESPERSEN, "
+                   "VENKATAKRISHNAN or NISHIKAWA_R3/R4/R5.", CURRENT_FUNCTION);
 
   if (NEMO_MUSCL_Positivity &&
       (!nemo || !noneq_gas || !MUSCL_Flow || Kind_ConvNumScheme_Flow != SPACE_UPWIND || !nSpecies))

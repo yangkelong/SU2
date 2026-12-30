@@ -16,7 +16,8 @@ from cuda_nemo_steady import SteadyCase, read_history
 
 class RefinedWedge(SteadyCase):
     """Same physical compression corner and far field as the P4/P4.1 wedge."""
-    def __init__(self, dim, nx, lane, nz=None, schedule="scaled"):
+    def __init__(self, dim, nx, lane, nz=None, schedule="scaled", regularize_limiter=False):
+        self.regularize_limiter = regularize_limiter
         super().__init__("wedge" if dim == 2 else "wedge3d")
         check(nx >= 5 and nx % 5 == 0 and dim in (2, 3), "The corner must be a grid vertex")
         self.lane, self.nx, self.ny = lane, nx, 2*nx//5
@@ -61,6 +62,8 @@ class RefinedWedge(SteadyCase):
         if self.lane != "stock":
             with f.open("a") as fp:
                 fp.write("NEMO_MUSCL_POSITIVITY= YES\n")
+                if self.regularize_limiter:
+                    fp.write("NEMO_LIMITER_REGULARIZATION= YES\n")
 
     def execute(self, path, binary, device, pci, timeout=None):
         self.write(path, self.steps, device)

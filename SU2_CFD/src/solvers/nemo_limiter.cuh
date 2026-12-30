@@ -46,8 +46,13 @@ __global__ void Limit(size_t count, const Edge* edges, Stencil mesh, const doubl
       const double w = opts.limiterCoeff * (ranges[2*k] + ranges[2*k+1]);
       eps = fmax(w*w, DBL_EPSILON);
     }
-    const double phi = fmin(limiterValue(opts.limiter, minP, minD, eps),
-                            limiterValue(opts.limiter, maxP, maxD, eps));
+    auto slope = [&](double projection, double delta) {
+      const double phi = limiterValue(opts.limiter, projection, delta, eps);
+      if (!opts.regularizeLimiter) return phi;
+      return su2nemo::RegularizeSlope(phi, delta, projection, prim[i*np+k], prim[i*np+np-3],
+                                      k >= ns + 2 && k < ns + 2 + dim);
+    };
+    const double phi = fmin(slope(minP, minD), slope(maxP, maxD));
     value = fmin(value, phi);
     if (components) components[i*np+k] = phi;
   }

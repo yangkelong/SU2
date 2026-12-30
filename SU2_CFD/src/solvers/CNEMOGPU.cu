@@ -303,22 +303,39 @@ __global__ void Advance(size_t n, const Gas* gas, Options opt, Connectivity mesh
   }
 }
 
-// One block per equation. Only these reductions and the error flag are needed by the monitor.
-template <unsigned nv>
-__global__ void Reduce(size_t n, const double* residual, const double* volume, const int* invalid, Stats* result) {
+// Use a fixed two-stage tree on large partitions. The second stage reads
+// partials in block order. Equal maxima always choose the first local point.
+struct ResidualPart {
+  double square, volumeSquare, maximum;
+  unsigned long index;
+};
+
+template <unsigned nv, bool finish = false>
+__global__ void Reduce(size_t n, const double* residual, const double* volume, const int* invalid, Stats* result,
+                       ResidualPart* scratch) {
   const unsigned k = blockIdx.x, lane = threadIdx.x;
   __shared__ double sum[threads], perVol[threads], peak[threads];
   __shared__ unsigned long idx[threads];
   double a = 0, b = 0, m = 0;
   unsigned long at = 0;
-  for (size_t i = lane; i < n; i += threads) {
-    const double r = fabs(residual[i * nv + k]);
-    a += r * r;
-    if (volume) {
-      const double q = r / volume[i];
-      b += q * q;
+  for (size_t i = blockIdx.y * threads + lane; i < n; i += size_t(gridDim.y) * threads) {
+    if constexpr (finish) {
+      const auto& part = scratch[k * n + i];
+      a += part.square;
+      b += part.volumeSquare;
+      if (part.maximum > m || (part.maximum == m && part.index < at)) {
+        m = part.maximum;
+        at = part.index;
+      }
+    } else {
+      const double r = fabs(residual[i * nv + k]);
+      a += r * r;
+      if (volume) {
+        const double q = r / volume[i];
+        b += q * q;
+      }
+      if (r > m) { m = r; at = i; }
     }
-    if (r > m) { m = r; at = i; }
   }
   sum[lane] = a;
   perVol[lane] = b;
@@ -337,6 +354,10 @@ __global__ void Reduce(size_t n, const double* residual, const double* volume, c
     }
   }
   if (!lane) {
+    if (!finish && scratch) {
+      scratch[k * gridDim.y + blockIdx.y] = {sum[0], perVol[0], peak[0], idx[0]};
+      return;
+    }
     if (k == 0 && *invalid) result->invalid = *invalid;
     result->squares[k] = sum[0];
     result->volumeSquares[k] = perVol[0];
@@ -380,6 +401,7 @@ class Flow final : public Device {
   Buffer<double> timeN, timeNm1, baseState, accumulated;
   const std::vector<double> rk;
   Buffer<Stats> stats, probeStats;
+  Buffer<ResidualPart> residualParts;
   Buffer<unsigned char> savedHold;
   Buffer<double> savedPrimitive, savedLimiter, savedComponents;
   Buffer<double> localCfl, relaxation;
@@ -457,6 +479,7 @@ class Flow final : public Device {
         timeN(opts.dualOrder ? n * nv : 0, mesh.timeN), timeNm1(opts.dualOrder == 2 ? n * nv : 0, mesh.timeNm1),
         baseState(n * nv), accumulated(opts.classical ? n * nv : 0),
         rk(mesh.rk), stats(1), probeStats(opts.newton.enabled),
+        residualParts(owned < 8192 ? 0 : nv * RangeBlocks(owned)),
         savedHold(opts.newton.enabled && hold.data ? n : 0), savedPrimitive(opts.newton.enabled ? n*np : 0),
         savedLimiter(opts.newton.enabled && limiter.data ? n : 0),
         savedComponents(opts.newton.enabled && limiterComponents.data ? owned*np : 0),
@@ -781,6 +804,9 @@ class Flow final : public Device {
 
   Stats FinishCycle(unsigned long iteration, bool adapt) override {
     if (adapt) UpdateCfl(iteration);
+    // Match the CPU's final mesh-zero Preprocessing(Output=true). The last
+    // smoother's count may belong to a different level or an earlier sweep.
+    Check(cudaMemsetAsync(&stats.data->restored, 0, sizeof(unsigned)), "reset final recovery count");
     Recover(true);
     Stats host{};
     Check(cudaMemcpyAsync(&stats.data->invalid, invalid.data, sizeof(int), cudaMemcpyDeviceToDevice),
@@ -851,7 +877,11 @@ class Flow final : public Device {
       Integrate(iteration, ramp, step, stage, initialTime);
     }
     const double* effectiveVolume = options.residualPerVolume ? periodic.Volumes(volume.data) : nullptr;
-    Reduce<nv><<<nv, threads>>>(owned, residual.data, effectiveVolume, invalid.data, stats.data);
+    const unsigned parts = residualParts.data ? RangeBlocks(owned) : 1;
+    Reduce<nv><<<dim3(nv, parts), threads>>>(owned, residual.data, effectiveVolume, invalid.data, stats.data,
+                                             residualParts.data);
+    if (residualParts.data)
+      Reduce<nv, true><<<nv, threads>>>(parts, nullptr, nullptr, invalid.data, stats.data, residualParts.data);
     Check(cudaGetLastError(), "residual reduction");
     if (options.adaptive && rkStep < 0) UpdateCfl(iteration);
     Stats host{};

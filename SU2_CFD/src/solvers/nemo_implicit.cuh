@@ -222,6 +222,30 @@ __global__ void Multiply(size_t n, Matrix<nv> mat, const double* x, double* y, c
   for (unsigned j = 0; j < nv; ++j) y[i * nv + j] = result[j];
 }
 
+// Adjacent threads read adjacent rows of the same dense Jacobian block.
+// Each component keeps the scalar product and incident-edge order of Product.
+template <unsigned nv>
+__global__ void MultiplyRows(size_t size, Matrix<nv> mat, const double* x, double* y, const KrylovData* data) {
+  const size_t row = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= size || data->done) return;
+  const size_t i = row / nv;
+  const unsigned k = row % nv;
+  const auto* diag = mat.diag + row * nv;
+  double result = 0.;
+  for (unsigned j = 0; j < nv; ++j) result += diag[j] * x[i * nv + j];
+  for (size_t p = mat.conn.offsets[i]; p < mat.conn.offsets[i+1]; ++p) {
+    const int id = mat.conn.incidence[p];
+    const size_t e = abs(id) - 1;
+    const size_t col = id > 0 ? mat.edges[e].right : mat.edges[e].left;
+    const auto* column = col < mat.owned ? x + col * nv : mat.remote + (col - mat.owned) * nv;
+    const auto* a = mat.edgeJac + ((2 * e + (id > 0)) * nv + k) * nv;
+    double value = 0.;
+    for (unsigned j = 0; j < nv; ++j) value += a[j] * column[j];
+    result += id > 0 ? value : -value;
+  }
+  y[row] = result;
+}
+
 // Natural local numbering. For every edge i < j, level(i) < level(j).
 // Traversing the same levels in reverse satisfies all upper dependencies.
 struct Levels {
@@ -483,7 +507,7 @@ class Implicit {
     // result of LU-SGS). ILU factors and linelets remain partition-local.
     auto product = [&](const double* x, double* y) {
       halo.Columns(x, ghosts.data, nv, n);
-      Multiply<nv><<<grid, threads>>>(n, mat, x, y, active);
+      MultiplyRows<nv><<<(size + threads - 1) / threads, threads>>>(size, mat, x, y, active);
     };
     auto prec = [&](const double* b, double* z) {
       if (opt.inner == Inner::None) return rawPrec(b, z);

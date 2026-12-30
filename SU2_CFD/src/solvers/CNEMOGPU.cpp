@@ -462,6 +462,7 @@ CNEMOGPU::CNEMOGPU(CSolver& solver, CGeometry& geometry, CConfig& c, unsigned sh
     opts.history = level || c.OptionIsSet("OUTLIER_MITIGATION_PARAM") ? 0 : std::min(100ul, c.GetnInner_Iter()-1);
     for (unsigned j = 0; j < 6; ++j) opts.adapt[j] = c.GetCFL_AdaptParam(j);
   }
+  opts.regularizeLimiter = c.GetNEMO_Limiter_Regularization();
   opts.limiterCoeff = c.GetVenkat_LimiterCoeff();
   opts.distanceScale = c.GetAdjSharp_LimiterCoeff() * length;
   switch (limiter) {
@@ -646,7 +647,11 @@ void CNEMOGPU::FinishCycle(unsigned short active, bool ramp) {
   for (auto& grid : coarse) grid->startupCfl = 0.;
   // Native FAS refreshes primitives on mesh zero only. During startup the
   // active coarse level reports the last smoother's input, before its update.
-  if (active) return;
+  if (active) {
+    // No updates on the fine grid during coarse-grid startup.
+    config.SetNonphysical_Points(0);
+    return;
+  }
   if (adapt) {
     double scale = 1.;
     for (auto& grid : coarse) {
@@ -657,6 +662,12 @@ void CNEMOGPU::FinishCycle(unsigned short active, bool ramp) {
   }
   // The fine-level stats read also completes the preceding coarse updates.
   auto r = device->FinishCycle(config.GetInnerIter(), adapt);
+  if (config.GetComm_Level() == COMM_FULL) {
+    unsigned long local = r.restored, recovered = local;
+    if (SU2_MPI::GetSize() > 1)
+      SU2_MPI::Allreduce(&local, &recovered, 1, MPI_UNSIGNED_LONG, MPI_SUM, SU2_MPI::GetComm());
+    config.SetNonphysical_Points(recovered);
+  }
   if (adapt) {
 #ifdef HAVE_MPI
     if (SU2_MPI::GetSize() > 1) {

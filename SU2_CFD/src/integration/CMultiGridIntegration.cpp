@@ -957,6 +957,18 @@ void CMultiGridIntegration::GetProlongated_Correction(unsigned short RunTime_EqS
     SU2_MPI::Error("nVar larger than expected, increase MAXNVAR.", CURRENT_FUNCTION);
   }
 
+  /*--- NEMO may reject the next restricted state and restore Solution_Old.
+   *    Keep that snapshot while the wall projection and MPI exchange borrow
+   *    Solution_Old for the correction. The consumed coarse residual is
+   *    reassembled at the next preprocessing, also for halo points. ---*/
+  const bool preserve_old = config->GetNEMOProblem() && RunTime_EqSystem == RUNTIME_FLOW_SYS;
+  if (preserve_old) {
+    SU2_OMP_FOR_STAT(roundUpDiv(geo_coarse->GetnPoint(), omp_get_num_threads()))
+    for (auto i = 0ul; i < geo_coarse->GetnPoint(); ++i)
+      sol_coarse->LinSysRes.SetBlock(i, sol_coarse->GetNodes()->GetSolution_Old(i));
+    END_SU2_OMP_FOR
+  }
+
   SU2_OMP_FOR_STAT(roundUpDiv(geo_coarse->GetnPointDomain(), omp_get_num_threads()))
   for (auto Point_Coarse = 0ul; Point_Coarse < geo_coarse->GetnPointDomain(); Point_Coarse++) {
 
@@ -1024,6 +1036,8 @@ void CMultiGridIntegration::GetProlongated_Correction(unsigned short RunTime_EqS
       const auto Point_Fine = geo_coarse->nodes->GetChildren_CV(Point_Coarse, iChildren);
       sol_fine->LinSysRes.SetBlock(Point_Fine, Correction);
     }
+    if (preserve_old)
+      sol_coarse->GetNodes()->SetSolution_Old(Point_Coarse, sol_coarse->LinSysRes.GetBlock(Point_Coarse));
   }
   END_SU2_OMP_FOR
 

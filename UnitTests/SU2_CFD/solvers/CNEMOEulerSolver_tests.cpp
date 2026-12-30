@@ -27,11 +27,33 @@
 #include "catch.hpp"
 #include <array>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include "../../../SU2_CFD/include/fluid/CSU2TCLib.hpp"
+#include "../../../SU2_CFD/include/numerics/NEMO/NEMO_limiter_regularization.hpp"
 #include "../../../SU2_CFD/include/numerics/NEMO/NEMO_species_limiter.hpp"
 #include "../../../SU2_CFD/include/numerics/NEMO/NEMO_diffusion.hpp"
 #include "../../../SU2_CFD/include/solvers/CNEMOEulerSolver.hpp"
+
+TEST_CASE("NEMO regularization acts only on weak one-sided slopes", "[NEMO][Solver][Limiter]") {
+  using su2nemo::RegularizeSlope;
+  constexpr double phi = 0.125;
+  const double width = std::cbrt(std::numeric_limits<double>::epsilon());
+  for (double v : {1.0e-6, 1.0, 3.1e3, 1.3e7}) {
+    CAPTURE(v);
+    for (double sign : {-1., 1.}) {
+      const double h = sign * width * v;
+      // Strong variation in either input must retain the original limiter, including at extrema.
+      CHECK(RegularizeSlope(phi, 0., 2.*h, v, 1200., false) == phi);
+      CHECK(RegularizeSlope(phi, 2.*h, 0., v, 1200., false) == phi);
+      CHECK(RegularizeSlope(phi, .5*h, .2*h, v, 1200., false) == Approx(.5*(1.+phi)));
+    }
+  }
+  // The large-enthalpy, almost flat positive projection from the AIR-5 wall stencil.
+  CHECK(RegularizeSlope(2.1782e-4, 0., 7.1386e-7, 13267987.8248, 2000., false) == Approx(1.).margin(1e-14));
+  CHECK(RegularizeSlope(phi, 0., 0., 0., 1200., false) == phi);
+  CHECK(RegularizeSlope(phi, 0., .5*width*1200., 0., 1200., true) == Approx(.5*(1.+phi)));
+}
 
 TEST_CASE("NEMO under-relaxation limits species and total-energy updates", "[NEMO][Solver]") {
   const unsigned short nSpecies = 2;
