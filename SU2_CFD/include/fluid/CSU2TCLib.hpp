@@ -37,6 +37,7 @@
 class CSU2TCLib : public CNEMOGas {
 
 private:
+  std::shared_ptr<const su2::kinetics::Mechanism> kinetics;
   friend struct CNEMOGasTableBuilder;  ///< Snapshot native coefficients once for CUDA.
 
   unsigned short nReactions,        /*!< \brief Number of reactions in chemical model. */

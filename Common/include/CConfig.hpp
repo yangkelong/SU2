@@ -31,6 +31,9 @@
 #include "parallelization/mpi_structure.hpp"
 
 #include <iostream>
+#include <memory>
+
+namespace su2::kinetics { struct Mechanism; }
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -1331,6 +1334,8 @@ private:
   vt_transfer_res_limit,                    /*!< \brief Flag for determining if residual limiting for source term VT-transfer is used. */
   monoatomic,                               /*!< \brief Flag for monoatomic mixture. */
   Supercatalytic_Wall;                      /*!< \brief Flag for supercatalytic wall. */
+  string NEMOKinetics, NEMOMechanismFile;
+  std::shared_ptr<const su2::kinetics::Mechanism> NEMOMechanism;
   string GasModel,                          /*!< \brief Gas Model. */
   *Wall_Catalytic;                          /*!< \brief Pointer to catalytic walls. */
   TRANSCOEFFMODEL   Kind_TransCoeffModel;   /*!< \brief Transport coefficient Model for NEMO solver. */
@@ -4064,6 +4069,9 @@ public:
    * \return Gas model that we are using.
    */
   string GetGasModel(void) const {return GasModel;}
+
+  /// Immutable per-configuration kinetic data shared by the gas objects. Null selects native rates.
+  const std::shared_ptr<const su2::kinetics::Mechanism>& GetNEMOMechanism() const { return NEMOMechanism; }
 
   /*!
    * \brief Get the transport coefficient model.

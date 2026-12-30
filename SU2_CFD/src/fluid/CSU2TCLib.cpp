@@ -27,6 +27,7 @@
 
 #include "../../include/fluid/CSU2TCLib.hpp"
 #include "../../../Common/include/option_structure.hpp"
+#include "../../../Common/include/physics/NEMOKinetics.hpp"
 
 #include <iomanip>
 #include <sstream>
@@ -48,7 +49,8 @@ static string MassFracSumErrorMessage(su2double mf) {
   return msg.str();
 }
 
-CSU2TCLib::CSU2TCLib(const CConfig* config, unsigned short val_nDim, bool viscous): CNEMOGas(config, val_nDim){
+CSU2TCLib::CSU2TCLib(const CConfig* config, unsigned short val_nDim, bool viscous)
+    : CNEMOGas(config, val_nDim), kinetics(config->GetNEMOMechanism()) {
 
   unsigned short maxEl = 0;
   su2double mf = 0.0;
@@ -1367,6 +1369,14 @@ vector<su2double>& CSU2TCLib::ComputeNetProductionRates(bool implicit, const su2
   ws.resize(nSpecies,0.0);
   for (iSpecies = 0; iSpecies < nSpecies; iSpecies ++)
     ws[iSpecies] = 0.0;
+
+#if !defined(CODI_FORWARD_TYPE) && !defined(CODI_REVERSE_TYPE)
+  if (kinetics) {
+    if (implicit) SU2_MPI::Error("TABLE_2T does not provide an implicit Jacobian.", CURRENT_FUNCTION);
+    if (!frozen) su2::kinetics::Evaluate(*kinetics, MolarMass.data(), rhos.data(), T, Tve, ws.data());
+    return ws;
+  }
+#endif
 
   /*--- Define artificial chemistry parameters ---*/
   // Note: These parameters artificially increase the rate-controlling reaction

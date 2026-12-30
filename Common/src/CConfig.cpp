@@ -31,6 +31,7 @@
 
 #include "../include/CConfig.hpp"
 #undef ENABLE_MAPS
+#include "../include/physics/NEMOKineticsIO.hpp"
 
 #ifdef SU2_ENABLE_CUDA_KERNELS
 #include <cuda_runtime_api.h>
@@ -172,6 +173,9 @@ CConfig::CConfig(CConfig* config, char case_filename[MAX_STRING_SIZE], SU2_COMPO
 
   /*--- Configuration file postprocessing ---*/
 
+  // Share the parsed table among zones that use the driver's mechanism.
+  if (NEMOKinetics == "TABLE_2T" && NEMOMechanismFile == config->NEMOMechanismFile)
+    NEMOMechanism = config->NEMOMechanism;
   SetPostprocessing(val_software, val_iZone, val_nDim);
 
   /*--- Configuration file boundaries/markers setting ---*/
@@ -1345,6 +1349,8 @@ void CConfig::SetConfig_Options() {
   /*--- Reading gas model as string or integer depending on TC library used. ---*/
   /* DESCRIPTION: Specify chemical model for multi-species simulations - read by Mutation++ library*/
   addStringOption("GAS_MODEL", GasModel, string("N2"));
+  addStringOption("NEMO_KINETICS", NEMOKinetics, string("NATIVE"));
+  addStringOption("NEMO_MECHANISM_FILE", NEMOMechanismFile, string("NONE"));
   /* DESCRIPTION: Specify transport coefficient model for multi-species simulations */
   addEnumOption("TRANSPORT_COEFF_MODEL", Kind_TransCoeffModel, TransCoeffModel_Map, TRANSCOEFFMODEL::WILKE);
   /* DESCRIPTION: Specify mass fraction of each species */
@@ -3712,6 +3718,39 @@ void CConfig::SetPostprocessing(SU2_COMPONENT val_software, unsigned short val_i
                     (Kind_FluidModel == SU2_NONEQ));
   bool standard_air = ((Kind_FluidModel == STANDARD_AIR));
   bool nemo = GetNEMOProblem();
+
+  // Only the finite-rate chemistry changes. Keep the native two-temperature
+  // closure, and never assemble the native implicit Jacobian for a new table.
+  if (NEMOKinetics == "TABLE_2T") {
+    if (ContinuousAdjoint || DiscreteAdjoint)
+      SU2_MPI::Error("TABLE_2T requires MATH_PROBLEM=DIRECT.", CURRENT_FUNCTION);
+    if (!nemo || Kind_FluidModel != SU2_NONEQ || GasModel != "AIR-5" || ionization ||
+        Ref_NonDim != DIMENSIONAL || SystemMeasurements != SI)
+      SU2_MPI::Error("TABLE_2T requires dimensional SI NEMO, SU2_NONEQ, neutral AIR-5.", CURRENT_FUNCTION);
+    if (GetNewtonKrylov() || (Kind_TimeIntScheme_Flow != EULER_EXPLICIT &&
+        Kind_TimeIntScheme_Flow != RUNGE_KUTTA_EXPLICIT && Kind_TimeIntScheme_Flow != CLASSICAL_RK4_EXPLICIT))
+      SU2_MPI::Error("TABLE_2T requires explicit time integration.", CURRENT_FUNCTION);
+#if defined(CODI_FORWARD_TYPE) || defined(CODI_REVERSE_TYPE)
+    SU2_MPI::Error("TABLE_2T requires a passive double build.", CURRENT_FUNCTION);
+#endif
+    if (NEMOMechanismFile == "NONE" || NEMOMechanismFile.empty())
+      SU2_MPI::Error("TABLE_2T requires NEMO_MECHANISM_FILE.", CURRENT_FUNCTION);
+    if (!NEMOMechanism) {
+      try {
+        NEMOMechanism = std::make_shared<const su2::kinetics::Mechanism>(
+            su2::kinetics::LoadMechanism(NEMOMechanismFile));
+      } catch (const std::exception& e) {
+        SU2_MPI::Error(string("Invalid TABLE_2T mechanism: ") + e.what(), CURRENT_FUNCTION);
+      }
+    }
+    if (!base_config && rank == MASTER_NODE)
+      cout << "[NEMO] kinetics=TABLE_2T thermo=SU2_NATIVE reactions=5 species=N2,O2,NO,N,O file="
+           << NEMOMechanismFile << " frozen=" << (frozen ? "YES" : "NO") << endl;
+  } else if (NEMOKinetics != "NATIVE") {
+    SU2_MPI::Error("NEMO_KINETICS must be NATIVE or TABLE_2T.", CURRENT_FUNCTION);
+  } else if (NEMOMechanismFile != "NONE") {
+    SU2_MPI::Error("NEMO_MECHANISM_FILE requires NEMO_KINETICS=TABLE_2T.", CURRENT_FUNCTION);
+  }
 
   if (nZone > 1){
     Multizone_Problem = YES;

@@ -530,6 +530,8 @@ class Flow final : public Device {
       Recover();
     }
     if (opts.steps) solver = std::make_unique<Implicit<ns, dim>>(mesh, opts);
+    if (g.kinetics.enabled)
+      std::printf("[CUDA_NEMO] kinetics=TABLE_2T thermo=SU2_NATIVE reactions=5 frozen=%s\n", opts.frozen ? "YES" : "NO");
     if (opts.steps && g.mutation)
       std::printf("[CUDA_NEMO] Mutation++ implicit Jacobian: chemistry=%s energy_transfer=ON VT_limit=%s\n",
                   opts.frozen ? "FROZEN" : "ON", opts.limitVT ? "ON" : "OFF");

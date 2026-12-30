@@ -7,6 +7,7 @@
 su2gpu::nemo::Gas CNEMOGasTableBuilder::Build(CSU2TCLib& model, bool viscous) {
   using namespace su2gpu::nemo;
   Gas gas{};
+  if (model.kinetics) gas.kinetics = *model.kinetics;
   gas.ns = model.nSpecies;
   gas.nr = model.nReactions;
   gas.electrons = model.ionization ? 1 : 0;

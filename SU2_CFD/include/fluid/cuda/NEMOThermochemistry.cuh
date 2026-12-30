@@ -260,6 +260,12 @@ __device__ inline double Equilibrium(const Reaction& r, EquilibriumInterval inte
 // already includes formation energy and receives no volumetric heat release.
 __device__ inline void ProductionRates(const Gas& g, const double* v, double number, double* ws) {
   const int ns = g.ns;
+  if (g.kinetics.enabled) {
+    double mass[5];
+    for (int i = 0; i < 5; ++i) mass[i] = g.species[i].mass;
+    su2::kinetics::Evaluate(g.kinetics, mass, v, v[5], v[6], ws);
+    return;
+  }
   const EquilibriumInterval interval(number * 1.e-6);
   for (int k = 0; k < g.nr; ++k) {
     const auto& r = g.reactions[k];
